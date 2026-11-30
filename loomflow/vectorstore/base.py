@@ -110,7 +110,13 @@ class VectorStore(Protocol):
     * **FAISS post-filters** an over-fetched candidate pool, so a
       very tight filter can return fewer than ``k`` there (InMemory
       scans everything; Postgres filters in the query).
-    * ``search_hybrid`` exists on InMemory and Postgres only.
+    * **Neo4j** can't hold or search for a zero vector in a cosine
+      index (``ValueError``), takes scalars only under keys declared
+      ``filterable=``, and stores non-JSON values as their ``str``.
+      Which path answers a filtered search — inside the index, an
+      exact scan with a ``WHERE``, or Python — changes the cost, not
+      the result (see :mod:`loomflow.vectorstore.neo4j`).
+    * ``search_hybrid`` exists on InMemory, Postgres and Neo4j only.
     """
 
     async def add(

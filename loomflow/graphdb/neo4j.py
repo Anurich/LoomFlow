@@ -14,7 +14,8 @@ is useful on its own::
 
 Lazy import of the ``neo4j`` driver; install with
 ``pip install 'loomflow[neo4j]'``. Needs Neo4j 5.18 or newer (or a
-2025 / 2026 calendar release); no APOC.
+2025 / 2026 calendar release); no APOC. The driver's async API runs on
+asyncio only (not trio).
 
 # Read-only queries
 

@@ -139,16 +139,19 @@ class Neo4jVectorStore:
       docstring). Values under these keys must be scalars. Fixed when
       the index is created.
     * ``retrieval_query`` — a Cypher fragment run for the hits of a
-      search, with ``node`` (the matched chunk node) and ``score`` in
-      scope. It must ``RETURN text, score, metadata`` (and should
-      return ``id``), e.g.::
+      search, with ``node`` (the matched chunk node), ``score`` (the
+      store's score for it) and ``rank`` (0 = best) in scope. It must
+      ``RETURN text, score, metadata`` and should return ``id`` (a
+      result without one gets ``id=""``), e.g.::
 
-          MATCH (node)-[:MENTIONS]->(e:Entity)
-          RETURN node.text + ' Entities: ' + reduce(s = '', n IN collect(e.id) | s + n + ' ')
-                 AS text, score, {source: node.id} AS metadata, node.id AS id
+          OPTIONAL MATCH (node)-[:MENTIONS]->(e:Entity)
+          WITH node, score, rank, collect(e.id) AS entities ORDER BY rank
+          RETURN node.text AS text, score, {entities: entities} AS metadata, node.id AS id
 
-      It is checked to be read-only before its first use and always
-      runs in READ access mode.
+      The hits it runs for were already filtered, ranked and (with
+      ``diversity``) reranked; rows come back in the order the fragment
+      returns them. It is checked to be read-only before its first use
+      and always runs in READ access mode.
     """
 
     name = "neo4j"
@@ -458,13 +461,30 @@ class Neo4jVectorStore:
             existing = await self._show_indexes(names)
             label = quote(self._label)
 
+            # Check what is already there before creating anything, so a
+            # mismatch leaves the database as it was.
+            if self._index_name in existing:
+                self._adopt(existing[self._index_name])
+            keyword = existing.get(self._keyword_index or "")
+            if keyword is not None and (
+                keyword["type"] != "FULLTEXT"
+                or keyword["entityType"] != "NODE"
+                or list(keyword.get("labelsOrTypes") or ()) != [self._label]
+                or list(keyword.get("properties") or ()) != [self._text]
+            ):
+                raise ConfigError(
+                    f"an index named {self._keyword_index!r} already exists but is "
+                    f"not a full-text index on (:{self._label}).{self._text}: it is a "
+                    f"{keyword['type']} index on {keyword.get('labelsOrTypes')}"
+                    f"{keyword.get('properties')}. Use another keyword_index_name or "
+                    "drop it."
+                )
+
             await self._graph._run(
                 f"CREATE CONSTRAINT {quote(self._constraint)} IF NOT EXISTS "
                 f"FOR (n:{label}) REQUIRE n.{quote(self._id)} IS UNIQUE"
             )
-            if self._index_name in existing:
-                self._adopt(existing[self._index_name])
-            else:
+            if self._index_name not in existing:
                 # Extra index properties are what SEARCH can filter on;
                 # servers without SEARCH have no use for them.
                 extra = self._filterable if info.search_clause else ()
@@ -483,26 +503,11 @@ class Neo4jVectorStore:
                 self._dimension = int(dimension)
                 self._index_filterable = tuple(extra)
                 self._index_known = True
-            if self._keyword_index:
-                found = existing.get(self._keyword_index)
-                if found is None:
-                    await self._graph._run(
-                        f"CREATE FULLTEXT INDEX {quote(self._keyword_index)} IF NOT EXISTS "
-                        f"FOR (n:{label}) ON EACH [n.{quote(self._text)}]"
-                    )
-                elif (
-                    found["type"] != "FULLTEXT"
-                    or found["entityType"] != "NODE"
-                    or list(found.get("labelsOrTypes") or ()) != [self._label]
-                    or list(found.get("properties") or ()) != [self._text]
-                ):
-                    raise ConfigError(
-                        f"an index named {self._keyword_index!r} already exists but is "
-                        f"not a full-text index on (:{self._label}).{self._text}: it is a "
-                        f"{found['type']} index on {found.get('labelsOrTypes')}"
-                        f"{found.get('properties')}. Use another keyword_index_name or "
-                        "drop it."
-                    )
+            if self._keyword_index and keyword is None:
+                await self._graph._run(
+                    f"CREATE FULLTEXT INDEX {quote(self._keyword_index)} IF NOT EXISTS "
+                    f"FOR (n:{label}) ON EACH [n.{quote(self._text)}]"
+                )
             await self._graph._run(
                 "CALL db.awaitIndexes($seconds)",
                 {"seconds": _INDEX_WAIT_SECONDS},
