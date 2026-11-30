@@ -1269,8 +1269,10 @@ memory.facts = Neo4jFactStore(graph, embedder=embedder)
 ```
 
 `graph.query(cypher, read_only=True)` is the guard on its own;
-`graph.write_tool()` is the write counterpart, marked destructive so
-it asks for approval. `Neo4jCheckpointer(graph)` stores workflow
+`graph.write_tool()` is the write counterpart. It is marked
+destructive, so an agent with `permissions=StandardPermissions()` asks
+for approval before each call; an agent without `permissions=` allows
+it. `Neo4jCheckpointer(graph)` stores workflow
 checkpoints. See [`examples/35_neo4j_graphrag.py`](examples/35_neo4j_graphrag.py).
 
 ---
@@ -1434,7 +1436,7 @@ End-to-end demo: [`examples/03_multi_user_sessions.py`](examples/03_multi_user_s
 | **Workflow primitive** | Developer-controlled DAG — peer of `Agent`, not a subtype. Use when you can draw the path on a whiteboard before writing code (`Workflow.chain` for sequences, `Workflow.route` for classify-then-dispatch, `Workflow.parallel` for fan-out + merge, explicit graph builder for custom shapes including cycles). Both composition directions are first-class: drop an `Agent` in as a workflow node, or expose a `Workflow` as an `Agent` tool via `wf.as_tool()`. Same observability spine as `Agent` — telemetry, audit log, `user_id` partition. Cycles supported with `max_visits_per_node` / `max_steps` safety caps. | `Workflow`, `WorkflowResult`, `step`, `START`, `END` |
 | **Team facade** | Sibling-style builders (`Team.supervisor`, `Team.swarm`, `Team.router`, `Team.debate`, `Team.actor_critic`, `Team.blackboard`) for the common multi-agent shapes | `from loomflow.team import Team, Handoff, run_architecture` |
 | **Vector store** | `add` / `search` / `delete` with Mongo-style filters, MMR diversity, BM25 hybrid search, save/load | `from loomflow.vectorstore import InMemoryVectorStore, ChromaVectorStore, PostgresVectorStore, FAISSVectorStore, Neo4jVectorStore, SearchResult` |
-| **Neo4j** | One connection for Cypher (`query`, with a read-only mode that refuses writes), schema introspection without APOC, agent tools (schema / read-only query / approval-gated write), `add_triples`, a vector store with `retrieval_query=` for GraphRAG, a graph-shaped fact store with Cypher traversal, and a workflow checkpointer | `from loomflow.graphdb import Neo4jGraph`; `from loomflow.vectorstore import Neo4jVectorStore`; `from loomflow.memory import Neo4jFactStore`; `from loomflow.workflow import Neo4jCheckpointer` |
+| **Neo4j** | One connection for Cypher (`query`, with a read-only mode that refuses writes), schema introspection without APOC, agent tools (schema / read-only query / a write tool marked destructive), `add_triples`, a vector store with `retrieval_query=` for GraphRAG, a graph-shaped fact store with Cypher traversal, and a workflow checkpointer | `from loomflow.graphdb import Neo4jGraph`; `from loomflow.vectorstore import Neo4jVectorStore`; `from loomflow.memory import Neo4jFactStore`; `from loomflow.workflow import Neo4jCheckpointer` |
 | **Document loader** | One-line load for PDF / DOCX / Excel / CSV / HTML / Markdown into markdown chunks. PDF supports two interchangeable backends: `unstructured` (default, Apache 2.0, what LangChain wraps) with `fast` / `hi_res` / `ocr_only` strategies, or `docling` (MIT, IBM Research, 2026 benchmark winner on native PDFs). Per-page extraction failures emit a `RuntimeWarning` — no more silent empty pages. | `loomflow.loader.load`, `load_pdf(path, *, backend=, strategy=)`, `MarkdownChunker`, `RecursiveChunker`, `SentenceChunker`, `TokenChunker` |
 | **Built-in tools** | `read` / `write` / `edit` / `bash` factories with sandbox-aware workdirs | `from loomflow.tools import read_tool, write_tool, edit_tool, bash_tool, default_workdir` |
 | **Skills (Anthropic-compatible)** | Packaged playbooks loaded on demand. Three modes coexist: pure markdown, frontmatter-declared subprocess tools (any language), and `tools.py` with `@tool` (Python, in-process). Layered sources with last-wins override. | `from loomflow.skills import Skill, SkillRegistry, SkillSource, SkillMetadata, SkillError`; `Agent(skills=...)` |

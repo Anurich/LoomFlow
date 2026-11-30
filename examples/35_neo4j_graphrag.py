@@ -22,7 +22,9 @@ model a schema tool and a READ-ONLY Cypher tool. A statement that
 writes, changes the schema or uses ``LOAD CSV`` is refused (checked
 with ``EXPLAIN``, then run in READ access mode) and the model gets the
 reason back as a tool error. ``graph.write_tool()`` exists too; it is
-marked destructive, so it asks for approval.
+marked destructive, so an agent with
+``permissions=StandardPermissions()`` asks for approval before each
+call (an agent without ``permissions=`` allows it).
 
 Needs a running Neo4j 5.26 (or 2025 / 2026) and a model key::
 

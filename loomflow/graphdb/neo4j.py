@@ -793,10 +793,13 @@ class Neo4jGraph:
     ) -> Tool:
         """A tool that runs one Cypher statement with WRITE access.
 
-        Marked ``destructive``: under the default permissions every
-        call needs approval. It runs whatever it is given — ``DETACH
-        DELETE``, ``DROP INDEX`` — so only hand it to an agent whose
-        approvals someone answers.
+        Marked ``destructive``, which only matters when the agent has
+        permissions that ask: with
+        ``Agent(permissions=StandardPermissions(), approval_handler=...)``
+        every call needs approval. An agent built without
+        ``permissions=`` allows every tool, this one included. It runs
+        whatever it is given — ``DETACH DELETE``, ``DROP INDEX`` — so
+        only hand it to an agent whose approvals someone answers.
         """
         from ..tools.registry import tool
 

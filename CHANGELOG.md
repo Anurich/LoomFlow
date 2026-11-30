@@ -27,8 +27,9 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
     procedures. ``add_triples()`` merges a knowledge graph.
   * Agent tools: ``await graph.tools()`` → a schema tool and a
     read-only Cypher tool whose description carries the schema;
-    ``graph.write_tool()`` is marked destructive, so it asks for
-    approval.
+    ``graph.write_tool()`` is marked destructive, so an agent with
+    ``permissions=StandardPermissions()`` asks for approval before
+    each call (an agent without ``permissions=`` allows it).
   * ``loomflow.vectorstore.Neo4jVectorStore`` — the shared
     ``VectorStore`` contract on a Neo4j vector index: cosine scores in
     ``[-1, 1]`` (converted from Neo4j's ``(1 + cos) / 2``), the full
