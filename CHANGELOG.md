@@ -7,6 +7,51 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+* **Neo4j** (``pip install 'loomflow[neo4j]'``; server 5.26 or a
+  2025 / 2026 release, tested on 5.26.33 and 2026.10.2; no APOC). Everything runs on the async driver,
+  imported lazily, over one shared connection:
+  * ``loomflow.graphdb.Neo4jGraph`` — ``query()`` returns plain dicts
+    (nodes, relationships, paths, temporal and spatial values
+    converted; long lists such as embeddings cut short), with row
+    limits and a server-side timeout. ``query(..., read_only=True)``
+    refuses anything that isn't a read: the statement is ``EXPLAIN``-ed
+    and must be typed a read with no ``LOAD CSV``, ``CALL { } IN
+    TRANSACTIONS``, ``TERMINATE`` / ``SHOW TRANSACTIONS``, ``SHOW
+    SETTINGS`` or unlisted procedure, and is then run in READ access
+    mode. ``schema()`` / ``schema_text()`` read labels, relationship
+    types, properties, patterns, indexes and constraints with built-in
+    procedures. ``add_triples()`` merges a knowledge graph.
+  * Agent tools: ``await graph.tools()`` → a schema tool and a
+    read-only Cypher tool whose description carries the schema;
+    ``graph.write_tool()`` is marked destructive, so an agent with
+    ``permissions=StandardPermissions()`` asks for approval before
+    each call (an agent without ``permissions=`` allows it).
+  * ``loomflow.vectorstore.Neo4jVectorStore`` — the shared
+    ``VectorStore`` contract on a Neo4j vector index: cosine scores in
+    ``[-1, 1]`` (converted from Neo4j's ``(1 + cos) / 2``), the full
+    filter language with the same strict semantics as the in-memory
+    store, ``search_hybrid`` over a full-text index, MMR,
+    ``retrieval_query=`` for a graph hop per hit, and
+    ``from_existing_index``. Filters on keys named in ``filterable=``
+    run inside the index with the ``SEARCH`` clause on 2026.01+.
+  * ``loomflow.memory.Neo4jFactStore`` — bi-temporal facts as
+    relationships between per-user entity nodes, with the in-memory
+    store's supersession and ``valid_at`` semantics, plus
+    ``neighbors()`` / ``traverse()`` done in Cypher. Attach it with
+    ``memory.facts = ...``.
+  * ``loomflow.workflow.Neo4jCheckpointer`` — workflow checkpoints.
+  * Extras ``neo4j`` and ``vectorstore-neo4j`` (also in
+    ``vectorstore``). Example: ``examples/35_neo4j_graphrag.py``.
+
+### Fixed
+
+* ``InMemoryFactStore.recall_text`` without an embedder raised
+  ``TypeError`` when two facts matched the query equally well.
+
 ## [0.21.0] — 2026-11-13
 
 Fixes from a full review of the framework. Several change behaviour;

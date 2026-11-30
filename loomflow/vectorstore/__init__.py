@@ -20,6 +20,8 @@ Implementations:
   Production durable. Lazy import.
 * :class:`FAISSVectorStore` — wraps ``faiss-cpu`` for fast in-memory
   ANN search over large corpora. Lazy import.
+* :class:`Neo4jVectorStore` — chunks as nodes in a Neo4j vector index,
+  next to the graph they belong to (GraphRAG). Lazy import.
 
 One-liner usage::
 
@@ -42,6 +44,7 @@ Optional dependencies::
     pip install 'loomflow[vectorstore-chroma]'
     pip install 'loomflow[vectorstore-postgres]'
     pip install 'loomflow[vectorstore-faiss]'
+    pip install 'loomflow[vectorstore-neo4j]'
     pip install 'loomflow[vectorstore]'              # all of the above
 """
 
@@ -50,12 +53,14 @@ from .base import SearchResult, VectorStore
 from .chroma import ChromaVectorStore
 from .faiss import FAISSVectorStore
 from .inmemory import InMemoryVectorStore
+from .neo4j import Neo4jVectorStore
 from .postgres import PostgresVectorStore
 
 __all__ = [
     "ChromaVectorStore",
     "FAISSVectorStore",
     "InMemoryVectorStore",
+    "Neo4jVectorStore",
     "PostgresVectorStore",
     "SearchResult",
     "VectorStore",

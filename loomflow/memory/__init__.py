@@ -40,6 +40,7 @@ from .facts import FactStore, InMemoryFactStore
 from .graph import Edge, FactGraph, Path, recall_graph
 from .inmemory import InMemoryMemory
 from .lazy import LazyMemory
+from .neo4j_facts import Neo4jFactStore
 from .postgres import PostgresMemory
 from .postgres_facts import PostgresFactStore
 from .redis import RedisMemory
@@ -66,6 +67,7 @@ __all__ = [
     "InMemoryFactStore",
     "InMemoryMemory",
     "LazyMemory",
+    "Neo4jFactStore",
     "OpenAIEmbedder",
     "Path",
     "PostgresFactStore",

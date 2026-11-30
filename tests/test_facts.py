@@ -659,3 +659,12 @@ async def test_query_predicate_filter_accepts_non_canonical_form() -> None:
     found = await store.query(predicate="Lives-In")
     assert len(found) == 2
     assert {f.object for f in found} == {"Tokyo", "Paris"}
+
+
+async def test_recall_text_without_an_embedder_survives_a_tie() -> None:
+    # Same overlap and same length: the sort used to compare the Facts.
+    store = InMemoryFactStore()
+    await store.append(Fact(user_id="u", subject="ann", predicate="likes", object="tea"))
+    await store.append(Fact(user_id="u", subject="bob", predicate="likes", object="tea"))
+    found = await store.recall_text("likes tea", user_id="u")
+    assert [f.subject for f in found] == ["ann", "bob"]

@@ -30,6 +30,9 @@ mcp = ["mcp>=1.8.0", "httpx>=0.27.0"]
 postgres = ["asyncpg>=0.29.0", "pgvector>=0.2.5"]
 chroma = ["chromadb>=0.5.0"]
 redis = ["redis>=5.0.0"]
+# Neo4j: loomflow.graphdb.Neo4jGraph (Cypher, schema, agent tools),
+# Neo4jVectorStore, Neo4jFactStore, Neo4jCheckpointer. Server 5.26+ / 2025+.
+neo4j = ["neo4j>=5.25"]
 voyage = ["voyageai>=0.2.0"]
 cohere = ["cohere>=5.0.0"]
 # ASGI server for `loom serve` / running loomflow.serve.create_app.
@@ -91,12 +94,14 @@ loader = [
 vectorstore-chroma = ["chromadb>=0.5.0"]
 vectorstore-postgres = ["asyncpg>=0.29.0", "pgvector>=0.2.5"]
 vectorstore-faiss = ["faiss-cpu>=1.8.0", "numpy>=1.26"]
+vectorstore-neo4j = ["neo4j>=5.25"]
 vectorstore = [
     "chromadb>=0.5.0",
     "asyncpg>=0.29.0",
     "pgvector>=0.2.5",
     "faiss-cpu>=1.8.0",
     "numpy>=1.26",
+    "neo4j>=5.25",
 ]
 dev = [
     "pytest>=8.0",

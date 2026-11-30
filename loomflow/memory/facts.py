@@ -297,7 +297,8 @@ class InMemoryFactStore:
             if overlap > 0:
                 # Higher overlap first; shorter haystack second.
                 scored.append((-overlap, len(haystack), f))
-        scored.sort()
+        # Key on the two numbers only: a tie must not compare Facts.
+        scored.sort(key=lambda entry: entry[:2])
         return [f for _, _, f in scored[:limit]]
 
     async def all_facts(self) -> list[Fact]:
