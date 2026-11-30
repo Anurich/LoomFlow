@@ -1275,6 +1275,34 @@ for approval before each call; an agent without `permissions=` allows
 it. `Neo4jCheckpointer(graph)` stores workflow
 checkpoints. See [`examples/35_neo4j_graphrag.py`](examples/35_neo4j_graphrag.py).
 
+Several statements as one write, and the errors to catch:
+
+```python
+from loomflow.graphdb import GraphError, GraphUnavailable
+
+try:
+    async with graph.transaction() as tx:       # commits together, or not at all
+        await tx.run("CREATE (:Order {id: $id})", {"id": 7})
+        await tx.run("MATCH (s:Stock {sku: $sku}) SET s.left = s.left - 1", {"sku": "a"})
+except GraphUnavailable:                        # the server can't be reached
+    ...
+except GraphError:                              # anything else the graph raises
+    ...
+```
+
+From code that isn't async, `SyncNeo4jGraph` runs the same graph on a
+background loop of its own:
+
+```python
+from loomflow.graphdb import SyncNeo4jGraph
+
+with SyncNeo4jGraph("neo4j://localhost:7687", username="neo4j", password="...") as db:
+    rows = db.query("MATCH (p:Person) RETURN p.name AS name", read_only=True)
+    with db.transaction() as tx:
+        tx.run("CREATE (:Order {id: $id})", {"id": 7})
+    hits = db.run(Neo4jVectorStore(embedder, graph=db.graph).search("refunds"))
+```
+
 ---
 
 ## Multi-tenant by default — every primitive

@@ -28,6 +28,8 @@ __all__ = [
     "CypherError",
     "CypherNotReadOnly",
     "CypherTimeout",
+    "GraphError",
+    "GraphUnavailable",
     "ServerInfo",
     "check_read_only",
     "lucene_query",
@@ -38,7 +40,18 @@ __all__ = [
 ]
 
 
-class CypherError(LoomError):
+class GraphError(LoomError):
+    """Anything the graph raises: catch this to handle a failed
+    statement and an unreachable server alike."""
+
+
+class GraphUnavailable(GraphError):
+    """The server could not be reached: it is stopped, the address is
+    wrong, or the connection dropped. The driver's own exception is
+    the ``__cause__``."""
+
+
+class CypherError(GraphError):
     """A Cypher statement was refused or failed on the server.
 
     ``code`` is the Neo4j status code (``Neo.ClientError.Statement.
