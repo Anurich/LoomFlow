@@ -46,6 +46,11 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   * Extras ``neo4j`` and ``vectorstore-neo4j`` (also in
     ``vectorstore``). Example: ``examples/35_neo4j_graphrag.py``.
 
+### Fixed
+
+* ``InMemoryFactStore.recall_text`` without an embedder raised
+  ``TypeError`` when two facts matched the query equally well.
+
 ## [0.21.0] — 2026-11-13
 
 Fixes from a full review of the framework. Several change behaviour;
