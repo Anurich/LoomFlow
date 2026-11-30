@@ -184,6 +184,7 @@ pip install loomflow
 pip install 'loomflow[anthropic]'           # Claude
 pip install 'loomflow[openai]'              # GPT
 pip install 'loomflow[postgres]'            # PostgresMemory + facts
+pip install 'loomflow[neo4j]'               # Neo4j graph tools, vector store, facts
 pip install 'loomflow[mcp]'                 # real MCP client
 pip install 'loomflow[otel]'                # OpenTelemetry exporters
 pip install 'loomflow[loader-pdf]'          # PDF loader (unstructured, default)
@@ -1236,6 +1237,43 @@ small support bot offline and tells you how to browse it.
 
 ---
 
+## Neo4j — graph tools, GraphRAG, graph memory
+
+One `Neo4jGraph` connection (`pip install 'loomflow[neo4j]'`, Neo4j
+5.18+ or a 2025 / 2026 release, no APOC) backs four things:
+
+```python
+from loomflow import Agent
+from loomflow.graphdb import Neo4jGraph
+from loomflow.memory import Neo4jFactStore
+from loomflow.vectorstore import Neo4jVectorStore
+
+graph = Neo4jGraph("neo4j://localhost:7687", username="neo4j", password="...")
+
+# 1. An agent that answers from the graph: a schema tool + a READ-ONLY
+#    Cypher tool. Writes are refused (EXPLAIN first, then READ access
+#    mode) and come back to the model as a tool error it can act on.
+agent = Agent("Answer from the graph.", model="claude-opus-4-7", tools=await graph.tools())
+
+# 2. A vector store with the same contract as the others: cosine scores,
+#    Mongo-style filters, MMR, hybrid search. retrieval_query= adds a
+#    graph hop to every hit (GraphRAG).
+store = Neo4jVectorStore(embedder, graph=graph, keyword_index_name="chunks_text")
+
+# 3. A knowledge graph: MERGE triples, linked to the chunk they came from.
+await graph.add_triples([("alice", "WORKS_AT", "acme")], source="chunk-1", source_label="Chunk")
+
+# 4. Bi-temporal facts as relationships, with multi-hop traversal in Cypher.
+memory.facts = Neo4jFactStore(graph, embedder=embedder)
+```
+
+`graph.query(cypher, read_only=True)` is the guard on its own;
+`graph.write_tool()` is the write counterpart, marked destructive so
+it asks for approval. `Neo4jCheckpointer(graph)` stores workflow
+checkpoints. See [`examples/35_neo4j_graphrag.py`](examples/35_neo4j_graphrag.py).
+
+---
+
 ## Multi-tenant by default — every primitive
 
 Every stateful primitive in the framework partitions by `user_id`.
@@ -1394,7 +1432,8 @@ End-to-end demo: [`examples/03_multi_user_sessions.py`](examples/03_multi_user_s
 | **Architecture protocol** | Pluggable agent-loop strategy: 12 architectures shipped. `ReAct` is top-level (the default); the others are accessed via `from loomflow.architecture import SelfRefine, Reflexion, ...` | `Architecture`, `ReAct` (top-level); `loomflow.architecture.{SelfRefine, Reflexion, TreeOfThoughts, PlanAndExecute, ReWOO, Router, Supervisor, ActorCritic, MultiAgentDebate, Swarm, BlackboardArchitecture}` |
 | **Workflow primitive** | Developer-controlled DAG — peer of `Agent`, not a subtype. Use when you can draw the path on a whiteboard before writing code (`Workflow.chain` for sequences, `Workflow.route` for classify-then-dispatch, `Workflow.parallel` for fan-out + merge, explicit graph builder for custom shapes including cycles). Both composition directions are first-class: drop an `Agent` in as a workflow node, or expose a `Workflow` as an `Agent` tool via `wf.as_tool()`. Same observability spine as `Agent` — telemetry, audit log, `user_id` partition. Cycles supported with `max_visits_per_node` / `max_steps` safety caps. | `Workflow`, `WorkflowResult`, `step`, `START`, `END` |
 | **Team facade** | Sibling-style builders (`Team.supervisor`, `Team.swarm`, `Team.router`, `Team.debate`, `Team.actor_critic`, `Team.blackboard`) for the common multi-agent shapes | `from loomflow.team import Team, Handoff, run_architecture` |
-| **Vector store** | `add` / `search` / `delete` with Mongo-style filters, MMR diversity, BM25 hybrid search, save/load | `from loomflow.vectorstore import InMemoryVectorStore, ChromaVectorStore, PostgresVectorStore, FAISSVectorStore, SearchResult` |
+| **Vector store** | `add` / `search` / `delete` with Mongo-style filters, MMR diversity, BM25 hybrid search, save/load | `from loomflow.vectorstore import InMemoryVectorStore, ChromaVectorStore, PostgresVectorStore, FAISSVectorStore, Neo4jVectorStore, SearchResult` |
+| **Neo4j** | One connection for Cypher (`query`, with a read-only mode that refuses writes), schema introspection without APOC, agent tools (schema / read-only query / approval-gated write), `add_triples`, a vector store with `retrieval_query=` for GraphRAG, a graph-shaped fact store with Cypher traversal, and a workflow checkpointer | `from loomflow.graphdb import Neo4jGraph`; `from loomflow.vectorstore import Neo4jVectorStore`; `from loomflow.memory import Neo4jFactStore`; `from loomflow.workflow import Neo4jCheckpointer` |
 | **Document loader** | One-line load for PDF / DOCX / Excel / CSV / HTML / Markdown into markdown chunks. PDF supports two interchangeable backends: `unstructured` (default, Apache 2.0, what LangChain wraps) with `fast` / `hi_res` / `ocr_only` strategies, or `docling` (MIT, IBM Research, 2026 benchmark winner on native PDFs). Per-page extraction failures emit a `RuntimeWarning` — no more silent empty pages. | `loomflow.loader.load`, `load_pdf(path, *, backend=, strategy=)`, `MarkdownChunker`, `RecursiveChunker`, `SentenceChunker`, `TokenChunker` |
 | **Built-in tools** | `read` / `write` / `edit` / `bash` factories with sandbox-aware workdirs | `from loomflow.tools import read_tool, write_tool, edit_tool, bash_tool, default_workdir` |
 | **Skills (Anthropic-compatible)** | Packaged playbooks loaded on demand. Three modes coexist: pure markdown, frontmatter-declared subprocess tools (any language), and `tools.py` with `@tool` (Python, in-process). Layered sources with last-wins override. | `from loomflow.skills import Skill, SkillRegistry, SkillSource, SkillMetadata, SkillError`; `Agent(skills=...)` |
