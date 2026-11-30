@@ -7,6 +7,29 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+* ``async with graph.transaction() as tx`` on ``Neo4jGraph``: several
+  statements as one write transaction, committed together when the
+  block ends and rolled back if it raises (or is cancelled).
+* ``loomflow.graphdb.SyncNeo4jGraph`` for code that isn't async. It
+  runs the graph on a background event loop of its own: ``query``,
+  ``transaction``, ``schema``, ``add_triples``, and ``run(coro)`` for
+  anything built on ``db.graph`` (the vector store, the fact store).
+* ``GraphError``, the base of everything the graph raises, and
+  ``GraphUnavailable``.
+
+### Changed
+
+* **An unreachable Neo4j server raises ``GraphUnavailable``.** The
+  graph, the vector store, the fact store and the checkpointer used to
+  let the driver's ``ServiceUnavailable`` (or an ``OSError``) through.
+  That exception is now the ``__cause__``. Code that caught the
+  driver's exception should catch ``GraphUnavailable`` (or
+  ``GraphError``). ``CypherError`` is a ``GraphError`` too.
+
 ## [0.22.0] — 2026-11-30
 
 ### Added

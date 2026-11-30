@@ -23,6 +23,7 @@ from loomflow.graphdb import (
     CypherError,
     CypherNotReadOnly,
     CypherTimeout,
+    GraphUnavailable,
     Neo4jGraph,
     ServerInfo,
     Triple,
@@ -1098,9 +1099,10 @@ async def test_server_errors_become_cypher_errors(fake: _FakeDriver) -> None:
         await graph.query("BAD", read_only=True)  # raised by the EXPLAIN
     with pytest.raises(CypherTimeout, match="timed out"):
         await graph.query("SLOW")
-    # Not a server error: the driver's own exception propagates.
-    with pytest.raises(ConnectionError):
+    # No server to reach: one error type, the driver's as its cause.
+    with pytest.raises(GraphUnavailable) as down:
         await graph.query("DOWN")
+    assert isinstance(down.value.__cause__, ConnectionError)
     with pytest.raises(CypherError, match="empty"):
         await graph.query("  ")
 
@@ -1469,3 +1471,88 @@ async def test_checkpointer_statements(fake: _FakeDriver) -> None:
     await owned.load("k")
     await owned.aclose()
     assert fake.closed == 1
+
+
+# ---------------------------------------------------------------------------
+# Errors for an unreachable server; the sync facade without a server
+# ---------------------------------------------------------------------------
+
+
+def test_connection_failures_become_graph_unavailable() -> None:
+    from loomflow.graphdb import CypherError, GraphError, GraphUnavailable
+
+    class DriverError(Exception):
+        pass
+
+    class ServiceUnavailable(DriverError):  # the driver's class, by name
+        pass
+
+    class SessionExpired(DriverError):
+        pass
+
+    class ReadServiceUnavailable(ServiceUnavailable):
+        pass
+
+    for exc in (
+        ServiceUnavailable("refused"),
+        SessionExpired("gone"),
+        ReadServiceUnavailable("no reader"),
+        ConnectionRefusedError("refused"),
+    ):
+        wrapped = graph_module._wrap_error(exc)
+        assert isinstance(wrapped, GraphUnavailable) and isinstance(wrapped, GraphError)
+        assert not isinstance(wrapped, CypherError)
+
+    # Other driver errors and the caller's own exceptions pass through.
+    assert graph_module._wrap_error(DriverError("misuse")) is None
+    assert graph_module._wrap_error(ValueError("mine")) is None
+    assert graph_module._wrap_error(GraphUnavailable("already")) is None
+
+    # A server-reported failure is still a CypherError, and a GraphError.
+    server = DriverError("bad")
+    server.code = "Neo.ClientError.Statement.SyntaxError"  # type: ignore[attr-defined]
+    wrapped = graph_module._wrap_error(server)
+    assert type(wrapped) is CypherError and isinstance(wrapped, GraphError)
+
+
+def test_sync_facade_runs_coroutines_and_guards_misuse() -> None:
+    import asyncio
+    import threading
+
+    from loomflow.graphdb import GraphError, SyncNeo4jGraph
+
+    with pytest.raises(ConfigError, match="either graph="):
+        SyncNeo4jGraph("bolt://x", graph=object())  # type: ignore[arg-type]
+
+    db = SyncNeo4jGraph("bolt://127.0.0.1:1", username="neo4j", password="x")
+
+    async def where() -> str:
+        return threading.current_thread().name
+
+    assert db.run(where()) == "loomflow-neo4j"
+
+    async def slow() -> None:
+        await asyncio.sleep(30)
+
+    with pytest.raises(TimeoutError):
+        db.run(slow(), timeout=0.05)
+
+    async def from_a_loop() -> None:
+        with pytest.raises(GraphError, match="running event loop"):
+            db.run(where())
+
+    asyncio.run(from_a_loop())
+
+    async def from_its_own_loop() -> str:
+        try:
+            db.run(where())
+        except GraphError as exc:
+            return str(exc)
+        return ""
+
+    assert "own event loop" in db.run(from_its_own_loop())
+
+    db.close()
+    db.close()  # idempotent
+    with pytest.raises(GraphError, match="closed"):
+        db.run(where())

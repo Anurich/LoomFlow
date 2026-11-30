@@ -40,13 +40,23 @@ Labels, relationship types, property keys and index names can't be
 Cypher parameters. Wherever this module puts one into query text it
 has been validated as a plain identifier and is backtick-quoted;
 values always travel as parameters.
+
+# Transactions, errors, sync callers
+
+``async with graph.transaction() as tx`` runs several statements as
+one write transaction. Everything the graph raises is a
+:class:`~loomflow.graphdb.GraphError`: :class:`CypherError` for a
+statement the server refused, :class:`GraphUnavailable` when there was
+no server to reach. From code that isn't async, use
+:class:`~loomflow.graphdb.SyncNeo4jGraph`.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -56,6 +66,8 @@ from ..core.errors import ConfigError
 from ._cypher import (
     CypherError,
     CypherTimeout,
+    GraphError,
+    GraphUnavailable,
     ServerInfo,
     check_read_only,
     parse_version,
@@ -70,6 +82,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ConstraintInfo",
     "GraphSchema",
+    "GraphTransaction",
     "IndexInfo",
     "Neo4jGraph",
     "PropertyInfo",
@@ -115,14 +128,24 @@ def _import_neo4j() -> Any:
     return neo4j
 
 
-def _wrap_error(exc: BaseException) -> CypherError | None:
-    """A server-reported failure as a :class:`CypherError` (``None`` for
-    anything that isn't one — connection problems propagate as the
-    driver raised them)."""
-    if isinstance(exc, CypherError):
+# Driver exceptions that mean "no server to talk to", by class name
+# (the driver is an optional import, so no isinstance on its types).
+_UNAVAILABLE = frozenset({"ServiceUnavailable", "SessionExpired"})
+
+
+def _wrap_error(exc: BaseException) -> GraphError | None:
+    """A failure as the :class:`GraphError` to raise in its place:
+    :class:`CypherError` for one the server reported,
+    :class:`GraphUnavailable` when there was no server to reach.
+    ``None`` for anything else (it propagates as it is)."""
+    if isinstance(exc, GraphError):
         return None
     code = getattr(exc, "code", None)
     if not isinstance(code, str) or not code.startswith("Neo."):
+        if isinstance(exc, OSError) or any(
+            cls.__name__ in _UNAVAILABLE for cls in type(exc).__mro__
+        ):
+            return GraphUnavailable(f"the Neo4j server can't be reached: {exc}")
         return None
     message = getattr(exc, "message", None) or str(exc)
     if "TransactionTimedOut" in code:
@@ -330,6 +353,55 @@ def _batches(items: list[_T], size: int = _WRITE_BATCH) -> Iterable[list[_T]]:
 # ---------------------------------------------------------------------------
 
 
+class GraphTransaction:
+    """An open write transaction (see :meth:`Neo4jGraph.transaction`).
+
+    Every :meth:`run` belongs to it: they are committed together when
+    the block ends, and none of them happened if it raises.
+    """
+
+    def __init__(self, tx: Any, max_rows: int | None, max_list_items: int | None) -> None:
+        self._tx = tx
+        self._max_rows = max_rows
+        self._max_list_items = max_list_items
+        self._finished = False
+
+    async def run(
+        self,
+        cypher: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run one statement in the transaction; return its rows as
+        plain dicts, like :meth:`Neo4jGraph.query`. A later statement
+        sees what an earlier one wrote."""
+        if self._finished:
+            raise GraphError("this transaction has ended; open a new one")
+        if not isinstance(cypher, str) or not cypher.strip():
+            raise CypherError("the query is empty")
+        limit = self._max_rows if limit is None else limit
+        if limit is not None and (isinstance(limit, bool) or limit < 1):
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        rows: list[dict[str, Any]] = []
+        try:
+            result = await self._tx.run(cypher, dict(params or {}))
+            async for record in result:
+                if limit is not None and len(rows) >= limit:
+                    break
+                rows.append(dict(record.items()))
+            await result.consume()
+        except Exception as exc:
+            wrapped = _wrap_error(exc)
+            if wrapped is None:
+                raise
+            raise wrapped from exc
+        return [
+            {k: to_plain(v, max_list_items=self._max_list_items) for k, v in row.items()}
+            for row in rows
+        ]
+
+
 class Neo4jGraph:
     """One Neo4j database, reached through the async driver.
 
@@ -524,6 +596,46 @@ class Neo4jGraph:
                 raise
             raise wrapped from exc
 
+    @asynccontextmanager
+    async def transaction(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 — the server-side limit
+    ) -> AsyncIterator[GraphTransaction]:
+        """Several statements as one write transaction::
+
+            async with graph.transaction() as tx:
+                await tx.run("CREATE (:Order {id: $id})", {"id": 7})
+                await tx.run("MATCH (s:Stock {sku: $sku}) SET s.left = s.left - 1", {"sku": "a"})
+
+        Leaving the block commits them together; an exception inside it
+        (yours or the server's) rolls all of them back and is raised
+        again. ``timeout`` is the whole transaction's limit in seconds
+        (default: the graph's ``timeout``). Nothing is retried, and
+        statements here are not checked to be read-only.
+        """
+        neo4j = _import_neo4j()
+        driver = await self._get_driver()
+        timeout = self._timeout if timeout is None else timeout
+        try:
+            async with self._session(driver, neo4j, read=False) as session:
+                tx = await session.begin_transaction(timeout=timeout)
+                handle = GraphTransaction(tx, self._max_rows, self._max_list_items)
+                try:
+                    yield handle
+                except BaseException:
+                    handle._finished = True
+                    with anyio.CancelScope(shield=True):
+                        await tx.rollback()
+                    raise
+                handle._finished = True
+                await tx.commit()
+        except Exception as exc:
+            wrapped = _wrap_error(exc)
+            if wrapped is None:
+                raise
+            raise wrapped from exc
+
     async def _check_read_only(
         self,
         cypher: str,
@@ -584,9 +696,10 @@ class Neo4jGraph:
         written — writes and schema commands included — so never pass
         text from a model or a user that way.
 
-        Raises :class:`CypherError` for a statement the server rejects
-        and :class:`CypherTimeout` when it runs past ``timeout`` seconds
-        (default: the graph's ``timeout``).
+        Raises :class:`CypherError` for a statement the server rejects,
+        :class:`CypherTimeout` when it runs past ``timeout`` seconds
+        (default: the graph's ``timeout``), and :class:`GraphUnavailable`
+        when the server can't be reached. All are :class:`GraphError`.
         """
         result = await self._query(
             cypher,

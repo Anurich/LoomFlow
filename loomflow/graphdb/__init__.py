@@ -20,25 +20,39 @@ Optional dependency::
     pip install 'loomflow[neo4j]'
 """
 
-from ._cypher import CypherError, CypherNotReadOnly, CypherTimeout, ServerInfo
+from ._cypher import (
+    CypherError,
+    CypherNotReadOnly,
+    CypherTimeout,
+    GraphError,
+    GraphUnavailable,
+    ServerInfo,
+)
 from .neo4j import (
     ConstraintInfo,
     GraphSchema,
+    GraphTransaction,
     IndexInfo,
     Neo4jGraph,
     PropertyInfo,
     Triple,
 )
+from .sync import SyncGraphTransaction, SyncNeo4jGraph
 
 __all__ = [
     "ConstraintInfo",
     "CypherError",
     "CypherNotReadOnly",
     "CypherTimeout",
+    "GraphError",
     "GraphSchema",
+    "GraphTransaction",
+    "GraphUnavailable",
     "IndexInfo",
     "Neo4jGraph",
     "PropertyInfo",
     "ServerInfo",
+    "SyncGraphTransaction",
+    "SyncNeo4jGraph",
     "Triple",
 ]

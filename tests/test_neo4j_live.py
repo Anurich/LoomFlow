@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
@@ -29,8 +30,11 @@ from loomflow.graphdb import (
     CypherError,
     CypherNotReadOnly,
     CypherTimeout,
+    GraphError,
+    GraphUnavailable,
     Neo4jGraph,
     ServerInfo,
+    SyncNeo4jGraph,
     Triple,
 )
 from loomflow.loader.base import Chunk
@@ -1946,3 +1950,172 @@ async def test_workflow_resumes_from_a_neo4j_checkpoint(graph: Neo4jGraph, tag: 
         assert await second.keys() == []  # finished: nothing left behind
     finally:
         await second.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Transactions, an unreachable server, and the sync facade
+# ---------------------------------------------------------------------------
+
+
+async def test_a_transaction_commits_its_statements_together(graph: Neo4jGraph, tag: str) -> None:
+    async with graph.transaction() as tx:
+        await tx.run(f"CREATE (:{tag}Order {{id: $id}})", {"id": 7})
+        seen = await tx.run(f"MATCH (o:{tag}Order) RETURN o.id AS id")
+        await tx.run(f"CREATE (:{tag}Line {{order: $id}})", {"id": 7})
+        # Not visible outside until the block ends.
+        assert await graph.query(f"MATCH (o:{tag}Order) RETURN o.id AS id") == []
+    assert seen == [{"id": 7}]
+    assert await graph.query(f"MATCH (o:{tag}Order) RETURN o.id AS id") == [{"id": 7}]
+    assert await graph.query(f"MATCH (l:{tag}Line) RETURN count(l) AS n") == [{"n": 1}]
+    with pytest.raises(GraphError, match="has ended"):
+        await tx.run("RETURN 1")
+
+
+async def test_a_failed_transaction_writes_nothing(graph: Neo4jGraph, tag: str) -> None:
+    with pytest.raises(RuntimeError, match="mine"):
+        async with graph.transaction() as tx:
+            await tx.run(f"CREATE (:{tag}Order {{id: 1}})")
+            raise RuntimeError("mine")
+    with pytest.raises(CypherError) as caught:
+        async with graph.transaction() as tx:
+            await tx.run(f"CREATE (:{tag}Order {{id: 2}})")
+            await tx.run("THIS IS NOT CYPHER")
+    assert "SyntaxError" in (caught.value.code or "")
+    assert await graph.query(f"MATCH (o:{tag}Order) RETURN count(o) AS n") == [{"n": 0}]
+
+
+async def test_a_cancelled_transaction_rolls_back(graph: Neo4jGraph, tag: str) -> None:
+    with anyio.move_on_after(0.3):
+        async with graph.transaction() as tx:
+            await tx.run(f"CREATE (:{tag}Order {{id: 3}})")
+            await anyio.sleep(30)
+    assert await graph.query(f"MATCH (o:{tag}Order) RETURN count(o) AS n") == [{"n": 0}]
+
+
+async def test_transaction_rows_are_plain_and_limited(graph: Neo4jGraph, tag: str) -> None:
+    async with graph.transaction() as tx:
+        rows = await tx.run(f"CREATE (n:{tag}Thing {{name: 'a'}}) RETURN n")
+        assert rows[0]["n"]["properties"] == {"name": "a"}
+        assert len(await tx.run("UNWIND range(1, 50) AS i RETURN i", limit=5)) == 5
+        with pytest.raises(CypherError, match="empty"):
+            await tx.run("  ")
+
+
+async def test_an_unreachable_server_raises_graph_unavailable() -> None:
+    down = Neo4jGraph("bolt://127.0.0.1:1", username="neo4j", password="x")
+    try:
+        for read_only in (False, True):
+            with pytest.raises(GraphUnavailable) as caught:
+                await down.query("RETURN 1", read_only=read_only)
+            assert isinstance(caught.value, GraphError)
+            assert type(caught.value.__cause__).__name__ == "ServiceUnavailable"
+        with pytest.raises(GraphUnavailable):
+            async with down.transaction() as tx:
+                await tx.run("RETURN 1")
+        store = Neo4jVectorStore(EMB, graph=down, index_name="x_vec", node_label="XChunk")
+        with pytest.raises(GraphUnavailable):
+            await store.count()
+    finally:
+        await down.aclose()
+
+
+async def test_wrong_credentials_are_a_cypher_error() -> None:
+    wrong = Neo4jGraph(URL, username="neo4j", password="definitely-not-the-password")
+    try:
+        with pytest.raises(CypherError) as caught:
+            await wrong.query("RETURN 1")
+        assert "Security" in (caught.value.code or "")
+        assert not isinstance(caught.value, GraphUnavailable)
+    finally:
+        await wrong.aclose()
+
+
+def _sync_connect() -> SyncNeo4jGraph:
+    return SyncNeo4jGraph(
+        URL,
+        username=os.environ.get("JEEVES_TEST_NEO4J_USER"),
+        password=os.environ.get("JEEVES_TEST_NEO4J_PASSWORD"),
+        database=os.environ.get("JEEVES_TEST_NEO4J_DATABASE"),
+    )
+
+
+def _sync_scenario(tag: str) -> dict[str, Any]:
+    """Everything a non-async caller does, from a plain thread."""
+    out: dict[str, Any] = {}
+    with _sync_connect() as db:
+        out["version"] = db.verify().version
+        try:
+            with db.transaction() as tx:
+                tx.run(f"CREATE (:{tag}Order {{id: 1}})")
+                tx.run(f"CREATE (:{tag}Order {{id: 2}})")
+            out["committed"] = db.query(f"MATCH (o:{tag}Order) RETURN count(o) AS n")
+            try:
+                with db.transaction() as tx:
+                    tx.run(f"CREATE (:{tag}Order {{id: 3}})")
+                    raise RuntimeError("mine")
+            except RuntimeError as exc:
+                out["raised"] = str(exc)
+            out["after_rollback"] = db.query(f"MATCH (o:{tag}Order) RETURN count(o) AS n")
+            try:
+                db.query(f"CREATE (:{tag}Bad)", read_only=True)
+            except CypherNotReadOnly:
+                out["guard"] = True
+            store = Neo4jVectorStore(
+                EMB, graph=db.graph, index_name=f"{tag}_svec", node_label=f"{tag}SChunk"
+            )
+            db.run(store.add([Chunk(content="graph database"), Chunk(content="tea")], ids=["1", "2"]))
+            out["hits"] = [r.id for r in db.run(store.search("graph database", k=1))]
+            out["schema"] = f"{tag}Order" in db.schema_text(refresh=True)
+
+            def worker(i: int) -> int:
+                return int(db.query("RETURN $i AS i", {"i": i})[0]["i"])
+
+            threads: list[threading.Thread] = []
+            results: list[int] = []
+            for i in range(8):
+                t = threading.Thread(target=lambda i=i: results.append(worker(i)))
+                threads.append(t)
+                t.start()
+            for t in threads:
+                t.join(30)
+            out["threads"] = sorted(results)
+        finally:
+            db.query(
+                "MATCH (n) WHERE any(l IN labels(n) WHERE l STARTS WITH $tag) DETACH DELETE n",
+                {"tag": tag},
+            )
+            for row in db.query(
+                "SHOW CONSTRAINTS YIELD name WHERE name CONTAINS $tag RETURN name", {"tag": tag}
+            ):
+                db.query(f"DROP CONSTRAINT `{row['name']}` IF EXISTS")
+            for row in db.query(
+                "SHOW INDEXES YIELD name WHERE name CONTAINS $tag RETURN name", {"tag": tag}
+            ):
+                db.query(f"DROP INDEX `{row['name']}` IF EXISTS")
+    try:
+        db.query("RETURN 1")
+    except GraphError as exc:
+        out["closed"] = str(exc)
+    return out
+
+
+async def test_the_sync_facade_from_a_plain_thread(tag: str) -> None:
+    out = await anyio.to_thread.run_sync(_sync_scenario, tag)
+    assert out["version"] >= (5, 18, 0)
+    assert out["committed"] == [{"n": 2}]
+    assert out["raised"] == "mine"
+    assert out["after_rollback"] == [{"n": 2}]
+    assert out["guard"] is True
+    assert out["hits"] == ["1"]
+    assert out["schema"] is True
+    assert out["threads"] == list(range(8))
+    assert "closed" in out["closed"]
+
+
+async def test_the_sync_facade_refuses_to_block_an_event_loop() -> None:
+    db = await anyio.to_thread.run_sync(_sync_connect)
+    try:
+        with pytest.raises(GraphError, match="running event loop"):
+            db.query("RETURN 1")
+    finally:
+        await anyio.to_thread.run_sync(db.close)
