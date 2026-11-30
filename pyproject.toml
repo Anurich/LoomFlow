@@ -31,7 +31,7 @@ postgres = ["asyncpg>=0.29.0", "pgvector>=0.2.5"]
 chroma = ["chromadb>=0.5.0"]
 redis = ["redis>=5.0.0"]
 # Neo4j: loomflow.graphdb.Neo4jGraph (Cypher, schema, agent tools),
-# Neo4jVectorStore, Neo4jFactStore, Neo4jCheckpointer. Server 5.18+.
+# Neo4jVectorStore, Neo4jFactStore, Neo4jCheckpointer. Server 5.26+ / 2025+.
 neo4j = ["neo4j>=5.25"]
 voyage = ["voyageai>=0.2.0"]
 cohere = ["cohere>=5.0.0"]

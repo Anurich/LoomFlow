@@ -1255,6 +1255,56 @@ async def test_schema_is_built_from_the_built_in_procedures(fake: _FakeDriver) -
     assert await graph.schema(refresh=True) is not schema and len(fake.calls) > before
 
 
+async def test_schema_types_are_the_same_names_on_neo4j_5(fake: _FakeDriver) -> None:
+    """Neo4j 5 reports storage type names (``Long``, ``StringArray``);
+    2025+ reports Cypher ones. The schema uses the Cypher names."""
+    legacy = {
+        "s": "String",
+        "i": "Long",
+        "f": "Double",
+        "b": "Boolean",
+        "tags": "StringArray",
+        "vec": "DoubleArray",
+        "ids": "LongArray",
+        "flags": "BooleanArray",
+        "d": "Date",
+        "at": "DateTime",
+        "local": "LocalDateTime",
+        "t": "Time",
+        "lt": "LocalTime",
+        "dur": "Duration",
+        "p": "Point",
+        "raw": "ByteArray",
+    }
+    fake.rows["CALL db.schema.nodeTypeProperties()"] = [
+        {"nodeLabels": ["N"], "propertyName": k, "propertyTypes": [v], "mandatory": True}
+        for k, v in legacy.items()
+    ]
+    fake.rows["CALL db.schema.relTypeProperties()"] = [
+        {"relType": ":`R`", "propertyName": "w", "propertyTypes": ["Double"], "mandatory": True}
+    ]
+    schema = await Neo4jGraph(driver=fake).schema()
+    assert {p.name: p.types[0] for p in schema.nodes["N"]} == {
+        "s": "STRING",
+        "i": "INTEGER",
+        "f": "FLOAT",
+        "b": "BOOLEAN",
+        "tags": "LIST<STRING>",
+        "vec": "LIST<FLOAT>",
+        "ids": "LIST<INTEGER>",
+        "flags": "LIST<BOOLEAN>",
+        "d": "DATE",
+        "at": "ZONED DATETIME",
+        "local": "LOCAL DATETIME",
+        "t": "ZONED TIME",
+        "lt": "LOCAL TIME",
+        "dur": "DURATION",
+        "p": "POINT",
+        "raw": "ByteArray",  # no Cypher name mapped: passed through
+    }
+    assert schema.relationships["R"][0].types == ("FLOAT",)
+
+
 async def test_tools_factory_embeds_the_schema_snapshot(fake: _FakeDriver) -> None:
     graph = Neo4jGraph(driver=fake)
     with pytest.raises(ConfigError, match=r"await graph\.schema\(\)"):

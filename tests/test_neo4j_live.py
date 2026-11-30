@@ -114,6 +114,12 @@ def _store(graph: Neo4jGraph, tag: str, **kwargs: Any) -> Neo4jVectorStore:
     )
 
 
+async def _has_search(graph: Neo4jGraph) -> bool:
+    """Does the REAL server have the SEARCH clause (2026.01+)? Asked
+    before any test pretends the server is older."""
+    return (await graph.server_info()).search_clause
+
+
 def _spy(graph: Neo4jGraph) -> list[str]:
     """Record every statement the graph runs."""
     seen: list[str] = []
@@ -891,15 +897,21 @@ async def _parity_stores(
     "mode",
     ["exact", "in-index", "procedures"],
 )
-async def test_filters_match_the_in_memory_store(graph: Neo4jGraph, tag: str, mode: str) -> None:
+async def test_filters_match_the_in_memory_store(
+    graph: Neo4jGraph, tag: str, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """Every filter gives the same ids, in the same order, with the
     same scores as ``InMemoryVectorStore`` — whichever path answers:
 
     * ``exact`` — no filterable keys: exact search with a WHERE.
-    * ``in-index`` — keys declared filterable: SEARCH ... WHERE.
+    * ``in-index`` — keys declared filterable: SEARCH ... WHERE on
+      2026.01+; on Neo4j 5 the same filters take the exact path, after
+      one warning.
     * ``procedures`` — the pre-2026.01 syntax (``db.index.vector.
-      queryNodes``), forced by pretending the server is older.
+      queryNodes``): what a Neo4j 5 server runs anyway, and forced on
+      a newer one by pretending it is older.
     """
+    has_search = await _has_search(graph)
     kwargs: dict[str, Any] = {}
     if mode == "in-index":
         kwargs["filterable"] = ["year", "flag", "name", "score"]
@@ -930,12 +942,17 @@ async def test_filters_match_the_in_memory_store(graph: Neo4jGraph, tag: str, mo
     used_search = [c for c in seen if "SEARCH node IN (VECTOR INDEX" in c]
     used_where = [c for c in used_search if " WHERE node.`metadata." in c]
     used_procedure = [c for c in seen if "db.index.vector.queryNodes" in c]
-    if mode == "exact":
-        assert used_search and not used_where and not used_procedure
-    elif mode == "in-index":
-        assert len(used_where) >= 40  # 20+ filters x 2 values of k ran inside the index
-    else:
+    warnings = [r for r in caplog.records if "needs the SEARCH clause" in r.message]
+    if mode == "procedures" or not has_search:
         assert used_procedure and not used_search
+        # Declared filterable keys are announced once as not usable here.
+        assert len(warnings) == (1 if mode == "in-index" else 0)
+        assert store._index_filterable == ()
+    elif mode == "exact":
+        assert used_search and not used_where and not used_procedure
+    else:
+        assert len(used_where) >= 40  # 20+ filters x 2 values of k ran inside the index
+        assert not warnings
 
     for bad in _MALFORMED:
         with pytest.raises(FilterError):
@@ -955,14 +972,18 @@ async def test_filter_paths_are_the_documented_ones(graph: Neo4jGraph, tag: str)
         (cypher,) = [c for c in seen if "vector.similarity" in c]
         if "SEARCH node IN" in cypher:
             return "in-index" if "LIMIT $n)" in cypher and " WHERE node." in cypher else "ann"
+        assert "queryNodes" not in cypher  # a filter never post-filters an ANN result
         return "python" if " AND (" not in cypher else "exact"
 
-    assert await path({"year": 2020}) == "in-index"
-    assert await path({"year": {"$gte": 2020, "$lt": 2022}, "flag": True}) == "in-index"
+    # Inside the index where the server has SEARCH; an exact scan on
+    # Neo4j 5, which can't filter inside a vector index.
+    pushed = "in-index" if await _has_search(graph) else "exact"
+    assert await path({"year": 2020}) == pushed
+    assert await path({"year": {"$gte": 2020, "$lt": 2022}, "flag": True}) == pushed
     assert await path({"$and": [{"year": {"$in": [2020, 2021]}}, {"flag": {"$ne": None}}]}) == (
-        "in-index"
+        pushed
     )
-    assert await path({"year": None}) == "in-index"
+    assert await path({"year": None}) == pushed
     # Not expressible inside the index: OR, NOT, $ne, an undeclared key,
     # two tests on one property.
     assert await path({"$or": [{"year": 2020}, {"flag": True}]}) == "exact"
@@ -974,10 +995,16 @@ async def test_filter_paths_are_the_documented_ones(graph: Neo4jGraph, tag: str)
     assert await path({"tags": {"$eq": ["red", "green"]}}) == "python"
     assert await path({"nested": {"a": 1}}) == "python"
 
-    # A filterable key takes scalars only — refused before any write.
+    # A filterable key takes scalars only — refused before any write,
+    # on every server (so the data is the same after an upgrade).
     with pytest.raises(ValueError, match="filterable"):
         await store.add([Chunk(content="x", metadata={"year": [2020]})], ids=["bad"])
     assert await store.get_by_ids(["bad"]) == []
+    # Another store object declaring the same keys opens the same index.
+    again = _store(graph, tag, filterable=["year", "flag"])
+    assert [r.id for r in await again.search("entry 1", k=2, filter={"year": 2020})] == [
+        r.id for r in await mem.search("entry 1", k=2, filter={"year": 2020})
+    ]
 
 
 async def test_search_falls_back_when_the_server_refuses_the_newer_syntax(
@@ -989,9 +1016,20 @@ async def test_search_falls_back_when_the_server_refuses_the_newer_syntax(
     store, mem, _ = await _parity_stores(
         graph, tag, filterable=["year", "flag"], keyword_index_name=f"{tag}_ft"
     )
+    seen = _spy(graph)
     expected_filtered = [r.id for r in await store.search("entry 1", k=4, filter={"year": 2020})]
     expected_lexical = [r.id for r in await store.search_hybrid("entry 4", k=3, alpha=0.0)]
+    assert expected_filtered == [
+        r.id for r in await mem.search("entry 1", k=4, filter={"year": 2020})
+    ]
     assert expected_filtered and expected_lexical
+    if not await _has_search(graph):
+        # A real pre-SEARCH server: nothing to fall back from. It was
+        # never sent the newer syntax, and said once why not.
+        assert not any("SEARCH node IN" in c or "CYPHER 25" in c for c in seen)
+        assert any("db.index.fulltext.queryNodes" in c for c in seen)
+        assert len([r for r in caplog.records if "needs the SEARCH clause" in r.message]) == 1
+        return
 
     original = graph._run
     refused: list[str] = []
@@ -1150,6 +1188,7 @@ async def test_hostile_values_round_trip(graph: Neo4jGraph, tag: str) -> None:
 
 @pytest.mark.parametrize("mode", ["search-clause", "procedures"])
 async def test_hybrid_search(graph: Neo4jGraph, tag: str, mode: str) -> None:
+    has_search = await _has_search(graph)
     if mode == "procedures":
         await graph.server_info()
         graph._info = ServerInfo(version=(5, 20, 0))
@@ -1204,7 +1243,7 @@ async def test_hybrid_search(graph: Neo4jGraph, tag: str, mode: str) -> None:
     assert [r.id for r in await store.search_hybrid("NOT", k=5, alpha=0.0)] == ["h5"]
     assert len(await store.search_hybrid(" ".join(["fox"] * 3000), k=2, alpha=0.0)) == 2
 
-    if mode == "procedures":
+    if mode == "procedures" or not has_search:
         assert any("db.index.fulltext.queryNodes" in c for c in seen)
         assert not any("SEARCH node IN" in c for c in seen)
     else:
@@ -1323,7 +1362,8 @@ async def test_from_existing_index(graph: Neo4jGraph, tag: str) -> None:
     )
     assert opened._label == f"{tag}Chunk" and opened._embedding == "vec"
     assert opened._dimension == DIM and opened._similarity == "cosine"
-    assert opened._index_filterable == ("kind",)
+    # The index carries the filterable keys only where SEARCH can use them.
+    assert opened._index_filterable == (("kind",) if await _has_search(graph) else ())
     assert [r.id for r in await opened.search("two", k=1)] == ["2"]
     assert [r.id for r in await opened.search("two", k=2, filter={"kind": "a"})] == ["1"]
     await opened.add([Chunk(content="three", metadata={"kind": "a"})], ids=["3"])
@@ -1372,8 +1412,16 @@ async def test_index_mismatch_is_an_error(graph: Neo4jGraph, tag: str) -> None:
         ({"node_label": f"{tag}Other"}, "label"),
         ({"embedding_property": "vec"}, "property"),
         ({"similarity": "euclidean"}, "similarity"),
-        ({"filterable": ["year"]}, "filterable"),
     ]
+    if await _has_search(graph):
+        # Keys the index wasn't created with can't be filtered in it.
+        cases.append(({"filterable": ["year"]}, "filterable"))
+    else:
+        # Neo4j 5 never has them in the index: the store opens, and
+        # filters on those keys are exact scans.
+        declared = _store(graph, tag, filterable=["year"])
+        assert [r.id for r in await declared.search("hello", filter={"year": None})] == ["a"]
+        assert declared._index_filterable == ()
     for kwargs, word in cases:
         other = Neo4jVectorStore(
             EMB, graph=graph, **{"index_name": f"{tag}_vec", "node_label": f"{tag}Chunk", **kwargs}

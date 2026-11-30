@@ -1240,7 +1240,8 @@ small support bot offline and tells you how to browse it.
 ## Neo4j — graph tools, GraphRAG, graph memory
 
 One `Neo4jGraph` connection (`pip install 'loomflow[neo4j]'`, Neo4j
-5.18+ or a 2025 / 2026 release, no APOC) backs four things:
+5.26 or a 2025 / 2026 release — tested on 5.26 and 2026.10; no APOC)
+backs four things:
 
 ```python
 from loomflow import Agent

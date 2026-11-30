@@ -24,7 +24,7 @@ with ``EXPLAIN``, then run in READ access mode) and the model gets the
 reason back as a tool error. ``graph.write_tool()`` exists too; it is
 marked destructive, so it asks for approval.
 
-Needs a running Neo4j 5.18+ (or 2025 / 2026) and a model key::
+Needs a running Neo4j 5.26 (or 2025 / 2026) and a model key::
 
     docker run -p 7687:7687 -e NEO4J_AUTH=neo4j/<password> neo4j:latest
     pip install 'loomflow[neo4j,openai]'

@@ -3,8 +3,9 @@
 Chunks are nodes; the vectors live in a native Neo4j vector index, so
 the same database serves similarity search and graph traversal
 (GraphRAG). Lazy import of the ``neo4j`` driver; install with
-``pip install 'loomflow[vectorstore-neo4j]'``. Needs Neo4j 5.18+ (or a
-2025 / 2026 release); no APOC.
+``pip install 'loomflow[vectorstore-neo4j]'``. Tested on Neo4j 5.26 and
+2026.10 (see :mod:`loomflow.graphdb.neo4j` for the supported versions);
+no APOC.
 
 Schema (created by :meth:`Neo4jVectorStore.init_schema`, names
 configurable)::
@@ -37,7 +38,10 @@ Whichever path runs, the result follows the filter contract of
    equality / range / ``$in`` tests, it runs inside the index: still
    approximate search, restricted to matching nodes. If the server
    refuses the predicate (what ``SEARCH`` accepts grew over the 2026
-   releases), path 3 answers instead.
+   releases), path 3 answers instead. Neo4j 5 has no ``SEARCH``:
+   there ``filterable=`` only keeps its scalars-only rule (so the data
+   is ready for an upgrade), a warning says so once, and such filters
+   take path 3.
 3. **Exact search with a WHERE** — any other filter Cypher can express
    (``$or``, ``$not``, ``$ne``, ``$nin``, ``$exists``, list metadata,
    undeclared keys). Every node with the label is scanned and compared
@@ -361,7 +365,7 @@ class Neo4jVectorStore:
             await probe.aclose()
             raise
         store._owns_graph, probe._owns_graph = probe._owns_graph, False
-        store._adopt(row)
+        store._adopt(row, await store._graph.server_info())
         return store
 
     async def aclose(self) -> None:
@@ -386,7 +390,7 @@ class Neo4jVectorStore:
         )
         return {row["name"]: row for row in result.rows}
 
-    def _adopt(self, row: Mapping[str, Any]) -> None:
+    def _adopt(self, row: Mapping[str, Any], info: ServerInfo) -> None:
         """Take the live vector index as the truth about dimension and
         filterable keys — after checking it is the index this store
         was configured for."""
@@ -417,7 +421,8 @@ class Neo4jVectorStore:
             prefix = self._flat("")
             in_index = tuple(p[len(prefix) :] for p in properties[1:] if p.startswith(prefix))
             missing = [k for k in self._filterable if k not in in_index]
-            if missing:
+            # A server without SEARCH never has them in the index.
+            if missing and info.search_clause:
                 problems.append(
                     f"filterable keys {missing} are not in the index (it has {list(in_index)})"
                 )
@@ -440,7 +445,7 @@ class Neo4jVectorStore:
         row = (await self._show_indexes([self._index_name])).get(self._index_name)
         if row is None:
             return False
-        self._adopt(row)
+        self._adopt(row, await self._graph.server_info())
         return True
 
     async def init_schema(self, dimension: int | None = None) -> None:
@@ -471,7 +476,16 @@ class Neo4jVectorStore:
             # Check what is already there before creating anything, so a
             # mismatch leaves the database as it was.
             if self._index_name in existing:
-                self._adopt(existing[self._index_name])
+                self._adopt(existing[self._index_name], info)
+            if self._filterable and not info.search_clause and not self._pushdown_warned:
+                self._pushdown_warned = True
+                logger.warning(
+                    "Neo4jVectorStore: filterable=%s needs the SEARCH clause "
+                    "(Neo4j 2026.01+); this server is %s, so filters on those keys "
+                    "run as an exact scan",
+                    list(self._filterable),
+                    ".".join(map(str, info.version)),
+                )
             keyword = existing.get(self._keyword_index or "")
             if keyword is not None and (
                 keyword["type"] != "FULLTEXT"
@@ -570,9 +584,8 @@ class Neo4jVectorStore:
         # An id repeated in one call upserts onto itself: last wins.
         unique_ids, unique_chunks = dedupe_last(assigned, chunks)
         await self._ready()
-        # Until the index exists the declared keys are the filterable
-        # ones; afterwards the index says which are.
-        filterable = self._index_filterable if self._index_known else self._filterable
+        # Declared keys and the keys the live index filters on.
+        filterable = tuple(dict.fromkeys((*self._filterable, *self._index_filterable)))
         # Serialise metadata BEFORE embedding: a failure here shouldn't
         # cost an embedding call.
         rows: list[dict[str, Any]] = [

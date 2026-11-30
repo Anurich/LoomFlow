@@ -11,8 +11,8 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
 ### Added
 
-* **Neo4j** (``pip install 'loomflow[neo4j]'``; server 5.18+ or a
-  2025 / 2026 release; no APOC). Everything runs on the async driver,
+* **Neo4j** (``pip install 'loomflow[neo4j]'``; server 5.26 or a
+  2025 / 2026 release, tested on 5.26.33 and 2026.10.2; no APOC). Everything runs on the async driver,
   imported lazily, over one shared connection:
   * ``loomflow.graphdb.Neo4jGraph`` — ``query()`` returns plain dicts
     (nodes, relationships, paths, temporal and spatial values

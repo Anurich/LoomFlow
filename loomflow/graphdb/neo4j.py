@@ -13,9 +13,10 @@ is useful on its own::
     agent = Agent("Answer from the graph.", tools=await graph.tools())
 
 Lazy import of the ``neo4j`` driver; install with
-``pip install 'loomflow[neo4j]'``. Needs Neo4j 5.18 or newer (or a
-2025 / 2026 calendar release); no APOC. The driver's async API runs on
-asyncio only (not trio).
+``pip install 'loomflow[neo4j]'``. Supported servers: Neo4j 5.26 (LTS) and the
+2025 / 2026 calendar releases — tested on 5.26.33 and 2026.10.2.
+5.18–5.25 are accepted but untested; older servers are refused.
+No APOC. The driver's async API runs on asyncio only (not trio).
 
 # Read-only queries
 
@@ -79,6 +80,9 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+# Below this the ``vector.similarity.*`` functions don't exist. The
+# versions actually tested are 5.26 and 2026.10 (see the module
+# docstring).
 MIN_VERSION = (5, 18, 0)
 # Extra seconds the client waits past the server-side transaction
 # timeout before giving up on its own.
@@ -226,9 +230,32 @@ class GraphSchema:
         return "\n".join(lines)
 
 
+# Neo4j 5 reports property types by their storage names; 2025+ uses
+# the Cypher type names. One vocabulary for both.
+_LEGACY_TYPES = {
+    "String": "STRING",
+    "Long": "INTEGER",
+    "Double": "FLOAT",
+    "Boolean": "BOOLEAN",
+    "Date": "DATE",
+    "DateTime": "ZONED DATETIME",
+    "LocalDateTime": "LOCAL DATETIME",
+    "Time": "ZONED TIME",
+    "LocalTime": "LOCAL TIME",
+    "Duration": "DURATION",
+    "Point": "POINT",
+}
+
+
 def _clean_type(name: str) -> str:
-    """``"LIST<FLOAT NOT NULL> NOT NULL"`` → ``"LIST<FLOAT>"``."""
-    return name.replace(" NOT NULL", "")
+    """``"LIST<FLOAT NOT NULL> NOT NULL"`` (2025+) and ``"DoubleArray"``
+    (Neo4j 5) → ``"LIST<FLOAT>"``."""
+    name = name.replace(" NOT NULL", "")
+    if name in _LEGACY_TYPES:
+        return _LEGACY_TYPES[name]
+    if name.endswith("Array") and name[:-5] in _LEGACY_TYPES:
+        return f"LIST<{_LEGACY_TYPES[name[:-5]]}>"
+    return name
 
 
 def _merge_property(
@@ -405,7 +432,7 @@ class Neo4jGraph:
             if info.version < MIN_VERSION:
                 raise ConfigError(
                     f"Neo4j {'.'.join(map(str, info.version))} is too old: "
-                    "loomflow needs 5.18 or newer"
+                    "loomflow supports 5.26 and newer (5.18-5.25 untested)"
                 )
             self._info = info
         return self._info
