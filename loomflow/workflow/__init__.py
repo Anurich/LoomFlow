@@ -106,6 +106,7 @@ from .checkpoint import (
     encode_state,
     fingerprint,
 )
+from .neo4j_checkpoint import Neo4jCheckpointer
 
 if TYPE_CHECKING:
     # ``Agent`` isn't referenced in annotations here (we import it
@@ -122,6 +123,7 @@ __all__ = [
     "END",
     "START",
     "InMemoryCheckpointer",
+    "Neo4jCheckpointer",
     "SqliteCheckpointer",
     "Workflow",
     "WorkflowCheckpointError",

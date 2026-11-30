@@ -15,6 +15,9 @@ Two stores ship here:
   :class:`~loomflow.runtime.SqliteRuntime` journals to; the table is
   its own.
 
+A third, :class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`,
+lives in its own module (it needs the optional ``neo4j`` driver).
+
 A store holds one opaque blob per key and implements
 :class:`WorkflowCheckpointer` (``load`` / ``save`` / ``delete``), so a
 Redis or Postgres one is a few lines.
