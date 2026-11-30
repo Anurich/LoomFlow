@@ -980,6 +980,41 @@ async def test_filter_paths_are_the_documented_ones(graph: Neo4jGraph, tag: str)
     assert await store.get_by_ids(["bad"]) == []
 
 
+async def test_search_falls_back_when_the_server_refuses_the_newer_syntax(
+    graph: Neo4jGraph, tag: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SEARCH gained full-text indexes and more filter predicates over
+    the 2026 releases. A server that refuses either is still answered
+    — by the procedure, or by the exact path — with the same result."""
+    store, mem, _ = await _parity_stores(
+        graph, tag, filterable=["year", "flag"], keyword_index_name=f"{tag}_ft"
+    )
+    expected_filtered = [r.id for r in await store.search("entry 1", k=4, filter={"year": 2020})]
+    expected_lexical = [r.id for r in await store.search_hybrid("entry 4", k=3, alpha=0.0)]
+    assert expected_filtered and expected_lexical
+
+    original = graph._run
+    refused: list[str] = []
+
+    async def older_server(cypher: str, *args: Any, **kwargs: Any) -> Any:
+        if "FULLTEXT INDEX" in cypher or " WHERE node.`metadata." in cypher:
+            refused.append(cypher)
+            raise CypherError("SyntaxError: nope", code="Neo.ClientError.Statement.SyntaxError")
+        return await original(cypher, *args, **kwargs)
+
+    graph._run = older_server  # type: ignore[method-assign]
+    for _ in range(2):
+        hits = await store.search("entry 1", k=4, filter={"year": 2020})
+        assert [r.id for r in hits] == expected_filtered
+        lexical = await store.search_hybrid("entry 4", k=3, alpha=0.0)
+        assert [r.id for r in lexical] == expected_lexical
+    # Full-text switched to the procedure after one refusal; the filter
+    # is retried in the index each time (other filters may be accepted).
+    assert len([c for c in refused if "FULLTEXT INDEX" in c]) == 1
+    assert len([c for c in refused if "VECTOR INDEX" in c]) == 2
+    assert len([r for r in caplog.records if "refused a filter" in r.message]) == 1
+
+
 async def test_python_filter_widens_until_k_match(graph: Neo4jGraph, tag: str) -> None:
     """A filter only Python can decide still returns k matches when
     they are far down the ranking."""

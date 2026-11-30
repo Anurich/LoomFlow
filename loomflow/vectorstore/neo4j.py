@@ -35,7 +35,9 @@ Whichever path runs, the result follows the filter contract of
 2. **In the index** (Neo4j 2026.01+) — when every key the filter uses
    was named in ``filterable=`` and the filter is an ``AND`` of
    equality / range / ``$in`` tests, it runs inside the index: still
-   approximate search, restricted to matching nodes.
+   approximate search, restricted to matching nodes. If the server
+   refuses the predicate (what ``SEARCH`` accepts grew over the 2026
+   releases), path 3 answers instead.
 3. **Exact search with a WHERE** — any other filter Cypher can express
    (``$or``, ``$not``, ``$ne``, ``$nin``, ``$exists``, list metadata,
    undeclared keys). Every node with the label is scanned and compared
@@ -67,6 +69,7 @@ from ..core.errors import ConfigError
 from ..core.protocols import Embedder
 from ..graphdb._cypher import (
     CypherError,
+    CypherTimeout,
     ServerInfo,
     lucene_query,
     quote,
@@ -247,6 +250,10 @@ class Neo4jVectorStore:
         self._index_filterable: tuple[str, ...] = ()
         self._index_known = False
         self._schema_done = False
+        # Cleared if the server turns out not to take a full-text index
+        # in SEARCH (the procedure is used from then on).
+        self._fulltext_search = True
+        self._pushdown_warned = False
         self._lock = anyio.Lock()
 
     @property
@@ -712,7 +719,7 @@ class Neo4jVectorStore:
 
     def _fulltext_cypher(self, info: ServerInfo) -> str:
         label = quote(self._label)
-        if info.search_clause:
+        if info.search_clause and self._fulltext_search:
             head = (
                 f"CYPHER 25 MATCH (node:{label}) SEARCH node IN (FULLTEXT INDEX "
                 f"{quote(self._keyword_index or '')} FOR $t LIMIT $n) SCORE AS score "
@@ -755,9 +762,26 @@ class Neo4jVectorStore:
                 filter, filterable=self._index_filterable, metadata_property=self._metadata
             )
             if pushed is not None:
-                return (await self._graph._run(
-                    self._ann_cypher(info, pushed[0], vectors), {**params, **pushed[1]}, read=True
-                )).rows
+                try:
+                    return (await self._graph._run(
+                        self._ann_cypher(info, pushed[0], vectors),
+                        {**params, **pushed[1]},
+                        read=True,
+                    )).rows
+                except CypherTimeout:
+                    raise
+                except CypherError as exc:
+                    # Which predicates SEARCH accepts grew over the
+                    # 2026 releases. One this server refuses is answered
+                    # by the exact path below: same result, more work.
+                    if not self._pushdown_warned:
+                        self._pushdown_warned = True
+                        logger.warning(
+                            "Neo4jVectorStore: the server refused a filter inside "
+                            "vector index %s (%s); answering with an exact scan instead",
+                            self._index_name,
+                            exc,
+                        )
 
         params.pop("index", None)
         params["dimension"] = self._dimension
@@ -833,15 +857,22 @@ class Neo4jVectorStore:
         full-text index can't filter, so the filter is applied in
         Python over a read that widens until ``n`` match."""
         info = await self._graph.server_info()
-        cypher = self._fulltext_cypher(info)
-        params: dict[str, Any] = {"t": lucene}
-        if not info.search_clause:
-            params["index"] = self._keyword_index
         fetch = n
         while True:
+            params: dict[str, Any] = {"t": lucene, "n": fetch}
+            by_search = info.search_clause and self._fulltext_search
+            if not by_search:
+                params["index"] = self._keyword_index
             try:
-                rows = (await self._graph._run(cypher, {**params, "n": fetch}, read=True)).rows
+                rows = (
+                    await self._graph._run(self._fulltext_cypher(info), params, read=True)
+                ).rows
             except CypherError as exc:
+                if by_search and exc.code == "Neo.ClientError.Statement.SyntaxError":
+                    # SEARCH took vector indexes before it took
+                    # full-text ones; fall back to the procedure.
+                    self._fulltext_search = False
+                    continue
                 if self._keyword_index not in await self._show_indexes(
                     [self._keyword_index or ""]
                 ):
