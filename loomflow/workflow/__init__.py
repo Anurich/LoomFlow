@@ -117,6 +117,7 @@ from ._runtime import (
     WorkflowRequest,
     WorkflowRoutingError,
     WorkflowState,
+    _as_pause,
     _current_state,
     _Frame,
     _frame_var,
@@ -125,12 +126,14 @@ from ._runtime import (
     _wants_state,
     _with_policy,
     pause,
+    pause_for_approval,
 )
 from .checkpoint import (
     InMemoryCheckpointer,
     SqliteCheckpointer,
     WorkflowCheckpointer,
     WorkflowCheckpointError,
+    WorkflowStoredError,
     check_value,
     checkpoint_key,
     decode_state,
@@ -170,7 +173,9 @@ __all__ = [
     "WorkflowResult",
     "WorkflowRoutingError",
     "WorkflowState",
+    "WorkflowStoredError",
     "pause",
+    "pause_for_approval",
     "step",
 ]
 
@@ -355,7 +360,7 @@ async def _run_branches(
     limiter = anyio.CapacityLimiter(max_concurrency if max_concurrency is not None else max(count, 1))
     failures: list[BaseException] = []
     interrupts: dict[int, _Interrupted] = {}
-    pauses: dict[int, list[tuple[str, Any]]] = {}
+    pauses: dict[int, _PauseSignal] = {}
 
     async def _one(i: int, scope: anyio.CancelScope) -> None:
         label = labels[i]
@@ -372,8 +377,11 @@ async def _run_branches(
             ):
                 try:
                     results[i] = await fns[i](values[i])
-                except _PauseSignal as signal:
-                    pauses[i] = signal.requests
+                except BaseException as exc:
+                    signal = _as_pause(exc)
+                    if signal is None:
+                        raise
+                    pauses[i] = signal
                     return
             if isinstance(results[i], _Interrupted):
                 # An interrupted Agent / Workflow branch stops the
@@ -424,7 +432,12 @@ async def _run_branches(
             interrupts[first].output, f"{labels[first]}:{interrupts[first].reason}"
         )
     if pauses:
-        raise _PauseSignal([request for i in sorted(pauses) for request in pauses[i]])
+        keep: dict[str, int] = {}
+        for signal in pauses.values():
+            keep.update(signal.keep)
+        raise _PauseSignal(
+            [request for i in sorted(pauses) for request in pauses[i].requests], keep
+        )
     if frame is not None:
         for branch in writes:
             frame.writes.extend(branch)
@@ -1150,10 +1163,10 @@ class Workflow:
         ``max_concurrency`` caps how many items run at once (default:
         all of them). A failing item cancels the others and fails the
         node, unless ``return_exceptions=True``: then the exception
-        object takes that item's place in the list (an exception can't
-        be stored in a checkpoint, so with ``checkpointer=`` follow the
-        map with a node that turns the list into something storable —
-        or catch the error inside ``fn`` and return a value).
+        object takes that item's place in the list. (A checkpoint
+        keeps an exception's type name and message; after a resume
+        that place holds a :class:`WorkflowStoredError`. Test failed
+        items with ``isinstance(item, Exception)``.)
 
         With a checkpointer every finished item is saved as it
         completes, so a run that stops halfway redoes only the items
@@ -1863,14 +1876,29 @@ class Workflow:
                 run_meta.setdefault("_route_original_input", input)
 
             # ---- shared state -----------------------------------
-            wf_state: dict[str, Any]
+            # ``base_state`` plus the writes in ``write_log``, applied
+            # in the order of the graph (loop iteration, depth, node
+            # declaration, visit) — never the order siblings happened
+            # to finish in. ``wf_state`` is that sum, kept current.
+            base_state: dict[str, Any]
+            write_log: list[tuple[tuple[int, int, int, int, int], str, Any]] = []
             if restored is not None:
-                wf_state = dict(restored["state"])
+                base_state = dict(restored["state"])
+                write_log = [(tuple(order), key, value) for order, key, value in restored["writes"]]
             else:
-                wf_state = copy.deepcopy(self._state)
-                wf_state.update(state or {})
-                if checkpointer is not None and wf_state:
-                    check_value(wf_state, f"the starting state of workflow {self.name!r}")
+                base_state = copy.deepcopy(self._state)
+                base_state.update(state or {})
+                if checkpointer is not None and base_state:
+                    check_value(base_state, f"the starting state of workflow {self.name!r}")
+            wf_state: dict[str, Any] = {}
+
+            def _fold() -> None:
+                wf_state.clear()
+                wf_state.update(_isolated(base_state))
+                for _, key, value in write_log:
+                    _reduce(wf_state, self._reducers, key, value)
+
+            _fold()
 
             yield Event(
                 kind=EventKind.WORKFLOW_STARTED,
@@ -1957,7 +1985,7 @@ class Workflow:
             # ``active`` / ``running``) so a join below it keeps
             # waiting, but holds no worker.
             paused: dict[str, list[tuple[str, Any]]] = {}
-            answers: dict[str, list[Any]] = {}
+            answers: dict[str, list[tuple[Any, Any]]] = {}
             # What a fan-out / map node finished before the run
             # stopped: node -> {branch: {"v": result, "w": writes}}.
             partials: dict[str, dict[str, Any]] = {}
@@ -2004,6 +2032,15 @@ class Workflow:
                         for o, w in live
                     ):
                         continue
+                    # A node's iterations run in order: a later one
+                    # waits while an earlier one can still be fed
+                    # (else a slow or paused branch would let them
+                    # swap, and the result would depend on timing).
+                    if any(
+                        w < wave and (o == d or d in reach.get(o, set()))
+                        for o, w in live
+                    ):
+                        continue
                     ready.append((d, wave))
                 if not ready and inflight == 0 and not paused and buffered:
                     return [buffered[0]]
@@ -2033,7 +2070,7 @@ class Workflow:
                 for name, requests in restored["paused"]:
                     paused[name] = [(path, payload) for path, payload in requests]
                 for path, given in restored["answers"]:
-                    answers[path] = list(given)
+                    answers[path] = [(asked, answer) for asked, answer in given]
                 for name, branches in restored["partials"]:
                     partials[name] = {label: part for label, part in branches}
                 earlier = Usage(**restored["usage"])
@@ -2092,12 +2129,16 @@ class Workflow:
                             [n, ref(v)] if latest[n] == i and v is not _DROPPED else [n]
                             for i, (n, v) in enumerate(history)
                         ],
-                        "state": dict(wf_state),
+                        "state": dict(base_state),
+                        "writes": [[list(order), key, value] for order, key, value in write_log],
                         "paused": [
                             [n, [[path, payload] for path, payload in reqs]]
                             for n, reqs in paused.items()
                         ],
-                        "answers": [[path, list(given)] for path, given in answers.items()],
+                        "answers": [
+                            [path, [[asked, answer] for asked, answer in given]]
+                            for path, given in answers.items()
+                        ],
                         "partials": [
                             [n, [[label, part] for label, part in branches.items()]]
                             for n, branches in partials.items()
@@ -2108,10 +2149,39 @@ class Workflow:
                     }
                 )
 
+            unsaved = False  # a branch result waiting for the next save
+
             async def _save() -> None:
                 """Persist the scheduler's state (one atomic write)."""
+                nonlocal unsaved
+                unsaved = False
                 if checkpointer is not None:
                     await checkpointer.save(ckpt_key, _snapshot())
+
+            def _commit(node: str, wave: int, writes: list[tuple[str, Any]]) -> None:
+                """Add a completed node's state writes at their place
+                in the graph's order, and fold away the writes nothing
+                still running can come before."""
+                if writes:
+                    place = (
+                        wave,
+                        rank.get(node, 0),
+                        node_order.get(node, 0),
+                        visit_counts.get(node, 0),
+                    )
+                    for i, (key, value) in enumerate(writes):
+                        write_log.append(((*place, i), key, value))
+                    write_log.sort(key=lambda entry: entry[0])
+                live = [w for (_, w), count in running.items() if count > 0]
+                live += [w for (_, w), buf in pending.items() if buf]
+                floor = min(live) if live else None
+                settled = [e for e in write_log if floor is None or e[0][0] < floor]
+                if settled:
+                    for _, key, value in settled:
+                        _reduce(base_state, self._reducers, key, value)
+                    write_log[:] = [e for e in write_log if not (floor is None or e[0][0] < floor)]
+                if writes or settled:
+                    _fold()
 
             def _requests() -> list[dict[str, Any]]:
                 return [
@@ -2165,16 +2235,18 @@ class Workflow:
                             )
                             try:
                                 out = await fn(val)
-                            except _PauseSignal as signal:
-                                await self._audit(ctx, "step_paused", {"node": node})
-                                await send.send(("paused", node, wave, signal.requests))
-                                return
-                            except Exception as exc:  # noqa: BLE001
-                                await self._audit(
-                                    ctx,
-                                    "step_failed",
-                                    {"node": node, "error": str(exc)},
-                                )
+                            except BaseException as exc:
+                                signal = _as_pause(exc)
+                                if signal is not None:
+                                    await self._audit(ctx, "step_paused", {"node": node})
+                                    await send.send(("paused", node, wave, signal))
+                                    return
+                                if isinstance(exc, Exception):
+                                    await self._audit(
+                                        ctx,
+                                        "step_failed",
+                                        {"node": node, "error": str(exc)},
+                                    )
                                 raise
                             await self._audit(
                                 ctx, "step_completed", {"node": node}
@@ -2274,8 +2346,13 @@ class Workflow:
                             if resume is not None and resume.answer is not _NO_ANSWER:
                                 given = _match_answers(self.name, resume.answer, paused)
                                 check_value(given, "the answer passed to Workflow.resume")
+                                asked = {
+                                    path: payload
+                                    for requests in paused.values()
+                                    for path, payload in requests
+                                }
                                 for path, value in given.items():
-                                    answers.setdefault(path, []).append(value)
+                                    answers.setdefault(path, []).append((asked[path], value))
                                 for name in list(paused):
                                     if any(path in given for path, _ in paused[name]):
                                         del paused[name]
@@ -2300,6 +2377,8 @@ class Workflow:
                             _deliver(first, -1, input, 0)
                             _fire_ready(tg)
                         while inflight > 0:
+                            if unsaved and recv.statistics().current_buffer_used == 0:
+                                await _save()
                             msg_kind, node, wave, data = await recv.receive()
                             if msg_kind == "started":
                                 yield Event(
@@ -2315,7 +2394,9 @@ class Workflow:
                             elif msg_kind == "partial":
                                 label, part = data
                                 partials.setdefault(node, {})[label] = part
-                                await _save()
+                                # Saved once the queue is empty: a
+                                # burst of finished items is one write.
+                                unsaved = True
                             elif msg_kind == "paused":
                                 # The worker is gone; the node stays
                                 # live (``active`` / ``running``) so
@@ -2323,10 +2404,17 @@ class Workflow:
                                 # run on to their own end.
                                 inflight -= 1
                                 check_value(
-                                    [payload for _, payload in data],
+                                    [payload for _, payload in data.requests],
                                     f"what node {node!r} passed to pause()",
                                 )
-                                paused[node] = list(data)
+                                for path, count in data.keep.items():
+                                    # A strict pause asked something
+                                    # new: later answers were for the
+                                    # old question.
+                                    if path in answers:
+                                        del answers[path][count:]
+                                paused[node] = list(data.requests)
+                                data = data.requests
                                 # Saved before it is announced: a
                                 # consumer may stop at this event.
                                 await _save()
@@ -2394,8 +2482,7 @@ class Workflow:
                                     p for p in answers if p == node or p.startswith(node + "/")
                                 ]:
                                     del answers[path]
-                                for key, value in writes:
-                                    _reduce(wf_state, self._reducers, key, value)
+                                _commit(node, wave, writes)
                                 if checkpointer is not None:
                                     for key in {key for key, _ in writes}:
                                         check_value(

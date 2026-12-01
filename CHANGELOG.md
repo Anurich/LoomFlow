@@ -43,6 +43,17 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 * ``add_node(..., join="list")``: the node always receives a list.
 * ``add_router(..., timeout=)``; a router may declare ``state``; each
   router call has a ``loom.workflow.router`` span.
+* ``pause(payload, strict=True)``: an earlier answer is only reused
+  for the same payload; a node that asks something else on its second
+  run pauses again with the new question.
+* ``loomflow.workflow.pause_for_approval``, an Agent
+  ``approval_handler`` that asks through ``pause``: a tool call that
+  needs approval inside an Agent node stops the workflow, and the
+  answer to ``resume`` allows, denies or edits it.
+* ``WorkflowStoredError``: what a checkpoint gives back in place of an
+  exception a ``return_exceptions=True`` map or fan-out left in its
+  output (``type`` and ``message`` kept), so those work with a
+  checkpointer.
 * ``PostgresCheckpointer`` (``loomflow[postgres]``).
 * ``Workflow.run_sync()``.
 * ``WorkflowError`` and ``WorkflowLimitError``,
@@ -79,6 +90,9 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   each other's checkpoint).
 * An Agent node that receives a join's list of texts gets them as
   paragraphs, not Python's ``['a', 'b']``.
+* A node below a loop runs its iterations in order: a later one
+  waits while an earlier one can still receive input. They could swap
+  when one branch was slow, which made ``per_step`` depend on timing.
 
 ## [0.23.0] — 2026-11-30
 

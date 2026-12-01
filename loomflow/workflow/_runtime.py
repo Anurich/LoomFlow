@@ -33,6 +33,7 @@ __all__ = [
     "WorkflowRoutingError",
     "WorkflowState",
     "pause",
+    "pause_for_approval",
 ]
 
 
@@ -88,9 +89,33 @@ class _PauseSignal(BaseException):
     A ``BaseException`` so a node's own ``except Exception`` and its
     retry policy leave it alone."""
 
-    def __init__(self, requests: list[tuple[str, Any]]) -> None:
+    def __init__(
+        self, requests: list[tuple[str, Any]], keep: dict[str, int] | None = None
+    ) -> None:
         super().__init__("workflow paused")
         self.requests = requests
+        # Request id -> how many of its earlier answers still hold (a
+        # ``strict`` pause that asked something new drops the rest).
+        self.keep = keep or {}
+
+
+def _as_pause(exc: BaseException) -> _PauseSignal | None:
+    """``exc`` as one pause, when it is a pause or a task group's
+    exception group holding nothing but pauses (a node that called
+    :func:`pause` from a task it started itself)."""
+    if isinstance(exc, _PauseSignal):
+        return exc
+    if not isinstance(exc, BaseExceptionGroup):
+        return None
+    requests: list[tuple[str, Any]] = []
+    keep: dict[str, int] = {}
+    for inner in exc.exceptions:
+        signal = _as_pause(inner)
+        if signal is None:
+            return None
+        requests.extend(r for r in signal.requests if r not in requests)
+        keep.update(signal.keep)
+    return _PauseSignal(requests, keep)
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +128,7 @@ class _Frame:
     node: str
     path: str
     durable: bool
-    answers: Mapping[str, list[Any]]
+    answers: Mapping[str, list[tuple[Any, Any]]]  # (what was asked, the answer)
     partials: Mapping[str, Any]
     snapshot: Mapping[str, Any]
     reducers: Mapping[str, Callable[[Any, Any], Any]]
@@ -143,7 +168,7 @@ class _Frame:
 _frame_var: ContextVar[_Frame | None] = ContextVar("loomflow_workflow_frame", default=None)
 
 
-def pause(payload: Any = None) -> Any:
+def pause(payload: Any = None, *, strict: bool = False) -> Any:
     """Stop the run here until someone answers.
 
     Call it inside a node of a workflow run with ``checkpointer=``::
@@ -160,9 +185,15 @@ def pause(payload: Any = None) -> Any:
     anything that must not happen twice after the ``pause`` call (or
     make it idempotent), and keep the calls in a node in a fixed
     order: a node that pauses more than once gets its answers back in
-    the order it asked. Call it from the node's own task (or a branch
-    of :meth:`Workflow.parallel` / :meth:`Workflow.add_map`), not from
-    a task the node started itself in a task group of its own.
+    the order it asked. A node whose tasks pause concurrently should
+    pause from one of them at a time, so that order is fixed.
+
+    ``strict=True`` only accepts an earlier answer when it was given
+    to the **same** ``payload``: if the node asks something else this
+    time (an agent that planned a different tool call on its second
+    run), the old answer is dropped and the run pauses again with the
+    new question. Use it when an answer must not be applied to
+    anything but what was shown to the person.
 
     ``payload`` must be storable in a checkpoint (JSON types,
     dataclasses, Pydantic models, ...).
@@ -181,8 +212,51 @@ def pause(payload: Any = None) -> Any:
     index = frame.pause_index
     frame.pause_index += 1
     if index < len(answered):
-        return answered[index]
+        asked, answer = answered[index]
+        if not strict or asked == payload:
+            return answer
+        # Asked something else this time: that answer, and any after
+        # it, were for another question.
+        raise _PauseSignal([(frame.path, payload)], {frame.path: index})
     raise _PauseSignal([(frame.path, payload)])
+
+
+async def pause_for_approval(call: Any, user_id: str | None = None) -> Any:
+    """An Agent ``approval_handler`` that asks through :func:`pause`.
+
+    Give it to an agent that runs as a workflow node, and a tool call
+    its permissions want approved stops the workflow instead of being
+    denied::
+
+        agent = Agent(..., permissions=..., approval_handler=pause_for_approval)
+        wf = Workflow.chain([agent], name="ops")
+        result = await wf.run("clean up the old logs", session_id="s", checkpointer=store)
+        request = result.requests[0].payload     # {"kind": "tool_approval", "tool": ..., "args": ...}
+        await wf.resume("allow", session_id="s", checkpointer=store)
+
+    Answer with ``True`` / ``False``, an action name (``"allow"``,
+    ``"deny"``, ``"remember_allow"``, ``"remember_deny"``), or a dict
+    ``{"action": "edit", "edited_args": {...}, "reason": "..."}``.
+
+    On resume the agent node runs again from its top (unless the agent
+    has a durable runtime), so the model plans again. The answer is
+    only applied if the agent asks to approve the same tool with the
+    same arguments; otherwise the workflow pauses again with the new
+    call.
+    """
+    from ..architecture.base import ApprovalDecision
+
+    answer = pause(
+        {"kind": "tool_approval", "tool": call.tool, "args": dict(call.args or {})},
+        strict=True,
+    )
+    if isinstance(answer, Mapping):
+        return ApprovalDecision(
+            action=answer.get("action", "deny"),
+            reason=answer.get("reason"),
+            edited_args=answer.get("edited_args"),
+        )
+    return answer
 
 
 # ---------------------------------------------------------------------------

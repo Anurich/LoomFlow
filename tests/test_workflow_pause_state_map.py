@@ -1101,3 +1101,251 @@ async def test_changing_a_state_value_in_place_does_not_leak() -> None:
     wf.add_node("n", node, retries=1, retry_backoff=0)
     wf.set_start("n")
     assert (await wf.run("x")).state == {"notes": []}
+
+
+# ---------------------------------------------------------------------------
+# the limits of the first cut
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("slow", ["b", "c"])
+async def test_sibling_state_writes_follow_the_graph_not_the_clock(slow: str) -> None:
+    def branch(tag: str) -> Any:
+        async def _branch(_value: str, state: WorkflowState) -> str:
+            await anyio.sleep(0.03 if tag == slow else 0)
+            state["log"] = [tag]
+            state["last"] = tag
+            return tag
+
+        return _branch
+
+    wf = Workflow("s", reducers={"log": operator.add})
+    wf.add_node("a", lambda v: v)
+    wf.add_node("b", branch("b"))
+    wf.add_node("c", branch("c"))
+    wf.set_start("a")
+    wf.add_edge("a", "b")
+    wf.add_edge("a", "c")
+    result = await wf.run("x")
+    assert result.state == {"log": ["b", "c"], "last": "c"}
+
+
+async def test_state_order_survives_a_restart_between_siblings() -> None:
+    boom = {"on": True}
+
+    async def b(_value: str, state: WorkflowState) -> str:
+        await anyio.sleep(0.03)
+        if boom["on"]:
+            raise RuntimeError("down")
+        state["log"] = ["b"]
+        return "b"
+
+    async def c(_value: str, state: WorkflowState) -> str:
+        state["log"] = ["c"]
+        return "c"
+
+    wf = Workflow("s", reducers={"log": operator.add})
+    wf.add_node("a", lambda v: v)
+    wf.add_node("b", b)
+    wf.add_node("c", c)
+    wf.set_start("a")
+    wf.add_edge("a", "b")
+    wf.add_edge("a", "c")
+    store = InMemoryCheckpointer()
+    with pytest.raises(RuntimeError):
+        await wf.run("x", session_id="s", checkpointer=store)
+    boom["on"] = False
+    assert (await wf.resume(session_id="s", checkpointer=store)).state == {"log": ["b", "c"]}
+
+
+async def test_loop_state_accumulates_in_iteration_order() -> None:
+    async def body(value: int, state: WorkflowState) -> int:
+        state["seen"] = [value]
+        return value + 1
+
+    wf = Workflow("loop", reducers={"seen": operator.add})
+    wf.add_node("body", body)
+    wf.set_start("body")
+    wf.add_router("body", lambda v: "again" if v < 4 else "end", {"again": "body", "end": END})
+    assert (await wf.run(0)).state == {"seen": [0, 1, 2, 3]}
+
+
+async def test_pause_from_a_task_the_node_started_itself() -> None:
+    async def node(value: str) -> str:
+        answers: list[Any] = []
+
+        async def child() -> None:
+            answers.append(pause("from a child task"))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(child)
+        return f"{value}:{answers[0]}"
+
+    wf = Workflow.chain([node], name="w")
+    store = InMemoryCheckpointer()
+    first = await wf.run("x", session_id="s", checkpointer=store)
+    assert first.paused and first.requests[0].payload == "from a child task"
+    assert (await wf.resume("ok", session_id="s", checkpointer=store)).output == "x:ok"
+
+
+async def test_a_failed_map_item_survives_a_checkpoint() -> None:
+    from loomflow.workflow import WorkflowStoredError
+
+    boom = {"on": True}
+
+    async def work(item: int) -> int:
+        if item == 2:
+            raise ValueError("two")
+        return item
+
+    async def after(items: list[Any]) -> list[Any]:
+        if boom["on"]:
+            raise RuntimeError("down")
+        return items
+
+    wf = Workflow("m")
+    wf.add_map("each", work, return_exceptions=True)
+    wf.add_node("after", after)
+    wf.set_start("each")
+    wf.add_edge("each", "after")
+    store = InMemoryCheckpointer()
+    with pytest.raises(RuntimeError):
+        await wf.run([1, 2, 3], session_id="s", checkpointer=store)
+    boom["on"] = False
+    done = await wf.resume(session_id="s", checkpointer=store)
+    assert done.output[0] == 1 and done.output[2] == 3
+    failed = done.output[1]
+    assert isinstance(failed, Exception) and isinstance(failed, WorkflowStoredError)
+    assert (failed.type, failed.message, str(failed)) == ("ValueError", "two", "ValueError: two")
+
+    # and a run that never stops still ends (its output is storable now)
+    plain = Workflow.map(work, return_exceptions=True, name="m2")
+    out = (await plain.run([1, 2], session_id="t", checkpointer=store)).output
+    assert out[0] == 1 and isinstance(out[1], ValueError)
+
+
+async def test_a_nodes_iterations_run_in_order_when_a_branch_is_slow_or_paused() -> None:
+    """``head`` fans out to a slow branch and a loop; ``join`` sits
+    below both. Its iterations must not swap, paused or not."""
+
+    def build(pausing: bool) -> Workflow:
+        async def slow(value: int) -> str:
+            if pausing:
+                return f"S{value}:{pause('go?')}"
+            await anyio.sleep(0.05)
+            return f"S{value}:yes"
+
+        async def join(value: Any, state: WorkflowState) -> str:
+            state["joined"] = [value]
+            return f"J({value})"
+
+        wf = Workflow("w", reducers={"joined": operator.add})
+        wf.add_node("head", lambda v: v)
+        wf.add_node("slow", slow)
+        wf.add_node("count", lambda v: v + 1)
+        wf.add_node("join", join)
+        wf.set_start("head")
+        wf.add_edge("head", "slow")
+        wf.add_edge("head", "count")
+        wf.add_edge("slow", "join")
+        wf.add_router("count", lambda v: "again" if v < 2 else "out", {"again": "count", "out": "join"})
+        return wf
+
+    plain = await build(False).run(0)
+    store = InMemoryCheckpointer()
+    wf = build(True)
+    first = await wf.run(0, session_id="s", checkpointer=store)
+    assert first.paused
+    paused = await wf.resume("yes", session_id="s", checkpointer=store)
+    assert paused.per_step == plain.per_step
+    assert paused.state == plain.state
+    assert paused.output == plain.output
+
+
+async def test_a_burst_of_finished_map_items_is_not_one_save_each() -> None:
+    saves = {"n": 0}
+
+    class Spy(InMemoryCheckpointer):
+        async def save(self, key: str, state: bytes) -> None:
+            saves["n"] += 1
+            await super().save(key, state)
+
+    wf = Workflow.map(lambda item: item, name="m")
+    await wf.run(list(range(200)), session_id="s", checkpointer=Spy())
+    assert saves["n"] < 50
+
+
+async def test_strict_pause_does_not_apply_an_answer_to_another_question() -> None:
+    asked = iter(["delete a.txt", "delete EVERYTHING", "delete EVERYTHING"])
+
+    async def node(_value: str) -> str:
+        question = next(asked)
+        return f"{question} -> {pause(question, strict=True)}"
+
+    wf = Workflow.chain([node], name="w")
+    store = InMemoryCheckpointer()
+    first = await wf.run("x", session_id="s", checkpointer=store)
+    assert first.requests[0].payload == "delete a.txt"
+    second = await wf.resume("allow", session_id="s", checkpointer=store)
+    assert second.paused and second.requests[0].payload == "delete EVERYTHING"
+    done = await wf.resume("deny", session_id="s", checkpointer=store)
+    assert done.output == "delete EVERYTHING -> deny"
+
+
+async def test_an_agents_tool_approval_pauses_the_workflow() -> None:
+    from loomflow import Mode, StandardPermissions
+    from loomflow.core.types import ToolCall
+    from loomflow.workflow import pause_for_approval
+
+    ran: list[str] = []
+
+    def delete_file(path: str) -> str:
+        """Delete a file."""
+        ran.append(path)
+        return f"deleted {path}"
+
+    call = ScriptedTurn(
+        tool_calls=[ToolCall(tool="delete_file", args={"path": "old.log"}, destructive=True)]
+    )
+    # The agent node runs twice (it pauses, then reruns from its top),
+    # so the model plans the call twice before it can finish.
+    turns = [call, call, ScriptedTurn(text="done")]
+    agent = Agent(
+        "ops",
+        model=ScriptedModel(list(turns)),
+        tools=[delete_file],
+        permissions=StandardPermissions(mode=Mode.DEFAULT),
+        approval_handler=pause_for_approval,
+        auto_extract=False,
+    )
+
+    wf = Workflow("ops")
+    wf.add_node("agent", agent)
+    wf.set_start("agent")
+    store = InMemoryCheckpointer()
+    first = await wf.run("clean up", session_id="s", checkpointer=store)
+    assert first.paused and ran == []
+    assert first.requests[0].payload == {
+        "kind": "tool_approval",
+        "tool": "delete_file",
+        "args": {"path": "old.log"},
+    }
+    done = await wf.resume("allow", session_id="s", checkpointer=store)
+    assert done.output == "done" and ran == ["old.log"]
+
+    # a denial reaches the agent as a denied tool call
+    agent2 = Agent(
+        "ops",
+        model=ScriptedModel(list(turns)),
+        tools=[delete_file],
+        permissions=StandardPermissions(mode=Mode.DEFAULT),
+        approval_handler=pause_for_approval,
+        auto_extract=False,
+    )
+    wf2 = Workflow("ops2")
+    wf2.add_node("agent", agent2)
+    wf2.set_start("agent")
+    ran.clear()
+    assert (await wf2.run("clean up", session_id="s", checkpointer=store)).paused
+    denied = await wf2.resume({"action": "deny", "reason": "not today"}, session_id="s", checkpointer=store)
+    assert not denied.paused and ran == []

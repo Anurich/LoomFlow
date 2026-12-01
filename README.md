@@ -735,6 +735,11 @@ an answer also continues a run that failed or crashed; the input is
 in the checkpoint. Stores: `InMemoryCheckpointer`, `SqliteCheckpointer`,
 `PostgresCheckpointer`, `Neo4jCheckpointer`.
 
+An Agent node can ask the same way before a risky tool call: give
+the agent `approval_handler=pause_for_approval` (from
+`loomflow.workflow`) and answer the request with `"allow"`, `"deny"`
+or `{"action": "edit", "edited_args": {...}}`.
+
 **Shared state.** A node (or router) that declares a `state`
 parameter reads and writes values every later node can see, so a
 step does not have to pass along what a step three places down needs:
