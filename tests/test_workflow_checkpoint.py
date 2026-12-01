@@ -134,7 +134,8 @@ async def test_a_different_input_is_a_new_request() -> None:
     with pytest.raises(RuntimeError):
         await wf.run("o1", session_id="chat-7", checkpointer=store)
     flaky.failing.clear()
-    result = await wf.run("o2", session_id="chat-7", checkpointer=store)
+    with pytest.warns(UserWarning, match="different input"):
+        result = await wf.run("o2", session_id="chat-7", checkpointer=store)
     assert result.resumed is False
     assert result.output == "notify(ship(charge(o2)))"
     assert flaky.calls == ["charge", "ship", "charge", "ship", "notify"]

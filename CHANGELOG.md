@@ -7,6 +7,79 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+* **Pause a workflow for a person.** A node calls
+  ``loomflow.workflow.pause(payload)``; the run stops (its running
+  siblings finish first), ``WorkflowResult.paused`` is set and
+  ``requests`` lists what was asked. ``Workflow.resume(answer,
+  session_id=..., checkpointer=...)`` runs the node again from its top
+  and ``pause`` returns the answer. Needs a checkpointer; nothing
+  stays running while it waits. Several open requests are answered by
+  id. Events: ``WORKFLOW_STEP_PAUSED``, and ``WORKFLOW_COMPLETED``
+  with ``"paused": True``.
+* ``Workflow.resume()`` / ``resume_stream()`` also continue a run
+  that failed, was interrupted or crashed, without passing the input
+  again (it is stored in the checkpoint).
+* **Shared state.** ``Workflow(state={...}, reducers={...})`` and
+  ``run(state=...)``. A node or router that declares a ``state``
+  parameter gets a ``WorkflowState``; writes are applied when the node
+  completes, saved with the checkpoint, and returned as
+  ``WorkflowResult.state``.
+* **Map over a list.** ``Workflow.map(fn)`` and
+  ``Workflow.add_map(name, fn)`` run a step once per item of the list
+  they receive, concurrently (``max_concurrency=``), with per-item
+  ``timeout`` / ``retries``.
+* ``Workflow.stream(..., nested=True)`` passes on the events of Agent
+  and nested Workflow nodes (model chunks, tool calls), tagged
+  ``payload["workflow_node"]``.
+* ``retry_on=`` on ``add_node`` / ``add_map`` / ``@step`` and the
+  shortcut constructors, and ``NonRetryableError``.
+* ``Workflow.chain`` / ``route`` / ``parallel`` take ``timeout``,
+  ``retries``, ``retry_backoff``, ``retry_on``, ``state`` and
+  ``reducers`` (``chain`` and ``route`` also ``workspace``).
+* ``add_node(..., join="list")``: the node always receives a list.
+* ``add_router(..., timeout=)``; a router may declare ``state``; each
+  router call has a ``loom.workflow.router`` span.
+* ``PostgresCheckpointer`` (``loomflow[postgres]``).
+* ``Workflow.run_sync()``.
+* ``WorkflowError`` and ``WorkflowLimitError``,
+  ``WorkflowRoutingError``, ``WorkflowPauseError``,
+  ``WorkflowBusyError``. The first two are still ``RuntimeError``s, so
+  existing ``except RuntimeError`` keeps working.
+
+### Changed
+
+* **Retries no longer repeat a bug.** A node with ``retries=`` used to
+  retry every exception. ``TypeError``, ``AttributeError``,
+  ``NameError``, ``ImportError`` and ``NotImplementedError`` now fail
+  at once; pass ``retry_on=Exception`` for the old behaviour. The wait
+  before a retry is capped at 60 seconds and up to a quarter longer at
+  random.
+* **Checkpoint format 2.** A checkpoint written by 0.21–0.23 can't be
+  read: the run raises ``WorkflowCheckpointError`` telling you to
+  ``clear_checkpoint``. Finish or clear unfinished runs before
+  upgrading.
+* Checkpoints are smaller: a value is stored once however many places
+  hold it, and of a node a loop visits repeatedly only the latest
+  output is kept. On resume, the replayed event of an earlier visit
+  carries ``"superseded": True`` and no output.
+* ``Workflow.parallel`` saves each branch as it finishes: after a
+  crash only the unfinished branches run again (the whole fan-out used
+  to).
+* A router that fails no longer costs the node before it: with a
+  checkpointer, resume asks the router again and the node is not run
+  again.
+* ``run`` with a different input on a session that holds an
+  unfinished checkpoint still starts over, now with a ``UserWarning``.
+* A second run on the same (workflow, user, session) and checkpointer
+  in one process raises ``WorkflowBusyError`` (they used to overwrite
+  each other's checkpoint).
+* An Agent node that receives a join's list of texts gets them as
+  paragraphs, not Python's ``['a', 'b']``.
+
 ## [0.23.0] — 2026-11-30
 
 ### Added

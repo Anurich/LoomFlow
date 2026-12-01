@@ -6,6 +6,10 @@ later run with the same ``session_id`` (and the same input) picks up
 where that one stopped instead of starting over. See
 :meth:`loomflow.Workflow.run` for the guarantee.
 
+The same checkpoint is where a run waits when a node calls
+:func:`~loomflow.workflow.pause`, until
+:meth:`loomflow.Workflow.resume` brings the answer.
+
 Two stores ship here:
 
 * :class:`InMemoryCheckpointer` — a dict. Survives a failed run in the
@@ -15,8 +19,10 @@ Two stores ship here:
   :class:`~loomflow.runtime.SqliteRuntime` journals to; the table is
   its own.
 
-A third, :class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`,
-lives in its own module (it needs the optional ``neo4j`` driver).
+Two more live in their own modules, each behind an optional driver:
+:class:`~loomflow.workflow.postgres_checkpoint.PostgresCheckpointer`
+(``asyncpg``) for services with more than one process, and
+:class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`.
 
 A store holds one opaque blob per key and implements
 :class:`WorkflowCheckpointer` (``load`` / ``save`` / ``delete``), so a
@@ -49,7 +55,7 @@ __all__ = [
     "WorkflowCheckpointer",
 ]
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 class WorkflowCheckpointError(RuntimeError):
