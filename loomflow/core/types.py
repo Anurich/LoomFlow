@@ -659,6 +659,7 @@ class EventKind(StrEnum):
     WORKFLOW_STEP_STARTED = "workflow_step_started"
     WORKFLOW_STEP_COMPLETED = "workflow_step_completed"
     WORKFLOW_STEP_FAILED = "workflow_step_failed"
+    WORKFLOW_STEP_PAUSED = "workflow_step_paused"
     WORKFLOW_COMPLETED = "workflow_completed"
     """Generic architecture-progress event. Carries a namespaced
     ``name`` in the payload (e.g. ``"self_refine.critique"``,

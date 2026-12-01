@@ -199,7 +199,7 @@ async def workflow_run(
 
 
 def workflow_event(handle: WorkflowHandle | None, event: Event) -> None:
-    if handle is None:
+    if handle is None or "workflow_node" in event.payload:
         return
     state, payload = handle.state, event.payload
     recorder = state.recorder
@@ -210,6 +210,11 @@ def workflow_event(handle: WorkflowHandle | None, event: Event) -> None:
             if payload.get("interrupted"):
                 span.status = "interrupted"
                 span.attributes["interruption_reason"] = payload.get("interruption_reason")
+    elif event.kind == EventKind.WORKFLOW_STEP_PAUSED:
+        span = _latest_step(state, str(payload.get("node")))
+        if span is not None:
+            span.attributes["paused"] = True
+            span.content["requests"] = recorder.data(payload.get("requests"))
     elif event.kind == EventKind.WORKFLOW_STEP_FAILED:
         span = _latest_step(state, str(payload.get("node")))
         if span is not None and span.status == "ok":
@@ -219,6 +224,8 @@ def workflow_event(handle: WorkflowHandle | None, event: Event) -> None:
         if payload.get("interrupted"):
             handle.span.attributes["interrupted"] = True
             handle.span.attributes["interruption_reason"] = payload.get("interruption_reason")
+        if payload.get("paused"):
+            handle.span.attributes["paused"] = True
 
 
 def _latest_step(state: Any, node: str) -> Any:

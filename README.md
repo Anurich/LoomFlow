@@ -709,6 +709,77 @@ is picked up by every agent in the graph that didn't specify its
 own `memory=`, so episodes / facts written by one agent are
 recall-able by the next without per-agent wiring.
 
+**Pause for a person.** A node calls `pause(...)`; the run stops and
+waits in its checkpoint (no process held), and `resume` hands the
+node the answer:
+
+```python
+from loomflow.workflow import Workflow, SqliteCheckpointer, pause
+
+async def approve(draft: str) -> str:
+    verdict = pause({"draft": draft, "question": "Send it?"})
+    return draft if verdict == "yes" else "cancelled"
+
+wf = Workflow.chain([write_draft, approve, send], name="mail")
+store = SqliteCheckpointer("runs.db")
+
+result = await wf.run("Invite the team", session_id="m-1", checkpointer=store)
+if result.paused:
+    print(result.requests[0].payload)                # what the node asked
+    result = await wf.resume("yes", session_id="m-1", checkpointer=store)
+```
+
+The paused node runs again from its top on resume, so keep anything
+that must not happen twice after the `pause` call. `resume()` without
+an answer also continues a run that failed or crashed; the input is
+in the checkpoint. Stores: `InMemoryCheckpointer`, `SqliteCheckpointer`,
+`PostgresCheckpointer`, `Neo4jCheckpointer`.
+
+An Agent node can ask the same way before a risky tool call: give
+the agent `approval_handler=pause_for_approval` (from
+`loomflow.workflow`) and answer the request with `"allow"`, `"deny"`
+or `{"action": "edit", "edited_args": {...}}`.
+
+**Shared state.** A node (or router) that declares a `state`
+parameter reads and writes values every later node can see, so a
+step does not have to pass along what a step three places down needs:
+
+```python
+import operator
+
+async def research(question: str, state) -> str:
+    state["question"] = question
+    state["sources"] = ["arxiv"]          # merged by the reducer below
+    return await search(question)
+
+async def write(findings: str, state) -> str:
+    return await draft(state["question"], findings, state["sources"])
+
+wf = Workflow.chain([research, write], state={"sources": []},
+                    reducers={"sources": operator.add})
+result = await wf.run("Why is the sky blue?")
+result.state        # {"sources": ["arxiv"], "question": "Why is the sky blue?"}
+```
+
+**Map over a list.** `Workflow.map(fn)` (or `wf.add_map(name, fn)` in
+a graph) runs `fn` once per item, concurrently, and returns the
+results in order. With a checkpointer each finished item is saved, so
+a crash redoes only the unfinished ones:
+
+```python
+wf = Workflow.map(summariser_agent, max_concurrency=4, retries=2)
+summaries = (await wf.run(documents)).output
+```
+
+**Retries that know a bug from an outage.** `retries=` skips
+`TypeError`, `AttributeError`, `NameError`, `ImportError` and
+`NotImplementedError`; raise `NonRetryableError` to stop retries for
+your own reason, or pass `retry_on=` to choose yourself.
+
+**Stream what happens inside a step.** `wf.stream(x, nested=True)`
+also yields each Agent node's model chunks and tool calls, tagged
+`payload["workflow_node"]`.
+
 Runnable versions of each shape: [`examples/06_workflow_chain.py`](examples/06_workflow_chain.py)
 through [`examples/11_workflow_custom_step.py`](examples/11_workflow_custom_step.py).
 
@@ -1461,7 +1532,7 @@ End-to-end demo: [`examples/03_multi_user_sessions.py`](examples/03_multi_user_s
 | **Structured outputs** | Pass `output_schema=` to get a typed, validated Pydantic instance back. Framework augments the system prompt with the schema, parses + validates, retries with feedback on failure | `Agent.run(output_schema=)`, `RunResult.parsed`, `OutputValidationError` |
 | **Resilient model calls** | Network adapters auto-wrapped with retry-on-transient (rate limit, 5xx, network blip). Typed error taxonomy. Provider `Retry-After` honoured. | `from loomflow.governance import RetryPolicy, classify_model_error` (`RetryPolicy.disabled()` / `.aggressive()`); `from loomflow.core.errors import ModelError, TransientModelError, RateLimitError, PermanentModelError, AuthenticationError, InvalidRequestError, ContentFilterError` |
 | **Architecture protocol** | Pluggable agent-loop strategy: 12 architectures shipped. `ReAct` is top-level (the default); the others are accessed via `from loomflow.architecture import SelfRefine, Reflexion, ...` | `Architecture`, `ReAct` (top-level); `loomflow.architecture.{SelfRefine, Reflexion, TreeOfThoughts, PlanAndExecute, ReWOO, Router, Supervisor, ActorCritic, MultiAgentDebate, Swarm, BlackboardArchitecture}` |
-| **Workflow primitive** | Developer-controlled DAG — peer of `Agent`, not a subtype. Use when you can draw the path on a whiteboard before writing code (`Workflow.chain` for sequences, `Workflow.route` for classify-then-dispatch, `Workflow.parallel` for fan-out + merge, explicit graph builder for custom shapes including cycles). Both composition directions are first-class: drop an `Agent` in as a workflow node, or expose a `Workflow` as an `Agent` tool via `wf.as_tool()`. Same observability spine as `Agent` — telemetry, audit log, `user_id` partition. Cycles supported with `max_visits_per_node` / `max_steps` safety caps. | `Workflow`, `WorkflowResult`, `step`, `START`, `END` |
+| **Workflow primitive** | Developer-controlled DAG — peer of `Agent`, not a subtype. Use when you can draw the path on a whiteboard before writing code (`Workflow.chain` for sequences, `Workflow.route` for classify-then-dispatch, `Workflow.parallel` for fan-out + merge, explicit graph builder for custom shapes including cycles). Both composition directions are first-class: drop an `Agent` in as a workflow node, or expose a `Workflow` as an `Agent` tool via `wf.as_tool()`. Same observability spine as `Agent` — telemetry, audit log, `user_id` partition. Cycles supported with `max_visits_per_node` / `max_steps` safety caps. A node can `pause()` for a person and be resumed with the answer; nodes share typed-by-you state with reducers; `Workflow.map` fans out over a list; checkpoints (SQLite, Postgres, Neo4j) resume a crashed run. | `Workflow`, `WorkflowResult`, `step`, `START`, `END`; `from loomflow.workflow import pause, WorkflowState, NonRetryableError, SqliteCheckpointer, PostgresCheckpointer` |
 | **Team facade** | Sibling-style builders (`Team.supervisor`, `Team.swarm`, `Team.router`, `Team.debate`, `Team.actor_critic`, `Team.blackboard`) for the common multi-agent shapes | `from loomflow.team import Team, Handoff, run_architecture` |
 | **Vector store** | `add` / `search` / `delete` with Mongo-style filters, MMR diversity, BM25 hybrid search, save/load | `from loomflow.vectorstore import InMemoryVectorStore, ChromaVectorStore, PostgresVectorStore, FAISSVectorStore, Neo4jVectorStore, SearchResult` |
 | **Neo4j** | One connection for Cypher (`query`, with a read-only mode that refuses writes), schema introspection without APOC, agent tools (schema / read-only query / a write tool marked destructive), `add_triples`, a vector store with `retrieval_query=` for GraphRAG, a graph-shaped fact store with Cypher traversal, and a workflow checkpointer | `from loomflow.graphdb import Neo4jGraph`; `from loomflow.vectorstore import Neo4jVectorStore`; `from loomflow.memory import Neo4jFactStore`; `from loomflow.workflow import Neo4jCheckpointer` |

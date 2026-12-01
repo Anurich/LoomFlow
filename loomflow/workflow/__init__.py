@@ -49,6 +49,17 @@ Three ways to use it, ordered by ceremony:
        wf.add_edge("billing", END)
        wf.add_edge("tech", END)
 
+Beyond the shape of the graph:
+
+* :func:`pause` — a node stops the run to wait for a person;
+  :meth:`Workflow.resume` hands it the answer.
+* :class:`WorkflowState` — values every node can read and write,
+  beside the output each passes to the next.
+* :meth:`Workflow.map` / :meth:`Workflow.add_map` — one step per item
+  of a list.
+* ``checkpointer=`` — a run that failed or crashed continues from its
+  completed nodes.
+
 Composition with :class:`~loomflow.Agent`:
 
 * **Agent inside a Workflow.** Pass an ``Agent`` instance as a node;
@@ -68,6 +79,7 @@ were LLM-driven, tagged via the ``pattern`` span attribute.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import inspect
 import math
@@ -95,11 +107,33 @@ from ..observability.tracing import NoTelemetry
 from ..runtime.journaled import journal_container
 from ..studio import _hooks as _studio
 from ..tools.registry import Tool
+from ._runtime import (
+    NonRetryableError,
+    RetryOn,
+    WorkflowBusyError,
+    WorkflowError,
+    WorkflowLimitError,
+    WorkflowPauseError,
+    WorkflowRequest,
+    WorkflowRoutingError,
+    WorkflowState,
+    _as_pause,
+    _current_state,
+    _Frame,
+    _frame_var,
+    _PauseSignal,
+    _reduce,
+    _wants_state,
+    _with_policy,
+    pause,
+    pause_for_approval,
+)
 from .checkpoint import (
     InMemoryCheckpointer,
     SqliteCheckpointer,
     WorkflowCheckpointer,
     WorkflowCheckpointError,
+    WorkflowStoredError,
     check_value,
     checkpoint_key,
     decode_state,
@@ -107,6 +141,7 @@ from .checkpoint import (
     fingerprint,
 )
 from .neo4j_checkpoint import Neo4jCheckpointer
+from .postgres_checkpoint import PostgresCheckpointer
 
 if TYPE_CHECKING:
     # ``Agent`` isn't referenced in annotations here (we import it
@@ -124,11 +159,23 @@ __all__ = [
     "START",
     "InMemoryCheckpointer",
     "Neo4jCheckpointer",
+    "NonRetryableError",
+    "PostgresCheckpointer",
     "SqliteCheckpointer",
     "Workflow",
+    "WorkflowBusyError",
     "WorkflowCheckpointError",
     "WorkflowCheckpointer",
+    "WorkflowError",
+    "WorkflowLimitError",
+    "WorkflowPauseError",
+    "WorkflowRequest",
     "WorkflowResult",
+    "WorkflowRoutingError",
+    "WorkflowState",
+    "WorkflowStoredError",
+    "pause",
+    "pause_for_approval",
     "step",
 ]
 
@@ -198,6 +245,13 @@ class WorkflowResult:
     * ``resumed`` — True when the run continued from a checkpoint
       (``checkpointer=``): ``visited`` / ``per_step`` / ``usage`` then
       cover the earlier attempt's completed nodes as well.
+    * ``paused`` / ``requests`` — set when a node called
+      :func:`pause`: the run stopped to wait for an answer, and
+      ``requests`` lists what each paused node asked. Answer with
+      :meth:`Workflow.resume`. ``output`` is the last value a node
+      completed, as for an interrupted run.
+    * ``state`` — the run's shared state at the end (see
+      :class:`WorkflowState`); empty when the workflow uses none.
     """
 
     output: Any
@@ -207,6 +261,9 @@ class WorkflowResult:
     interruption_reason: str | None = None
     usage: Usage = field(default_factory=Usage)
     resumed: bool = False
+    paused: bool = False
+    requests: list[WorkflowRequest] = field(default_factory=list)
+    state: dict[str, Any] = field(default_factory=dict)
 
     @property
     def cost_usd(self) -> float:
@@ -223,6 +280,168 @@ class _Interrupted:
 
 
 _USAGE_KEY = "_workflow_usage"
+
+_NO_ANSWER = _Sentinel("NO_ANSWER")
+"""``Workflow.resume()`` without an answer (``None`` is a valid one)."""
+
+_DROPPED = _Sentinel("DROPPED")
+"""A restored history entry whose output was not kept (an earlier
+visit of a node that ran again later)."""
+
+# Checkpoints with a run in progress in this process, as
+# ``(id(checkpointer), key)``: a second run on one would overwrite it.
+_RUNNING: set[tuple[int, str]] = set()
+
+
+@dataclass
+class _Resume:
+    answer: Any
+
+
+def _isolated(state: Mapping[str, Any]) -> dict[str, Any]:
+    """A node's own copy of the shared state, so changing a value in
+    place can't leak into the run (a value that can't be copied — a
+    client, a lock — is shared as it is)."""
+    out: dict[str, Any] = {}
+    for key, value in state.items():
+        try:
+            out[key] = copy.deepcopy(value)
+        except Exception:  # noqa: BLE001
+            out[key] = value
+    return out
+
+
+def _match_answers(
+    workflow: str, answer: Any, paused: Mapping[str, list[tuple[str, Any]]]
+) -> dict[str, Any]:
+    """Which open request each part of a ``resume`` answer is for."""
+    open_ids = [path for requests in paused.values() for path, _ in requests]
+    if not open_ids:
+        raise WorkflowPauseError(
+            f"workflow {workflow!r} is not waiting for an answer; call resume() "
+            "without one to continue a run that failed or was interrupted"
+        )
+    if isinstance(answer, Mapping) and answer and set(answer) <= set(open_ids):
+        return dict(answer)
+    if len(open_ids) == 1:
+        return {open_ids[0]: answer}
+    raise WorkflowPauseError(
+        f"workflow {workflow!r} is waiting for {len(open_ids)} answers; pass them "
+        f"by request id, e.g. {{{open_ids[0]!r}: ...}}. Open requests: {open_ids}"
+    )
+
+
+async def _run_branches(
+    labels: list[str],
+    fns: list[Callable[[Any], Awaitable[Any]]],
+    values: list[Any],
+    *,
+    span_prefix: str,
+    max_concurrency: int | None,
+    return_exceptions: bool,
+) -> Any:
+    """Run ``fns[i](values[i])`` concurrently inside one node — the
+    engine under :meth:`Workflow.parallel` and :meth:`Workflow.add_map`.
+
+    Returns the results in order, or an :class:`_Interrupted` when an
+    Agent / Workflow branch came back interrupted. Each branch has its
+    own telemetry span, its own :func:`pause` answers (request id
+    ``"<node>/<label>"``) and its own state writes, applied in branch
+    order. With a checkpointer a finished branch is saved at once, and
+    a branch saved by an earlier attempt of the run is not run again.
+    """
+    frame = _frame_var.get()
+    ctx = get_run_context()
+    tel: Telemetry = (ctx.metadata or {}).get("_workflow_telemetry") or NoTelemetry()
+    count = len(fns)
+    results: list[Any] = [None] * count
+    writes: list[list[tuple[str, Any]]] = [[] for _ in range(count)]
+    saved: Mapping[str, Any] = frame.partials if frame is not None else {}
+    limiter = anyio.CapacityLimiter(max_concurrency if max_concurrency is not None else max(count, 1))
+    failures: list[BaseException] = []
+    interrupts: dict[int, _Interrupted] = {}
+    pauses: dict[int, _PauseSignal] = {}
+
+    async def _one(i: int, scope: anyio.CancelScope) -> None:
+        label = labels[i]
+        child = frame.child(label) if frame is not None else None
+        if child is not None:
+            _frame_var.set(child)  # this task's own context
+        try:
+            async with limiter, tel.trace(
+                "loom.workflow.step",
+                step=f"{span_prefix}.{label}",
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                pattern="workflow",
+            ):
+                try:
+                    results[i] = await fns[i](values[i])
+                except BaseException as exc:
+                    signal = _as_pause(exc)
+                    if signal is None:
+                        raise
+                    pauses[i] = signal
+                    return
+            if isinstance(results[i], _Interrupted):
+                # An interrupted Agent / Workflow branch stops the
+                # run, as an interrupted node does: nothing downstream
+                # sees a partial answer. Like a failure, it cancels
+                # the siblings unless ``return_exceptions``.
+                interrupts[i] = results[i]
+                if not return_exceptions:
+                    scope.cancel()
+                return
+            if child is not None and frame is not None:
+                writes[i] = list(child.writes)
+                if frame.durable and frame.save_partial is not None:
+                    part = {"v": results[i], "w": [list(w) for w in child.writes]}
+                    try:
+                        check_value(part, f"the result of {child.path!r}")
+                    except WorkflowCheckpointError:
+                        # Not storable (the node's merged output may
+                        # still be): this branch just runs again after
+                        # a crash, as the whole node used to.
+                        return
+                    await frame.save_partial(label, part)
+        except Exception as exc:  # noqa: BLE001
+            if not return_exceptions:
+                # First failure wins; cancel the siblings and
+                # re-raise it unwrapped below.
+                failures.append(exc)
+                scope.cancel()
+                return
+            # Gather-style: record the failure at this branch's
+            # slot; siblings keep running. (The span above already
+            # recorded the exception.)
+            results[i] = exc
+
+    async with anyio.create_task_group() as tg:
+        for i in range(count):
+            part = saved.get(labels[i])
+            if part is not None:
+                results[i] = part["v"]
+                writes[i] = [(key, value) for key, value in part["w"]]
+            else:
+                tg.start_soon(_one, i, tg.cancel_scope)
+    if failures:
+        raise failures[0]
+    if interrupts:
+        first = min(interrupts)
+        return _Interrupted(
+            interrupts[first].output, f"{labels[first]}:{interrupts[first].reason}"
+        )
+    if pauses:
+        keep: dict[str, int] = {}
+        for signal in pauses.values():
+            keep.update(signal.keep)
+        raise _PauseSignal(
+            [request for i in sorted(pauses) for request in pauses[i].requests], keep
+        )
+    if frame is not None:
+        for branch in writes:
+            frame.writes.extend(branch)
+    return results
 
 
 def _record_usage(usage: Usage) -> None:
@@ -248,48 +467,6 @@ def _usage_payload(parts: list[Usage]) -> dict[str, Any]:
     when a node reported usage, so a graph without Agent nodes emits
     the same events it always did."""
     return {"usage": _sum_usage(parts).model_dump()} if parts else {}
-
-
-def _with_policy(
-    fn: Callable[..., Awaitable[Any]],
-    *,
-    name: str,
-    timeout: float | None,
-    retries: int,
-    retry_backoff: float,
-) -> Callable[..., Awaitable[Any]]:
-    """``fn`` with a per-attempt ``timeout`` and up to ``retries``
-    further attempts after a failure (exponential backoff:
-    ``retry_backoff``, then twice that, ...). A timed-out attempt
-    raises ``TimeoutError`` and is retried like any other failure."""
-    if timeout is not None and not timeout > 0:
-        raise ValueError(f"timeout must be more than 0, got {timeout!r}")
-    if retries < 0:
-        raise ValueError(f"retries must be >= 0, got {retries!r}")
-    if retry_backoff < 0:
-        raise ValueError(f"retry_backoff must be >= 0, got {retry_backoff!r}")
-    if timeout is None and retries == 0:
-        return fn
-
-    async def _attempt(*args: Any, **kwargs: Any) -> Any:
-        if timeout is None:
-            return await fn(*args, **kwargs)
-        with anyio.move_on_after(timeout):
-            return await fn(*args, **kwargs)
-        raise TimeoutError(f"step {name!r} timed out after {timeout:g}s")
-
-    async def _guarded(*args: Any, **kwargs: Any) -> Any:
-        attempt = 0
-        while True:
-            try:
-                return await _attempt(*args, **kwargs)
-            except Exception:
-                if attempt >= retries:
-                    raise
-            await anyio.sleep(retry_backoff * (2**attempt))
-            attempt += 1
-
-    return _guarded
 
 
 def _node_kwargs() -> dict[str, Any]:
@@ -341,7 +518,18 @@ def _coerce_step(s: StepLike) -> _StepFn:
 
     if isinstance(s, Workflow):
         async def _run_wf(inp: Any) -> Any:
-            res = await s.run(inp, **_node_kwargs())
+            forward = _forwarder()
+            if forward is None:
+                res = await s.run(inp, **_node_kwargs())
+            else:
+                events: list[Event] = []
+                async with aclosing(
+                    s._stream_impl(inp, **_node_kwargs(), nested=True)
+                ) as stream:
+                    async for ev in stream:
+                        events.append(ev)
+                        await forward(ev)
+                res = _result_from_events(events)
             _record_usage(res.usage)
             if res.interrupted:
                 return _Interrupted(res.output, res.interruption_reason or "interrupted")
@@ -350,10 +538,9 @@ def _coerce_step(s: StepLike) -> _StepFn:
 
     if isinstance(s, Agent):
         async def _run_agent(inp: Any) -> Any:
-            res = await s.run(
-                str(inp) if not isinstance(inp, str) else inp,
-                **_node_kwargs(),
-            )
+            forward = _forwarder()
+            extra: dict[str, Any] = {} if forward is None else {"emit": forward}
+            res = await s.run(_as_prompt(inp), **_node_kwargs(), **extra)
             _record_usage(
                 Usage(
                     input_tokens=res.tokens_in,
@@ -368,8 +555,12 @@ def _coerce_step(s: StepLike) -> _StepFn:
             return res.output
         return _run_agent
 
+    wants_state = _wants_state(s)
+
     if inspect.iscoroutinefunction(s):
         async def _run_async(inp: Any) -> Any:
+            if wants_state:
+                return await s(inp, state=_current_state())
             return await s(inp)
         return _run_async
 
@@ -378,12 +569,74 @@ def _coerce_step(s: StepLike) -> _StepFn:
             # ``abandon_on_cancel``: without it a cancelled run waits
             # for the thread — a failing sibling or an outer timeout
             # would hang for as long as the function runs.
-            return await anyio.to_thread.run_sync(lambda: s(inp), abandon_on_cancel=True)
+            handle = _current_state() if wants_state else None
+
+            def _call() -> Any:
+                return s(inp, state=handle) if wants_state else s(inp)
+
+            return await anyio.to_thread.run_sync(_call, abandon_on_cancel=True)
         return _run_sync
 
     raise TypeError(
         f"step must be a callable, Agent, or Workflow; got {type(s).__name__}"
     )
+
+
+def _as_prompt(inp: Any) -> str:
+    """An Agent node's prompt: the input itself when it is text; a
+    join's list of texts as paragraphs (not Python's ``['a', 'b']``)."""
+    if isinstance(inp, str):
+        return inp
+    if isinstance(inp, list | tuple) and inp and all(isinstance(i, str) for i in inp):
+        return "\n\n".join(inp)
+    return str(inp)
+
+
+def _forwarder() -> Callable[[Event], Awaitable[None]] | None:
+    """Where an Agent / nested Workflow node sends its own events when
+    the run was started with ``stream(nested=True)``. Each is tagged
+    ``payload["workflow_node"]`` with the node that produced it."""
+    frame = _frame_var.get()
+    if frame is None or frame.emit is None:
+        return None
+    emit, path = frame.emit, frame.path
+
+    async def _forward(event: Event) -> None:
+        inner = event.payload.get("workflow_node")
+        tag = f"{path}/{inner}" if inner else path
+        await emit(event.model_copy(update={"payload": {**event.payload, "workflow_node": tag}}))
+
+    return _forward
+
+
+def _result_from_events(events: list[Event]) -> WorkflowResult:
+    """A :class:`WorkflowResult` from a run's own events (events a
+    nested node forwarded — tagged ``workflow_node`` — are skipped)."""
+    result = WorkflowResult(output=None)
+    for ev in events:
+        if "workflow_node" in ev.payload:
+            continue
+        if ev.kind == EventKind.WORKFLOW_STARTED:
+            result.resumed = bool(ev.payload.get("resumed", False))
+        elif ev.kind == EventKind.WORKFLOW_STEP_COMPLETED:
+            node = ev.payload["node"]
+            result.visited.append(node)
+            if not ev.payload.get("superseded"):
+                result.per_step[node] = ev.payload["output"]
+        elif ev.kind == EventKind.WORKFLOW_COMPLETED:
+            # The scheduler picks the output (see the class
+            # docstring); with zero steps it is the input.
+            result.output = ev.payload.get("output")
+            result.interrupted = bool(ev.payload.get("interrupted", False))
+            result.interruption_reason = ev.payload.get("interruption_reason")
+            result.usage = Usage(**(ev.payload.get("usage") or {}))
+            result.paused = bool(ev.payload.get("paused", False))
+            result.requests = [
+                WorkflowRequest(id=r["id"], node=r["node"], payload=r.get("payload"))
+                for r in ev.payload.get("requests", [])
+            ]
+            result.state = dict(ev.payload.get("state") or {})
+    return result
 
 
 def _step_name(s: StepLike, fallback: str) -> str:
@@ -432,6 +685,7 @@ def step(
     timeout: float | None = None,
     retries: int = 0,
     retry_backoff: float = 0.5,
+    retry_on: RetryOn | None = None,
 ) -> Any:
     """Decorator that adds telemetry + audit hooks to an async step.
 
@@ -451,8 +705,8 @@ def step(
     ``retries`` (further attempts after a failure, waiting
     ``retry_backoff`` seconds, then twice that, ...) apply wherever
     the step runs, inside a workflow or not — the same options
-    :meth:`Workflow.add_node` takes. Only retry a step that is safe
-    to run twice.
+    :meth:`Workflow.add_node` takes, ``retry_on`` included. Only
+    retry a step that is safe to run twice.
 
     Example::
 
@@ -492,7 +746,12 @@ def step(
         step_name: str = raw_name if isinstance(raw_name, str) else "step"
         original = f
         f = _with_policy(
-            f, name=step_name, timeout=timeout, retries=retries, retry_backoff=retry_backoff
+            f,
+            name=step_name,
+            timeout=timeout,
+            retries=retries,
+            retry_backoff=retry_backoff,
+            retry_on=retry_on,
         )
 
         async def _wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -558,7 +817,9 @@ def step(
 # ---------------------------------------------------------------------------
 
 
-async def _eval_classifier(fn: Callable[[Any], Any], value: Any) -> Any:
+async def _eval_classifier(
+    fn: Callable[..., Any], value: Any, state: Mapping[str, Any] | None = None
+) -> Any:
     """Run a router classifier against ``value`` and return the
     routing key. Tolerates both sync and async classifier functions
     so callers can write either:
@@ -573,9 +834,12 @@ async def _eval_classifier(fn: Callable[[Any], Any], value: Any) -> Any:
     coroutine object in the routing dict and the router would
     raise ``no matching route``.
     """
+    args: tuple[Any, ...] = (value,)
+    if state is not None and _wants_state(fn):
+        args = (value, WorkflowState(None, state))
     if inspect.iscoroutinefunction(fn):
-        return await fn(value)
-    result = fn(value)
+        return await fn(*args)
+    result = fn(*args)
     # Defensive: a sync wrapper may still return a coroutine
     # (e.g. ``lambda v: some_async_fn(v)``). Await it transparently
     # rather than stringifying the coroutine repr.
@@ -721,6 +985,8 @@ class Workflow:
         max_visits_per_node: int = 25,
         max_concurrency: int = 8,
         workspace: Any | str | Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+        reducers: Mapping[str, Callable[[Any, Any], Any]] | None = None,
     ) -> None:
         """Construct an empty workflow.
 
@@ -750,8 +1016,16 @@ class Workflow:
         always wins. Pass an instance once and reuse it across
         ``wf.run()`` calls to keep memory across "conversations".
 
-        Hit either cap and the workflow raises ``RuntimeError`` with
-        the offending node named.
+        ``state`` is the starting **shared state** of every run (a
+        fresh copy each time; ``run(state=...)`` adds to it), and
+        ``reducers`` says how a key combines an old value with a new
+        one instead of replacing it (``{"notes": operator.add}``). A
+        node or router that declares a ``state`` parameter reads and
+        writes it — see :class:`WorkflowState`.
+
+        Hit either cap and the workflow raises
+        :class:`WorkflowLimitError` (a ``RuntimeError``) with the
+        offending node named.
         """
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -791,6 +1065,15 @@ class Workflow:
         self._max_steps = max_steps
         self._max_visits_per_node = max_visits_per_node
         self._max_concurrency = max_concurrency
+        self._state: dict[str, Any] = dict(state or {})
+        self._reducers: dict[str, Callable[[Any, Any], Any]] = dict(reducers or {})
+        for key, reducer in self._reducers.items():
+            if not callable(reducer):
+                raise TypeError(f"the reducer for state key {key!r} is not callable")
+        # Nodes that always receive a list (``add_node(join="list")``).
+        self._list_joins: set[str] = set()
+        # Routers' own time limits, by source node (None = the entry).
+        self._router_timeouts: dict[str | None, float] = {}
 
     # ---- graph builder ----------------------------------------------------
 
@@ -802,6 +1085,8 @@ class Workflow:
         timeout: float | None = None,
         retries: int = 0,
         retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
+        join: str = "auto",
     ) -> Workflow:
         """Register a node. ``fn`` can be an ``async def``, a sync
         function, an ``Agent`` instance, or a nested ``Workflow``.
@@ -816,18 +1101,106 @@ class Workflow:
         again from the start with the same input, so only retry nodes
         that are safe to run twice. An interrupted Agent node is not a
         failure and is not retried.
+
+        Not every failure is retried: a ``TypeError``,
+        ``AttributeError``, ``NameError``, ``ImportError`` or
+        ``NotImplementedError`` means a bug no second attempt fixes,
+        and a node can raise :class:`NonRetryableError` to say the
+        same about its own failure. ``retry_on`` (an exception type, a
+        tuple of them, or a function ``exc -> bool``) replaces that
+        default with your own choice. The wait before a retry is
+        capped at 60 seconds and has a little randomness added.
+
+        ``join="list"`` makes the node always receive a list of its
+        inputs, also when only one in-edge delivered — use it on a
+        join whose number of inputs depends on routing. The default
+        ``"auto"`` passes a single input bare.
+
+        A function node that declares a ``state`` parameter (after its
+        first one) receives the run's :class:`WorkflowState`.
         """
         if name in self._nodes:
             raise ValueError(f"node {name!r} already registered")
+        if join not in ("auto", "list"):
+            raise ValueError(f'join must be "auto" or "list", got {join!r}')
         self._nodes[name] = _with_policy(
             _coerce_step(fn),
             name=name,
             timeout=timeout,
             retries=retries,
             retry_backoff=retry_backoff,
+            retry_on=retry_on,
         )
         self._raw_nodes[name] = fn
+        if join == "list":
+            self._list_joins.add(name)
         return self
+
+    def add_map(
+        self,
+        name: str,
+        fn: StepLike,
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: bool = False,
+        timeout: float | None = None,
+        retries: int = 0,
+        retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
+    ) -> Workflow:
+        """Register a node that runs ``fn`` once per item of the list
+        it receives, concurrently, and returns the results as a list
+        in the items' order::
+
+            wf.add_node("split", split_into_sections)   # returns a list
+            wf.add_map("summarise", summariser_agent, max_concurrency=4)
+            wf.add_node("combine", combine)             # receives the list
+            wf.add_edge("split", "summarise")
+            wf.add_edge("summarise", "combine")
+
+        ``fn`` is anything :meth:`add_node` takes. ``timeout`` /
+        ``retries`` / ``retry_on`` apply to **each item**.
+        ``max_concurrency`` caps how many items run at once (default:
+        all of them). A failing item cancels the others and fails the
+        node, unless ``return_exceptions=True``: then the exception
+        object takes that item's place in the list. (A checkpoint
+        keeps an exception's type name and message; after a resume
+        that place holds a :class:`WorkflowStoredError`. Test failed
+        items with ``isinstance(item, Exception)``.)
+
+        With a checkpointer every finished item is saved as it
+        completes, so a run that stops halfway redoes only the items
+        that had not finished. An item may call :func:`pause`; its
+        request id is ``"<name>/<index>"``.
+        """
+        item = _with_policy(
+            _coerce_step(fn),
+            name=name,
+            timeout=timeout,
+            retries=retries,
+            retry_backoff=retry_backoff,
+            retry_on=retry_on,
+        )
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+
+        async def _map(value: Any) -> Any:
+            if isinstance(value, str | bytes | Mapping) or not hasattr(value, "__iter__"):
+                raise WorkflowError(
+                    f"map node {name!r} needs a list of items, got {type(value).__name__}"
+                )
+            items = list(value)
+            return await _run_branches(
+                [str(i) for i in range(len(items))],
+                [item] * len(items),
+                items,
+                span_prefix=name,
+                max_concurrency=max_concurrency,
+                return_exceptions=return_exceptions,
+            )
+
+        _map._loom_map = fn  # type: ignore[attr-defined]
+        return self.add_node(name, _map)
 
     def add_edge(
         self, source: str | _Sentinel, target: str | _Sentinel
@@ -883,8 +1256,15 @@ class Workflow:
         routes: Mapping[str, str | _Sentinel],
         *,
         default: str | _Sentinel | None = None,
+        timeout: float | None = None,
     ) -> Workflow:
         """Attach a conditional edge to ``source``.
+
+        ``fn`` may be async (a model call) and may declare a ``state``
+        parameter to read the run's shared state. ``timeout`` bounds
+        it in seconds. A router that fails or times out fails the
+        run; with a checkpointer the node before it is kept, and only
+        the router runs again on resume.
 
         At runtime ``fn(previous_output)`` is called; the returned
         key is looked up in ``routes`` to pick the next node. Keys
@@ -899,6 +1279,13 @@ class Workflow:
         ``set_start`` and ``add_router(START, ...)`` are mutually
         exclusive — calling one resets the other.
         """
+        if timeout is not None and not timeout > 0:
+            raise ValueError(f"timeout must be more than 0, got {timeout!r}")
+        timeout_key = None if isinstance(source, _Sentinel) else source
+        if timeout is None:
+            self._router_timeouts.pop(timeout_key, None)
+        else:
+            self._router_timeouts[timeout_key] = timeout
         # Normalize routes once for both code paths.
         normalized: dict[str, str] = {}
         for k, v in routes.items():
@@ -964,6 +1351,7 @@ class Workflow:
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         checkpointer: WorkflowCheckpointer | None = None,
+        state: Mapping[str, Any] | None = None,
     ) -> WorkflowResult:
         """Execute the graph. Each node receives its upstream
         node's return value (an AND-join with several delivered
@@ -973,23 +1361,27 @@ class Workflow:
         ``user_id`` / ``session_id`` / ``metadata`` populate the
         live :class:`RunContext` for the duration of the run. Any
         nested :class:`Agent` runs (when a node is an Agent) inherit
-        this context automatically.
+        this context automatically. ``state`` adds to (and overrides)
+        the workflow's starting shared state for this run.
 
         **Checkpoint and resume (opt-in).** Pass ``checkpointer=`` (an
         :class:`~loomflow.workflow.InMemoryCheckpointer`, a
-        :class:`~loomflow.workflow.SqliteCheckpointer`, or anything
+        :class:`~loomflow.workflow.SqliteCheckpointer`, a
+        :class:`~loomflow.workflow.PostgresCheckpointer`, or anything
         with their ``load`` / ``save`` / ``delete``) together with a
         ``session_id`` you choose. After every node that completes,
         the scheduler saves that node's output and what it needs to
         continue (buffered inputs, the nodes in flight and their
-        inputs, visit counts, usage). Run again with the same
-        workflow name, ``session_id``, ``user_id`` and input after
-        the run failed, was cancelled or the process died, and it
-        continues: completed nodes are not run again (their outputs
-        come from the checkpoint and are re-emitted as
-        ``WORKFLOW_STEP_COMPLETED`` events marked ``"replayed":
-        True``), and the nodes that were in flight run again with the
-        inputs they had. ``result.resumed`` says a checkpoint was used.
+        inputs, the shared state, visit counts, usage). After the run
+        failed, was cancelled or the process died, continue it with
+        :meth:`resume` (no input needed — it is in the checkpoint), or
+        by calling ``run`` again with the same workflow name,
+        ``session_id``, ``user_id`` and input: completed nodes are not
+        run again (their outputs come from the checkpoint and are
+        re-emitted as ``WORKFLOW_STEP_COMPLETED`` events marked
+        ``"replayed": True``), and the nodes that were in flight run
+        again with the inputs they had. ``result.resumed`` says a
+        checkpoint was used.
 
         The guarantee, precisely:
 
@@ -1001,8 +1393,13 @@ class Workflow:
           from its start. Give such nodes idempotent side effects (or
           an idempotency key the downstream system honours). A node
           whose checkpoint was written never runs again in that run.
-          ``Workflow.parallel``'s fan-out and a nested Workflow are
-          each ONE node: they are redone as a whole.
+          A nested Workflow is ONE node: it is redone as a whole.
+          :meth:`parallel`'s branches and :meth:`add_map`'s items are
+          saved one by one: only the unfinished ones are redone.
+        * **A paused run waits in its checkpoint.** A node that calls
+          :func:`pause` stops the run with ``paused=True`` once its
+          running siblings have finished; :meth:`resume` with the
+          answer runs that node again from its top.
         * **An interrupted Agent node leaves the run resumable.** The
           run returns ``interrupted=True`` as usual and keeps its
           checkpoint; running again re-runs that node (and any
@@ -1012,24 +1409,30 @@ class Workflow:
         * **A finished run leaves nothing behind.** Its checkpoint is
           deleted, so the next run on the same ``session_id`` starts
           from the first node — a completed run is never replayed
-          into a new request. A run with a *different input* on a
+          into a new request. A ``run`` with a *different input* on a
           session that holds an unfinished checkpoint is a new
-          request too: it starts over and replaces that checkpoint.
-        * **Only node outputs carry over.** The workflow input and
-          every node output must be storable (JSON types, tuples,
-          sets, bytes, datetimes, enums, dataclasses, Pydantic
-          models); anything else raises
+          request too: it starts over and replaces that checkpoint,
+          with a ``UserWarning`` (use :meth:`resume` to continue the
+          old one instead).
+        * **Only node outputs and the shared state carry over.** The
+          workflow input, every node output and every state value
+          must be storable (JSON types, tuples, sets, bytes,
+          datetimes, enums, dataclasses, Pydantic models); anything
+          else raises
           :class:`~loomflow.workflow.WorkflowCheckpointError` naming
           the node, and the run fails there. State a node kept
           elsewhere (``RunContext.metadata``, globals) is not
-          restored.
+          restored. In a loop only each node's latest output is kept;
+          a replayed event of an earlier visit carries
+          ``"superseded": True`` and no output.
         * **The graph must be the same.** A checkpoint written by a
           different graph (nodes or edges changed) is discarded with
-          a warning and the run starts over. A change inside a node's
-          code is not detected.
-        * One run per (workflow, user, session) at a time: two
-          concurrent runs on the same key overwrite each other's
-          checkpoint.
+          a warning and the run starts over (:meth:`resume` raises
+          instead). A change inside a node's code is not detected.
+        * One run per (workflow, user, session) at a time. A second
+          one on the same checkpointer in the same process raises
+          :class:`WorkflowBusyError`; across processes they would
+          overwrite each other's checkpoint, so don't.
 
         Without ``checkpointer=`` nothing is stored and a rerun starts
         from the first node, as before.
@@ -1042,43 +1445,97 @@ class Workflow:
                 session_id=session_id,
                 metadata=metadata,
                 checkpointer=checkpointer,
+                state=state,
             )
         ) as stream:
             async for ev in stream:
                 events.append(ev)
+        return _result_from_events(events)
 
-        # Reconstruct WorkflowResult from the event stream so
-        # ``run`` and ``stream`` share execution.
-        visited: list[str] = []
-        per_step: dict[str, Any] = {}
-        output: Any = None
-        interrupted = False
-        reason: str | None = None
-        usage = Usage()
-        resumed = False
-        for ev in events:
-            if ev.kind == EventKind.WORKFLOW_STARTED:
-                resumed = bool(ev.payload.get("resumed", False))
-            elif ev.kind == EventKind.WORKFLOW_STEP_COMPLETED:
-                node = ev.payload["node"]
-                visited.append(node)
-                per_step[node] = ev.payload["output"]
-            elif ev.kind == EventKind.WORKFLOW_COMPLETED:
-                # The scheduler picks the output (see the class
-                # docstring); with zero steps it is the input.
-                output = ev.payload.get("output")
-                interrupted = bool(ev.payload.get("interrupted", False))
-                reason = ev.payload.get("interruption_reason")
-                usage = Usage(**(ev.payload.get("usage") or {}))
-        return WorkflowResult(
-            output=output,
-            visited=visited,
-            per_step=per_step,
-            interrupted=interrupted,
-            interruption_reason=reason,
-            usage=usage,
-            resumed=resumed,
-        )
+    def run_sync(
+        self,
+        input: Any = None,
+        *,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        checkpointer: WorkflowCheckpointer | None = None,
+        state: Mapping[str, Any] | None = None,
+    ) -> WorkflowResult:
+        """Blocking version of :meth:`run` for scripts and REPLs. Same
+        arguments, same :class:`WorkflowResult`. Each call starts its
+        own event loop; inside code that is already async it raises
+        ``RuntimeError`` — use ``await wf.run(...)`` there."""
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(
+                "Workflow.run_sync() cannot be called from inside a running "
+                "event loop (an async function, a Jupyter notebook, an async "
+                "web handler). Use `await workflow.run(...)` there instead."
+            )
+
+        async def _run() -> WorkflowResult:
+            return await self.run(
+                input,
+                user_id=user_id,
+                session_id=session_id,
+                metadata=metadata,
+                checkpointer=checkpointer,
+                state=state,
+            )
+
+        return anyio.run(_run)
+
+    async def resume(
+        self,
+        answer: Any = _NO_ANSWER,
+        *,
+        session_id: str,
+        checkpointer: WorkflowCheckpointer,
+        user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> WorkflowResult:
+        """Continue the unfinished run of ``session_id`` from its
+        checkpoint — one that paused, failed, was interrupted or died.
+        The input is not needed again: it is in the checkpoint.
+
+        For a paused run pass the ``answer`` its :func:`pause` call is
+        waiting for::
+
+            result = await wf.run(order, session_id="o-17", checkpointer=store)
+            if result.paused:
+                print(result.requests[0].payload)        # what was asked
+                result = await wf.resume("approved", session_id="o-17", checkpointer=store)
+
+        When several requests are open, answer by id —
+        ``{request.id: answer, ...}`` — all of them or some; the rest
+        stay open. Without an ``answer`` a paused run just reports its
+        requests again, and nothing runs.
+
+        Raises :class:`WorkflowPauseError` when there is no unfinished
+        run for the session, or an answer is given that nothing is
+        waiting for, and :class:`WorkflowCheckpointError` when the
+        graph changed since the checkpoint was written.
+        """
+        events: list[Event] = []
+        async with aclosing(
+            self._stream_impl(
+                None,
+                user_id=user_id,
+                session_id=session_id,
+                metadata=metadata,
+                checkpointer=checkpointer,
+                resume=_Resume(answer),
+            )
+        ) as stream:
+            async for ev in stream:
+                events.append(ev)
+        return _result_from_events(events)
 
     async def clear_checkpoint(
         self,
@@ -1099,6 +1556,8 @@ class Workflow:
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         checkpointer: WorkflowCheckpointer | None = None,
+        state: Mapping[str, Any] | None = None,
+        nested: bool = False,
     ) -> Any:  # AsyncIterator[Event] — typed as Any for sphinx-autoapi
         """Execute the graph as an async generator of
         :class:`~loomflow.Event` instances.
@@ -1107,8 +1566,18 @@ class Workflow:
         ``WORKFLOW_STEP_COMPLETED`` pair per visited node, and
         finally ``WORKFLOW_COMPLETED`` — or, when a node fails,
         ``WORKFLOW_STEP_FAILED`` and ``ERROR`` before the exception
-        is raised.
+        is raised. A node that calls :func:`pause` yields
+        ``WORKFLOW_STEP_PAUSED`` instead of its completion, and the
+        final ``WORKFLOW_COMPLETED`` then carries ``"paused": True``
+        and the open ``"requests"``.
         Consumers can break out of the iterator early to cancel.
+
+        ``nested=True`` also passes on what happens **inside** Agent
+        and nested Workflow nodes — model chunks, tool calls, tool
+        results, an inner workflow's steps — as they happen, each
+        tagged ``payload["workflow_node"]`` with the node it came
+        from (``"outer/inner"`` through a nested workflow). Use it to
+        show a user the answer being written.
 
         When the graph fans out, events from concurrently running
         branches may interleave (a branch's ``STEP_STARTED`` can
@@ -1121,21 +1590,52 @@ class Workflow:
         True`` and is followed by one ``WORKFLOW_STEP_COMPLETED``
         (``"replayed": True``) per node completed earlier.
         """
+        async with aclosing(
+            self._stream_public(
+                input,
+                user_id=user_id,
+                session_id=session_id,
+                metadata=metadata,
+                checkpointer=checkpointer,
+                state=state,
+                nested=nested,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
+    async def resume_stream(
+        self,
+        answer: Any = _NO_ANSWER,
+        *,
+        session_id: str,
+        checkpointer: WorkflowCheckpointer,
+        user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        nested: bool = False,
+    ) -> Any:  # AsyncIterator[Event]
+        """:meth:`resume` as a stream of events (see :meth:`stream`)."""
+        async with aclosing(
+            self._stream_public(
+                None,
+                user_id=user_id,
+                session_id=session_id,
+                metadata=metadata,
+                checkpointer=checkpointer,
+                nested=nested,
+                resume=_Resume(answer),
+            )
+        ) as events:
+            async for event in events:
+                yield event
+
+    async def _stream_public(self, input: Any, **kwargs: Any) -> AsyncGenerator[Event, None]:
         async def produce(send: Callable[[Event], Awaitable[None]]) -> None:
             # The scheduler (``_stream_impl``) keeps a task group open
             # across its yields, so it is driven to the end, or closed,
             # inside this one producer task; the consumer never holds
             # that cancel scope and may simply ``break``.
-            async with aclosing(
-                self._stream_impl(
-                    input,
-                    user_id=user_id,
-                    session_id=session_id,
-                    metadata=metadata,
-                    checkpointer=checkpointer,
-                )
-            ) as inner:
+            async with aclosing(self._stream_impl(input, **kwargs)) as inner:
                 async for event in inner:
                     await send(event)
 
@@ -1154,6 +1654,9 @@ class Workflow:
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         checkpointer: WorkflowCheckpointer | None = None,
+        state: Mapping[str, Any] | None = None,
+        nested: bool = False,
+        resume: _Resume | None = None,
     ) -> AsyncGenerator[Event, None]:
         if checkpointer is not None and session_id is None:
             raise ValueError(
@@ -1172,6 +1675,9 @@ class Workflow:
                     session_id=sid,
                     metadata=metadata,
                     checkpointer=checkpointer,
+                    state=state,
+                    nested=nested,
+                    resume=resume,
                 )
             ) as events:
                 async for event in events:
@@ -1184,8 +1690,7 @@ class Workflow:
         *,
         user_id: str | None = None,
         session_id: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        checkpointer: WorkflowCheckpointer | None = None,
+        **kwargs: Any,
     ) -> AsyncGenerator[Event, None]:
         """The scheduler under one ``loom.workflow`` root span.
 
@@ -1198,13 +1703,7 @@ class Workflow:
         root = self._telemetry
         if root is None or isinstance(root, NoTelemetry):
             async with aclosing(
-                self._schedule(
-                    input,
-                    user_id=user_id,
-                    session_id=session_id,
-                    metadata=metadata,
-                    checkpointer=checkpointer,
-                )
+                self._schedule(input, user_id=user_id, session_id=session_id, **kwargs)
             ) as events:
                 async for event in events:
                     yield event
@@ -1217,21 +1716,18 @@ class Workflow:
             pattern="workflow",
         ) as span:
             async with aclosing(
-                self._schedule(
-                    input,
-                    user_id=user_id,
-                    session_id=session_id,
-                    metadata=metadata,
-                    checkpointer=checkpointer,
-                )
+                self._schedule(input, user_id=user_id, session_id=session_id, **kwargs)
             ) as events:
                 async for event in events:
-                    if event.kind == EventKind.WORKFLOW_COMPLETED and event.payload.get(
-                        "interrupted"
+                    if event.kind == EventKind.WORKFLOW_COMPLETED and "workflow_node" not in (
+                        event.payload
                     ):
-                        span.attributes["interruption_reason"] = event.payload.get(
-                            "interruption_reason"
-                        )
+                        if event.payload.get("interrupted"):
+                            span.attributes["interruption_reason"] = event.payload.get(
+                                "interruption_reason"
+                            )
+                        if event.payload.get("paused"):
+                            span.attributes["paused"] = True
                     yield event
 
     async def _schedule(
@@ -1242,6 +1738,9 @@ class Workflow:
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         checkpointer: WorkflowCheckpointer | None = None,
+        state: Mapping[str, Any] | None = None,
+        nested: bool = False,
+        resume: _Resume | None = None,
     ) -> AsyncGenerator[Event, None]:
         if self._start is None and self._entry_router is None:
             raise RuntimeError(
@@ -1294,6 +1793,8 @@ class Workflow:
         # their own ``workspace=`` see the workflow's notebook here
         # and auto-wire the five notebook tools at run start.
         workspace_token = _ambient_workspace_var.set(self._workspace)
+        # One run per checkpoint at a time (in this process).
+        busy: tuple[int, str] | None = None
 
         try:
             # ---- checkpoint: find an unfinished run to continue ---
@@ -1301,17 +1802,62 @@ class Workflow:
             input_digest = graph_digest = ""
             restored: dict[str, Any] | None = None
             if checkpointer is not None:
-                check_value(input, f"the input of workflow {self.name!r}")
-                input_digest = fingerprint(input)
+                claim = (id(checkpointer), ckpt_key)
+                # A consumer that just broke out of stream() is
+                # still being torn down (its generator closes a few
+                # loop turns later): give it a moment before refusing.
+                for _ in range(40):
+                    if claim not in _RUNNING:
+                        break
+                    await anyio.sleep(0.005)
+                if claim in _RUNNING:
+                    raise WorkflowBusyError(
+                        f"workflow {self.name!r} is already running for session {sid!r} "
+                        "on this checkpointer; two runs on one checkpoint would "
+                        "overwrite each other. Wait for it, or use another session_id."
+                    )
+                _RUNNING.add(claim)
+                busy = claim
                 graph_digest = self._graph_signature()
                 blob = await checkpointer.load(ckpt_key)
-                if blob is not None:
-                    state = decode_state(blob, workflow=self.name, session_id=sid)
-                    if state.get("input") != input_digest:
+                saved = (
+                    decode_state(blob, workflow=self.name, session_id=sid)
+                    if blob is not None
+                    else None
+                )
+                if resume is not None:
+                    if saved is None:
+                        raise WorkflowPauseError(
+                            f"nothing to resume: workflow {self.name!r} has no unfinished "
+                            f"run for session {sid!r} (a finished run leaves no checkpoint)"
+                        )
+                    if saved.get("graph") != graph_digest:
+                        raise WorkflowCheckpointError(
+                            f"the checkpoint of workflow {self.name!r} for session {sid!r} "
+                            "was written by a different graph (nodes or edges changed) and "
+                            "can't be resumed; delete it (Workflow.clear_checkpoint) and "
+                            "run again"
+                        )
+                    restored = saved
+                    input = saved["input_value"]
+                    input_digest = saved["input"]
+                else:
+                    check_value(input, f"the input of workflow {self.name!r}")
+                    input_digest = fingerprint(input)
+                    if saved is None:
+                        pass
+                    elif saved.get("input") != input_digest:
                         # A different input is a new request on this
                         # session, not the old run again: start over.
-                        restored = None
-                    elif state.get("graph") != graph_digest:
+                        warnings.warn(
+                            f"session {sid!r} holds an unfinished run of workflow "
+                            f"{self.name!r} with a different input; starting over and "
+                            "replacing it. To continue the unfinished run instead, call "
+                            "Workflow.resume(session_id=..., checkpointer=...).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    elif saved.get("graph") != graph_digest:
                         warnings.warn(
                             f"the checkpoint of workflow {self.name!r} for session "
                             f"{sid!r} was written by a different graph (nodes or "
@@ -1320,12 +1866,39 @@ class Workflow:
                             stacklevel=2,
                         )
                     else:
-                        restored = state
+                        restored = saved
+            elif resume is not None:  # pragma: no cover — the public API requires one
+                raise WorkflowPauseError("resume needs a checkpointer")
             if restored is not None:
                 # ``Workflow.route`` handlers read the original input
                 # from the run's metadata; the classifier that put it
                 # there is not run again.
                 run_meta.setdefault("_route_original_input", input)
+
+            # ---- shared state -----------------------------------
+            # ``base_state`` plus the writes in ``write_log``, applied
+            # in the order of the graph (loop iteration, depth, node
+            # declaration, visit) — never the order siblings happened
+            # to finish in. ``wf_state`` is that sum, kept current.
+            base_state: dict[str, Any]
+            write_log: list[tuple[tuple[int, int, int, int, int], str, Any]] = []
+            if restored is not None:
+                base_state = dict(restored["state"])
+                write_log = [(tuple(order), key, value) for order, key, value in restored["writes"]]
+            else:
+                base_state = copy.deepcopy(self._state)
+                base_state.update(state or {})
+                if checkpointer is not None and base_state:
+                    check_value(base_state, f"the starting state of workflow {self.name!r}")
+            wf_state: dict[str, Any] = {}
+
+            def _fold() -> None:
+                wf_state.clear()
+                wf_state.update(_isolated(base_state))
+                for _, key, value in write_log:
+                    _reduce(wf_state, self._reducers, key, value)
+
+            _fold()
 
             yield Event(
                 kind=EventKind.WORKFLOW_STARTED,
@@ -1337,6 +1910,8 @@ class Workflow:
                 },
             )
 
+            tel = telemetry or NoTelemetry()
+
             # Resolve the first node. When ``add_router(START, ...)``
             # was used, evaluate the entry router on the input to
             # pick the entry node. Otherwise use the explicit start.
@@ -1344,11 +1919,11 @@ class Workflow:
             if restored is not None:
                 first = None
             elif self._entry_router is not None:
-                key = await _eval_classifier(self._entry_router.fn, input)
+                key = await self._router_key(self._entry_router, input, wf_state, None, tel)
                 target = self._entry_router.routes.get(str(key))
                 if target is None:
                     if self._entry_router.default is None:
-                        raise RuntimeError(
+                        raise WorkflowRoutingError(
                             f"entry router on {self.name!r} produced "
                             f"key {key!r} with no matching route and "
                             f"no default"
@@ -1367,13 +1942,14 @@ class Workflow:
             # ---- readiness-based scheduler ----------------------
             # A SINGLE scheduler (this generator) owns every piece
             # of mutable state — visit counts, the global step
-            # budget, pending-input buffers, the active set. Node
-            # bodies run in worker tasks spawned into one anyio
-            # task group and report lifecycle messages back over a
-            # memory channel, so no counter is ever touched by two
-            # tasks: caps stay race-free by construction. Cycles
-            # are supported up to the per-workflow caps, exactly as
-            # under the sequential walker.
+            # budget, pending-input buffers, the active set, the
+            # shared state. Node bodies run in worker tasks spawned
+            # into one anyio task group and report lifecycle messages
+            # back over a memory channel, so no counter is ever
+            # touched by two tasks: caps stay race-free by
+            # construction. Cycles are supported up to the
+            # per-workflow caps, exactly as under the sequential
+            # walker.
             visit_counts: dict[str, int] = {}
             total_steps = 0
             last_value: Any = input
@@ -1399,16 +1975,27 @@ class Workflow:
             # at fire time so an AND-join's input list follows edge
             # declaration order, not completion order.
             pending: dict[tuple[str, int], list[tuple[int, int, Any]]] = {}
-            active: dict[str, int] = {}  # node -> running instances
+            active: dict[str, int] = {}  # node -> running (or paused) instances
             running: dict[tuple[str, int], int] = {}  # (node, wave) -> same
             inflight = 0  # workers spawned but not yet finished
             arrival = 0
+            # Pausing (``pause()``): the open requests per paused node
+            # — ``(request id, payload)`` — and the answers given so
+            # far per request id. A paused node stays "live" (in
+            # ``active`` / ``running``) so a join below it keeps
+            # waiting, but holds no worker.
+            paused: dict[str, list[tuple[str, Any]]] = {}
+            answers: dict[str, list[tuple[Any, Any]]] = {}
+            # What a fan-out / map node finished before the run
+            # stopped: node -> {branch: {"v": result, "w": writes}}.
+            partials: dict[str, dict[str, Any]] = {}
+            # Nodes that completed but whose router failed.
+            unrouted: list[tuple[str, int, Any]] = []
 
             send, recv = anyio.create_memory_object_stream[
                 tuple[str, str, int, Any]
             ](math.inf)
             limiter = anyio.CapacityLimiter(self._max_concurrency)
-            tel = telemetry or NoTelemetry()
 
             def _deliver(dst: str, idx: int, val: Any, wave: int) -> None:
                 nonlocal arrival
@@ -1421,13 +2008,14 @@ class Workflow:
 
                 A node is ready for a wave when it has at least one
                 input delivered in that wave, is not itself running,
-                and no *other* node that is running or holds buffered
-                input **in the same wave** can still reach it through
-                the static forward edges — the AND-join-by-quiescence
-                rule. (Work in another wave can only ever deliver into
-                that other wave's buffer.) If nothing is running and
-                joins would starve each other, the first pending one
-                fires as a documented tie-break.
+                and no *other* node that is running, paused or holds
+                buffered input **in the same wave** can still reach it
+                through the static forward edges — the
+                AND-join-by-quiescence rule. (Work in another wave can
+                only ever deliver into that other wave's buffer.) If
+                nothing is running or paused and joins would starve
+                each other, the first pending one fires as a
+                documented tie-break.
                 """
                 buffered = sorted(
                     (key for key, buf in pending.items() if buf),
@@ -1444,8 +2032,17 @@ class Workflow:
                         for o, w in live
                     ):
                         continue
+                    # A node's iterations run in order: a later one
+                    # waits while an earlier one can still be fed
+                    # (else a slow or paused branch would let them
+                    # swap, and the result would depend on timing).
+                    if any(
+                        w < wave and (o == d or d in reach.get(o, set()))
+                        for o, w in live
+                    ):
+                        continue
                     ready.append((d, wave))
-                if not ready and inflight == 0 and buffered:
+                if not ready and inflight == 0 and not paused and buffered:
                     return [buffered[0]]
                 return ready
 
@@ -1455,59 +2052,143 @@ class Workflow:
             history: list[tuple[str, Any]] = []
             in_flight: dict[str, tuple[int, Any]] = {}
             if restored is not None:
+                values = restored["values"]
                 visit_counts.update(restored["visit_counts"])
                 total_steps = int(restored["total_steps"])
                 arrival = int(restored["arrival"])
-                last_value = restored["last_value"]
+                last_value = values[restored["last_value"]]
                 for name, wave_, deliveries in restored["pending"]:
-                    pending[(name, wave_)] = [(i, a, v) for i, a, v in deliveries]
-                for name, wave_, value in restored["ended"]:
-                    ended[name] = (wave_, value)
-                for name, wave_, value in restored["in_flight"]:
-                    in_flight[name] = (wave_, value)
-                history.extend((name, value) for name, value in restored["history"])
+                    pending[(name, wave_)] = [(i, a, values[v]) for i, a, v in deliveries]
+                for name, wave_, ref in restored["ended"]:
+                    ended[name] = (wave_, values[ref])
+                for name, wave_, ref in restored["in_flight"]:
+                    in_flight[name] = (wave_, values[ref])
+                for name, wave_, ref in restored["unrouted"]:
+                    unrouted.append((name, wave_, values[ref]))
+                for entry in restored["history"]:
+                    history.append((entry[0], values[entry[1]] if len(entry) > 1 else _DROPPED))
+                for name, requests in restored["paused"]:
+                    paused[name] = [(path, payload) for path, payload in requests]
+                for path, given in restored["answers"]:
+                    answers[path] = [(asked, answer) for asked, answer in given]
+                for name, branches in restored["partials"]:
+                    partials[name] = {label: part for label, part in branches}
                 earlier = Usage(**restored["usage"])
                 if earlier != Usage():
                     usage_parts.append(earlier)
                 for name, value in history:
+                    dropped = value is _DROPPED
                     yield Event(
                         kind=EventKind.WORKFLOW_STEP_COMPLETED,
                         session_id=sid,
                         payload={
                             "workflow": self.name,
                             "node": name,
-                            "output": value,
+                            "output": None if dropped else value,
                             "replayed": True,
+                            **({"superseded": True} if dropped else {}),
                         },
                     )
 
+            def _snapshot() -> bytes:
+                """The scheduler's state. Values are stored once and
+                referred to by position (a node's output usually sits
+                in several places: the history, a buffer, the last
+                value), and of a node visited several times only the
+                latest output is kept."""
+                table: list[Any] = []
+                seen: dict[int, int] = {}
+
+                def ref(value: Any) -> int:
+                    at = seen.get(id(value))
+                    if at is None:
+                        at = seen[id(value)] = len(table)
+                        table.append(value)
+                    return at
+
+                latest = {name: i for i, (name, _) in enumerate(history)}
+                return encode_state(
+                    {
+                        "workflow": self.name,
+                        "input": input_digest,
+                        "input_value": input,
+                        "graph": graph_digest,
+                        "visit_counts": dict(visit_counts),
+                        "total_steps": total_steps,
+                        "arrival": arrival,
+                        "last_value": ref(last_value),
+                        "pending": [
+                            [name, wave_, [[i, a, ref(v)] for i, a, v in buf]]
+                            for (name, wave_), buf in pending.items()
+                            if buf
+                        ],
+                        "ended": [[n, w, ref(v)] for n, (w, v) in ended.items()],
+                        "in_flight": [[n, w, ref(v)] for n, (w, v) in in_flight.items()],
+                        "unrouted": [[n, w, ref(v)] for n, w, v in unrouted],
+                        "history": [
+                            [n, ref(v)] if latest[n] == i and v is not _DROPPED else [n]
+                            for i, (n, v) in enumerate(history)
+                        ],
+                        "state": dict(base_state),
+                        "writes": [[list(order), key, value] for order, key, value in write_log],
+                        "paused": [
+                            [n, [[path, payload] for path, payload in reqs]]
+                            for n, reqs in paused.items()
+                        ],
+                        "answers": [
+                            [path, [[asked, answer] for asked, answer in given]]
+                            for path, given in answers.items()
+                        ],
+                        "partials": [
+                            [n, [[label, part] for label, part in branches.items()]]
+                            for n, branches in partials.items()
+                            if branches
+                        ],
+                        "usage": _sum_usage(usage_parts).model_dump(),
+                        "values": table,
+                    }
+                )
+
+            unsaved = False  # a branch result waiting for the next save
+
             async def _save() -> None:
                 """Persist the scheduler's state (one atomic write)."""
-                if checkpointer is None:
-                    return
-                await checkpointer.save(
-                    ckpt_key,
-                    encode_state(
-                        {
-                            "workflow": self.name,
-                            "input": input_digest,
-                            "graph": graph_digest,
-                            "visit_counts": dict(visit_counts),
-                            "total_steps": total_steps,
-                            "arrival": arrival,
-                            "last_value": last_value,
-                            "pending": [
-                                [name, wave_, [list(d) for d in buf]]
-                                for (name, wave_), buf in pending.items()
-                                if buf
-                            ],
-                            "ended": [[n, w, v] for n, (w, v) in ended.items()],
-                            "in_flight": [[n, w, v] for n, (w, v) in in_flight.items()],
-                            "history": [[n, v] for n, v in history],
-                            "usage": _sum_usage(usage_parts).model_dump(),
-                        }
-                    ),
-                )
+                nonlocal unsaved
+                unsaved = False
+                if checkpointer is not None:
+                    await checkpointer.save(ckpt_key, _snapshot())
+
+            def _commit(node: str, wave: int, writes: list[tuple[str, Any]]) -> None:
+                """Add a completed node's state writes at their place
+                in the graph's order, and fold away the writes nothing
+                still running can come before."""
+                if writes:
+                    place = (
+                        wave,
+                        rank.get(node, 0),
+                        node_order.get(node, 0),
+                        visit_counts.get(node, 0),
+                    )
+                    for i, (key, value) in enumerate(writes):
+                        write_log.append(((*place, i), key, value))
+                    write_log.sort(key=lambda entry: entry[0])
+                live = [w for (_, w), count in running.items() if count > 0]
+                live += [w for (_, w), buf in pending.items() if buf]
+                floor = min(live) if live else None
+                settled = [e for e in write_log if floor is None or e[0][0] < floor]
+                if settled:
+                    for _, key, value in settled:
+                        _reduce(base_state, self._reducers, key, value)
+                    write_log[:] = [e for e in write_log if not (floor is None or e[0][0] < floor)]
+                if writes or settled:
+                    _fold()
+
+            def _requests() -> list[dict[str, Any]]:
+                return [
+                    {"id": path, "node": n, "payload": payload}
+                    for n, reqs in paused.items()
+                    for path, payload in reqs
+                ]
 
             async def _run_node(node: str, wave: int, fn: _StepFn, val: Any) -> None:
                 # Worker: take a concurrency slot, announce start,
@@ -1518,6 +2199,27 @@ class Workflow:
                 # RAW exception, not a task-group ExceptionGroup.
                 async with limiter:
                     await send.send(("started", node, wave, None))
+
+                    async def _partial(label: str, part: Any) -> None:
+                        await send.send(("partial", node, wave, (label, part)))
+
+                    async def _emit(event: Event) -> None:
+                        await send.send(("event", node, wave, event))
+
+                    # This task's own frame (a task has its own copy
+                    # of the context, so nothing to reset).
+                    frame = _Frame(
+                        node=node,
+                        path=node,
+                        durable=checkpointer is not None,
+                        answers=answers,
+                        partials=dict(partials.get(node, {})),
+                        snapshot=_isolated(wf_state),
+                        reducers=self._reducers,
+                        save_partial=_partial,
+                        emit=_emit if nested else None,
+                    )
+                    _frame_var.set(frame)
                     try:
                         # Per-step telemetry span. Nested agent runs
                         # land under this span automatically.
@@ -1533,12 +2235,18 @@ class Workflow:
                             )
                             try:
                                 out = await fn(val)
-                            except Exception as exc:  # noqa: BLE001
-                                await self._audit(
-                                    ctx,
-                                    "step_failed",
-                                    {"node": node, "error": str(exc)},
-                                )
+                            except BaseException as exc:
+                                signal = _as_pause(exc)
+                                if signal is not None:
+                                    await self._audit(ctx, "step_paused", {"node": node})
+                                    await send.send(("paused", node, wave, signal))
+                                    return
+                                if isinstance(exc, Exception):
+                                    await self._audit(
+                                        ctx,
+                                        "step_failed",
+                                        {"node": node, "error": str(exc)},
+                                    )
                                 raise
                             await self._audit(
                                 ctx, "step_completed", {"node": node}
@@ -1546,13 +2254,13 @@ class Workflow:
                     except Exception as exc:  # noqa: BLE001
                         await send.send(("failed", node, wave, exc))
                         return
-                    await send.send(("completed", node, wave, out))
+                    await send.send(("completed", node, wave, (out, list(frame.writes))))
 
             def _fire(scope: TaskGroup, node: str, wave: int) -> None:
                 nonlocal inflight, total_steps
                 total_steps += 1
                 if total_steps > self._max_steps:
-                    raise RuntimeError(
+                    raise WorkflowLimitError(
                         f"workflow {self.name!r} exceeded max_steps="
                         f"{self._max_steps} at node {node!r}; "
                         "raise the cap or fix the routing logic that "
@@ -1560,7 +2268,7 @@ class Workflow:
                     )
                 visit_counts[node] = visit_counts.get(node, 0) + 1
                 if visit_counts[node] > self._max_visits_per_node:
-                    raise RuntimeError(
+                    raise WorkflowLimitError(
                         f"workflow {self.name!r} re-entered {node!r} "
                         f"more than max_visits_per_node="
                         f"{self._max_visits_per_node} times; the router "
@@ -1572,14 +2280,18 @@ class Workflow:
                 # Join contract: one delivered input -> the bare
                 # value (sequential semantics); several -> a list in
                 # edge declaration order (``parallel()``'s contract).
-                node_input = vals[0] if len(vals) == 1 else vals
+                # ``join="list"`` nodes always get the list.
+                node_input = vals if len(vals) != 1 or node in self._list_joins else vals[0]
                 in_flight[node] = (wave, node_input)
                 _spawn(scope, node, wave, node_input)
 
-            def _spawn(scope: TaskGroup, node: str, wave: int, node_input: Any) -> None:
-                nonlocal inflight
+            def _hold(node: str, wave: int) -> None:
                 active[node] = active.get(node, 0) + 1
                 running[(node, wave)] = running.get((node, wave), 0) + 1
+
+            def _spawn(scope: TaskGroup, node: str, wave: int, node_input: Any) -> None:
+                nonlocal inflight
+                _hold(node, wave)
                 inflight += 1
                 scope.start_soon(_run_node, node, wave, self._nodes[node], node_input)
 
@@ -1589,6 +2301,36 @@ class Workflow:
                     # waves wait their turn.
                     if active.get(nxt, 0) == 0:
                         _fire(scope, nxt, nxt_wave)
+
+            async def _route(node: str, wave: int, data: Any) -> None:
+                """Send a completed node's output where its edges say.
+                A router that fails leaves the node in ``unrouted``
+                (and in the checkpoint), so a resume asks the router
+                again instead of running the node again."""
+                try:
+                    taken = await self._taken_targets(node, data, wf_state, tel)
+                except WorkflowRoutingError:
+                    # The router answered, with a key that leads
+                    # nowhere: the node's output is what is wrong, so
+                    # the node runs again on resume (as it always did).
+                    raise
+                except BaseException:
+                    unrouted.append((node, wave, data))
+                    with anyio.CancelScope(shield=True):
+                        await _save()
+                    raise
+                if not taken and (node not in ended or wave >= ended[node][0]):
+                    # This path ended here. (Never cleared when
+                    # another node passes its output on: that made the
+                    # result depend on which sibling finished first.)
+                    ended[node] = (wave, data)
+                for dst in taken:
+                    _deliver(
+                        dst,
+                        decl_order[(node, dst)],
+                        data,
+                        wave + 1 if (node, dst) in back_edges else wave,
+                    )
 
             # A run failure (failing node, cap exceeded, router
             # error) is recorded here and re-raised AFTER the task
@@ -1601,16 +2343,42 @@ class Workflow:
                 async with anyio.create_task_group() as tg:
                     try:
                         if restored is not None:
+                            if resume is not None and resume.answer is not _NO_ANSWER:
+                                given = _match_answers(self.name, resume.answer, paused)
+                                check_value(given, "the answer passed to Workflow.resume")
+                                asked = {
+                                    path: payload
+                                    for requests in paused.values()
+                                    for path, payload in requests
+                                }
+                                for path, value in given.items():
+                                    answers.setdefault(path, []).append((asked[path], value))
+                                for name in list(paused):
+                                    if any(path in given for path, _ in paused[name]):
+                                        del paused[name]
+                                # The answers are durable before the
+                                # nodes that asked run again.
+                                await _save()
+                            # Routers that failed last time go first.
+                            for name, wave_, value in list(unrouted):
+                                unrouted.remove((name, wave_, value))
+                                await _route(name, wave_, value)
                             # The nodes that were in flight run again
                             # with the inputs they had (at-least-once;
-                            # already counted against the caps).
+                            # already counted against the caps). One
+                            # still waiting for its answer stays put.
                             for name, (wave_, value) in list(in_flight.items()):
-                                _spawn(tg, name, wave_, value)
+                                if name in paused:
+                                    _hold(name, wave_)
+                                else:
+                                    _spawn(tg, name, wave_, value)
                             _fire_ready(tg)
                         elif first is not None:
                             _deliver(first, -1, input, 0)
                             _fire_ready(tg)
                         while inflight > 0:
+                            if unsaved and recv.statistics().current_buffer_used == 0:
+                                await _save()
                             msg_kind, node, wave, data = await recv.receive()
                             if msg_kind == "started":
                                 yield Event(
@@ -1619,6 +2387,47 @@ class Workflow:
                                     payload={
                                         "workflow": self.name,
                                         "node": node,
+                                    },
+                                )
+                            elif msg_kind == "event":
+                                yield data
+                            elif msg_kind == "partial":
+                                label, part = data
+                                partials.setdefault(node, {})[label] = part
+                                # Saved once the queue is empty: a
+                                # burst of finished items is one write.
+                                unsaved = True
+                            elif msg_kind == "paused":
+                                # The worker is gone; the node stays
+                                # live (``active`` / ``running``) so
+                                # nothing below it fires. Siblings
+                                # run on to their own end.
+                                inflight -= 1
+                                check_value(
+                                    [payload for _, payload in data.requests],
+                                    f"what node {node!r} passed to pause()",
+                                )
+                                for path, count in data.keep.items():
+                                    # A strict pause asked something
+                                    # new: later answers were for the
+                                    # old question.
+                                    if path in answers:
+                                        del answers[path][count:]
+                                paused[node] = list(data.requests)
+                                data = data.requests
+                                # Saved before it is announced: a
+                                # consumer may stop at this event.
+                                await _save()
+                                yield Event(
+                                    kind=EventKind.WORKFLOW_STEP_PAUSED,
+                                    session_id=sid,
+                                    payload={
+                                        "workflow": self.name,
+                                        "node": node,
+                                        "requests": [
+                                            {"id": path, "node": node, "payload": payload}
+                                            for path, payload in data
+                                        ],
                                     },
                                 )
                             elif msg_kind == "failed":
@@ -1637,6 +2446,7 @@ class Workflow:
                                 # in-flight siblings.
                                 raise data
                             else:  # completed
+                                data, writes = data
                                 inflight -= 1
                                 active[node] -= 1
                                 running[(node, wave)] -= 1
@@ -1667,6 +2477,18 @@ class Workflow:
                                         f"the output of node {node!r} in workflow {self.name!r}",
                                     )
                                 in_flight.pop(node, None)
+                                partials.pop(node, None)
+                                for path in [
+                                    p for p in answers if p == node or p.startswith(node + "/")
+                                ]:
+                                    del answers[path]
+                                _commit(node, wave, writes)
+                                if checkpointer is not None:
+                                    for key in {key for key, _ in writes}:
+                                        check_value(
+                                            wf_state[key],
+                                            f"state[{key!r}] after node {node!r}",
+                                        )
                                 history.append((node, data))
                                 last_value = data
                                 yield Event(
@@ -1678,23 +2500,7 @@ class Workflow:
                                         "output": data,
                                     },
                                 )
-                                taken = await self._taken_targets(node, data)
-                                if not taken and (
-                                    node not in ended or wave >= ended[node][0]
-                                ):
-                                    # This path ended here. (Never
-                                    # cleared when another node passes
-                                    # its output on: that made the
-                                    # result depend on which sibling
-                                    # finished first.)
-                                    ended[node] = (wave, data)
-                                for dst in taken:
-                                    _deliver(
-                                        dst,
-                                        decl_order[(node, dst)],
-                                        data,
-                                        wave + 1 if (node, dst) in back_edges else wave,
-                                    )
+                                await _route(node, wave, data)
                                 _fire_ready(tg)
                                 # After the routing: the checkpoint
                                 # holds this node's output, where it
@@ -1717,6 +2523,8 @@ class Workflow:
                     yield Event.error(sid, run_failure)
                 raise run_failure
 
+            state_payload = {"state": dict(wf_state)} if wf_state else {}
+
             if interrupted_at is not None:
                 yield Event(
                     kind=EventKind.WORKFLOW_COMPLETED,
@@ -1727,6 +2535,24 @@ class Workflow:
                         "interrupted": True,
                         "interruption_reason": f"{interrupted_at[0]}:{interrupted_at[1]}",
                         **_usage_payload(usage_parts),
+                        **state_payload,
+                    },
+                )
+                return
+
+            if paused:
+                # Waiting for answers: the checkpoint stays, and
+                # ``resume`` picks the run up from it.
+                yield Event(
+                    kind=EventKind.WORKFLOW_COMPLETED,
+                    session_id=sid,
+                    payload={
+                        "workflow": self.name,
+                        "output": last_value,
+                        "paused": True,
+                        "requests": _requests(),
+                        **_usage_payload(usage_parts),
+                        **state_payload,
                     },
                 )
                 return
@@ -1750,9 +2576,16 @@ class Workflow:
             yield Event(
                 kind=EventKind.WORKFLOW_COMPLETED,
                 session_id=sid,
-                payload={"workflow": self.name, "output": final, **_usage_payload(usage_parts)},
+                payload={
+                    "workflow": self.name,
+                    "output": final,
+                    **_usage_payload(usage_parts),
+                    **state_payload,
+                },
             )
         finally:
+            if busy is not None:
+                _RUNNING.discard(busy)
             _ambient_workspace_var.reset(workspace_token)
             _ambient_response_tone_var.reset(tone_token)
             _ambient_memory_var.reset(memory_token)
@@ -2004,6 +2837,13 @@ class Workflow:
         response_tone: str | None = None,
         max_steps: int = 100,
         max_visits_per_node: int = 25,
+        workspace: Any | str | Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+        reducers: Mapping[str, Callable[[Any, Any], Any]] | None = None,
+        timeout: float | None = None,
+        retries: int = 0,
+        retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
     ) -> Workflow:
         """Linear sequence: ``steps[0] → steps[1] → ... → steps[-1]``.
 
@@ -2014,6 +2854,8 @@ class Workflow:
         ``max_steps`` / ``max_visits_per_node`` here for the sugar
         constructor too — otherwise these kwargs would only be
         reachable via the explicit ``Workflow(...)`` constructor.
+        ``timeout`` / ``retries`` / ``retry_backoff`` / ``retry_on``
+        apply to every step (see :meth:`add_node`).
         """
         if not steps:
             raise ValueError("chain requires at least one step")
@@ -2025,7 +2867,16 @@ class Workflow:
             response_tone=response_tone,
             max_steps=max_steps,
             max_visits_per_node=max_visits_per_node,
+            workspace=workspace,
+            state=state,
+            reducers=reducers,
         )
+        policy: dict[str, Any] = {
+            "timeout": timeout,
+            "retries": retries,
+            "retry_backoff": retry_backoff,
+            "retry_on": retry_on,
+        }
         names: list[str] = []
         for i, s in enumerate(steps):
             n = _step_name(s, f"step_{i}")
@@ -2035,7 +2886,7 @@ class Workflow:
             while n in wf._nodes:
                 n = f"{base}_{j}"
                 j += 1
-            wf.add_node(n, s)
+            wf.add_node(n, s, **policy)
             names.append(n)
         wf.set_start(names[0])
         for cur, nxt in zip(names, names[1:], strict=False):
@@ -2057,6 +2908,13 @@ class Workflow:
         response_tone: str | None = None,
         max_steps: int = 100,
         max_visits_per_node: int = 25,
+        workspace: Any | str | Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+        reducers: Mapping[str, Callable[[Any, Any], Any]] | None = None,
+        timeout: float | None = None,
+        retries: int = 0,
+        retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
     ) -> Workflow:
         """Classify-then-dispatch.
 
@@ -2065,7 +2923,9 @@ class Workflow:
         the *original* input (not the classifier's output), so
         handlers see what the user asked, not the routing label.
         Pass ``default`` for a fallback when no key matches; without
-        one, an unmatched key raises.
+        one, an unmatched key raises. ``timeout`` / ``retries`` /
+        ``retry_backoff`` / ``retry_on`` apply to the classifier and
+        to every handler (see :meth:`add_node`).
         """
         if not routes:
             raise ValueError("route requires at least one entry in routes")
@@ -2077,17 +2937,27 @@ class Workflow:
             response_tone=response_tone,
             max_steps=max_steps,
             max_visits_per_node=max_visits_per_node,
+            workspace=workspace,
+            state=state,
+            reducers=reducers,
         )
-        wf.add_node("classify", classifier)
+        policy: dict[str, Any] = {
+            "timeout": timeout,
+            "retries": retries,
+            "retry_backoff": retry_backoff,
+            "retry_on": retry_on,
+        }
+        wf.add_node("classify", classifier, **policy)
+        classify = wf._nodes["classify"]
 
         # Wire each route as a node with edge → END.
         keys = list(routes.keys())
         for k, s in routes.items():
             n = f"route_{k}"
-            wf.add_node(n, s)
+            wf.add_node(n, s, **policy)
             wf.add_edge(n, END)
         if default is not None:
-            wf.add_node("route_default", default)
+            wf.add_node("route_default", default, **policy)
             wf.add_edge("route_default", END)
 
         # The classifier produces a routing key; the router picks
@@ -2108,7 +2978,7 @@ class Workflow:
             if isinstance(md, dict):
                 md[input_key] = value
             # Run the user's classifier with the original input.
-            return await _coerce_step(classifier)(value)
+            return await classify(value)
 
         # Replace the classify node with the capturing wrapper.
         wf._nodes["classify"] = _capture_classifier
@@ -2160,6 +3030,12 @@ class Workflow:
         max_steps: int = 100,
         max_visits_per_node: int = 25,
         workspace: Any | str | Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+        reducers: Mapping[str, Callable[[Any, Any], Any]] | None = None,
+        timeout: float | None = None,
+        retries: int = 0,
+        retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
     ) -> Workflow:
         """Fan-out, run all steps with the *same* input, then merge.
 
@@ -2191,12 +3067,28 @@ class Workflow:
         the same ambient-contextvar mechanism as the regular
         :class:`Workflow` constructor — one notebook shared across
         all parallel branches.
+
+        ``timeout`` / ``retries`` / ``retry_backoff`` / ``retry_on``
+        apply to **each branch**. With a checkpointer every branch
+        that finishes is saved at once: a run that stops while others
+        are still going redoes only those. A branch may call
+        :func:`pause`; its request id is ``"fan_out/<branch>"``.
         """
         if not steps:
             raise ValueError("parallel requires at least one step")
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
-        coerced = [_coerce_step(s) for s in steps]
+        coerced = [
+            _with_policy(
+                _coerce_step(s),
+                name=_step_name(s, f"branch_{i}"),
+                timeout=timeout,
+                retries=retries,
+                retry_backoff=retry_backoff,
+                retry_on=retry_on,
+            )
+            for i, s in enumerate(steps)
+        ]
         merge_fn = merge if merge is not None else (lambda xs: xs)
         # Stable, disambiguated branch names for per-branch spans.
         branch_names: list[str] = []
@@ -2209,63 +3101,16 @@ class Workflow:
             branch_names.append(n)
 
         async def _fan_out(value: Any) -> Any:
-            results: list[Any] = [None] * len(coerced)
-            # Per-branch telemetry — same ambient hookup as @step:
-            # ``stream()`` stashes the workflow's telemetry in the
-            # per-run RunContext metadata.
-            ctx = get_run_context()
-            tel: Telemetry = (
-                ctx.metadata.get("_workflow_telemetry") or NoTelemetry()
+            results = await _run_branches(
+                branch_names,
+                coerced,
+                [value] * len(coerced),
+                span_prefix="fan_out",
+                max_concurrency=max_concurrency,
+                return_exceptions=return_exceptions,
             )
-
-            limiter = anyio.CapacityLimiter(
-                max_concurrency if max_concurrency is not None else len(coerced)
-            )
-            failures: list[BaseException] = []
-            interrupts: dict[int, _Interrupted] = {}
-
-            async def _one(i: int, fn: _StepFn, scope: anyio.CancelScope) -> None:
-                try:
-                    async with limiter, tel.trace(
-                        "loom.workflow.step",
-                        step=f"fan_out.{branch_names[i]}",
-                        user_id=ctx.user_id,
-                        session_id=ctx.session_id,
-                        pattern="workflow",
-                    ):
-                        results[i] = await fn(value)
-                    if isinstance(results[i], _Interrupted):
-                        # An interrupted Agent / Workflow branch stops
-                        # the run, as an interrupted node does: merge
-                        # never sees a partial answer. Like a failure,
-                        # it cancels the siblings unless
-                        # ``return_exceptions``.
-                        interrupts[i] = results[i]
-                        if not return_exceptions:
-                            scope.cancel()
-                except Exception as exc:  # noqa: BLE001
-                    if not return_exceptions:
-                        # First failure wins; cancel the siblings and
-                        # re-raise it unwrapped below.
-                        failures.append(exc)
-                        scope.cancel()
-                        return
-                    # Gather-style: record the failure at this
-                    # branch's slot; siblings keep running. (The
-                    # span above already recorded the exception.)
-                    results[i] = exc
-
-            async with anyio.create_task_group() as tg:
-                for i, fn in enumerate(coerced):
-                    tg.start_soon(_one, i, fn, tg.cancel_scope)
-            if failures:
-                raise failures[0]
-            if interrupts:
-                first = min(interrupts)
-                return _Interrupted(
-                    interrupts[first].output,
-                    f"{branch_names[first]}:{interrupts[first].reason}",
-                )
+            if isinstance(results, _Interrupted):
+                return results
             return merge_fn(results)
 
         wf = cls(
@@ -2277,12 +3122,68 @@ class Workflow:
             max_steps=max_steps,
             max_visits_per_node=max_visits_per_node,
             workspace=workspace,
+            state=state,
+            reducers=reducers,
         )
         # The branches, for diagrams (loomflow.graph draws them).
         _fan_out._loom_branches = tuple(zip(branch_names, steps, strict=True))  # type: ignore[attr-defined]
         wf.add_node("fan_out", _fan_out)
         wf.set_start("fan_out")
         wf.add_edge("fan_out", END)
+        return wf
+
+    @classmethod
+    def map(
+        cls,
+        fn: StepLike,
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: bool = False,
+        name: str = "map",
+        telemetry: Telemetry | None = None,
+        audit_log: AuditLog | str | Path | dict[str, Any] | None = None,
+        memory: Memory | None = None,
+        response_tone: str | None = None,
+        workspace: Any | str | Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+        reducers: Mapping[str, Callable[[Any, Any], Any]] | None = None,
+        timeout: float | None = None,
+        retries: int = 0,
+        retry_backoff: float = 0.5,
+        retry_on: RetryOn | None = None,
+    ) -> Workflow:
+        """Run ``fn`` on every item of the input list, concurrently,
+        and return the results as a list in the same order::
+
+            wf = Workflow.map(summariser_agent, max_concurrency=4)
+            result = await wf.run(["doc one ...", "doc two ...", "doc three ..."])
+            result.output      # three summaries, in order
+
+        One :meth:`add_map` node named ``"map"`` — see it for the
+        options and what a checkpointer saves.
+        """
+        wf = cls(
+            name,
+            telemetry=telemetry,
+            audit_log=audit_log,
+            memory=memory,
+            response_tone=response_tone,
+            workspace=workspace,
+            state=state,
+            reducers=reducers,
+        )
+        wf.add_map(
+            "map",
+            fn,
+            max_concurrency=max_concurrency,
+            return_exceptions=return_exceptions,
+            timeout=timeout,
+            retries=retries,
+            retry_backoff=retry_backoff,
+            retry_on=retry_on,
+        )
+        wf.set_start("map")
+        wf.add_edge("map", END)
         return wf
 
     # ---- internals --------------------------------------------------------
@@ -2336,7 +3237,27 @@ class Workflow:
                 f"call add_node({source!r}, ...) first"
             )
 
-    async def _taken_targets(self, current: str, value: Any) -> list[str]:
+    async def _router_key(
+        self,
+        router: _Router,
+        value: Any,
+        state: Mapping[str, Any],
+        source: str | None,
+        tel: Telemetry,
+    ) -> Any:
+        """Ask a router for its key, under its own span and time limit."""
+        label = "START" if source is None else source
+        timeout = self._router_timeouts.get(source)
+        async with tel.trace("loom.workflow.router", step=label, pattern="workflow"):
+            if timeout is None:
+                return await _eval_classifier(router.fn, value, state)
+            with anyio.move_on_after(timeout):
+                return await _eval_classifier(router.fn, value, state)
+            raise TimeoutError(f"the router on {label!r} timed out after {timeout:g}s")
+
+    async def _taken_targets(
+        self, current: str, value: Any, state: Mapping[str, Any], tel: Telemetry
+    ) -> list[str]:
         """Resolve which out-edges of ``current`` fire after it
         produced ``value``. Plain edges all fire (fan-out); a router
         fires exactly one branch (or none, when the pick is END); an
@@ -2347,11 +3268,11 @@ class Workflow:
             if isinstance(edge, _Sentinel):
                 continue
             if isinstance(edge, _Router):
-                key = await _eval_classifier(edge.fn, value)
+                key = await self._router_key(edge, value, state, current, tel)
                 target = edge.routes.get(str(key))
                 if target is None:
                     if edge.default is None:
-                        raise RuntimeError(
+                        raise WorkflowRoutingError(
                             f"router on {current!r} produced key {key!r} "
                             f"with no matching route and no default"
                         )

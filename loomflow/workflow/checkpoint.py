@@ -6,6 +6,10 @@ later run with the same ``session_id`` (and the same input) picks up
 where that one stopped instead of starting over. See
 :meth:`loomflow.Workflow.run` for the guarantee.
 
+The same checkpoint is where a run waits when a node calls
+:func:`~loomflow.workflow.pause`, until
+:meth:`loomflow.Workflow.resume` brings the answer.
+
 Two stores ship here:
 
 * :class:`InMemoryCheckpointer` — a dict. Survives a failed run in the
@@ -15,8 +19,10 @@ Two stores ship here:
   :class:`~loomflow.runtime.SqliteRuntime` journals to; the table is
   its own.
 
-A third, :class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`,
-lives in its own module (it needs the optional ``neo4j`` driver).
+Two more live in their own modules, each behind an optional driver:
+:class:`~loomflow.workflow.postgres_checkpoint.PostgresCheckpointer`
+(``asyncpg``) for services with more than one process, and
+:class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`.
 
 A store holds one opaque blob per key and implements
 :class:`WorkflowCheckpointer` (``load`` / ``save`` / ``delete``), so a
@@ -31,6 +37,7 @@ codec, which never imports a module or runs a constructor to decode.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import sqlite3
 import threading
@@ -47,13 +54,71 @@ __all__ = [
     "SqliteCheckpointer",
     "WorkflowCheckpointError",
     "WorkflowCheckpointer",
+    "WorkflowStoredError",
 ]
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 class WorkflowCheckpointError(RuntimeError):
     """A workflow's state couldn't be checkpointed or restored."""
+
+
+class WorkflowStoredError(RuntimeError):
+    """An exception that came back from a checkpoint.
+
+    With ``return_exceptions=True`` a failed branch or map item leaves
+    its exception in the node's output. The exception object itself
+    can't be stored, so a checkpoint keeps its type name and message;
+    after a resume that place holds a ``WorkflowStoredError`` with
+    ``type`` (``"ValueError"``) and ``message``. Check failed items
+    with ``isinstance(item, Exception)`` and the code works the same
+    before and after a resume.
+    """
+
+    def __init__(self, type: str, message: str) -> None:
+        super().__init__(f"{type}: {message}" if message else type)
+        self.type = type
+        self.message = message
+
+
+@dataclasses.dataclass
+class _ErrorRecord:
+    """What a checkpoint holds in place of an exception."""
+
+    type: str
+    message: str
+
+
+def _swap(value: Any, leaf: Any) -> Any:
+    """``value`` with ``leaf`` applied inside lists, tuples and dicts;
+    the same object when nothing changed."""
+    replaced = leaf(value)
+    if replaced is not value:
+        return replaced
+    if isinstance(value, list | tuple):
+        items = [_swap(item, leaf) for item in value]
+        if all(new is old for new, old in zip(items, value, strict=True)):
+            return value
+        return items if isinstance(value, list) else tuple(items)
+    if type(value) is dict:
+        items_ = {key: _swap(item, leaf) for key, item in value.items()}
+        if all(items_[key] is value[key] for key in value):
+            return value
+        return items_
+    return value
+
+
+def _error_out(value: Any) -> Any:
+    if isinstance(value, WorkflowStoredError):
+        return _ErrorRecord(value.type, value.message)
+    if isinstance(value, BaseException):
+        return _ErrorRecord(type(value).__name__, str(value))
+    return value
+
+
+def _error_in(value: Any) -> Any:
+    return WorkflowStoredError(value.type, value.message) if isinstance(value, _ErrorRecord) else value
 
 
 @runtime_checkable
@@ -176,7 +241,7 @@ def check_value(value: Any, what: str) -> None:
     """Raise :class:`WorkflowCheckpointError` naming ``what`` when
     ``value`` can't be stored."""
     try:
-        _codec.dumps(value)
+        _codec.dumps(_swap(value, _error_out))
     except (TypeError, ValueError, RecursionError) as exc:
         raise WorkflowCheckpointError(
             f"{what} can't be checkpointed ({exc}). A checkpointed workflow's "
@@ -192,7 +257,7 @@ def fingerprint(value: Any) -> str:
 
 
 def encode_state(state: dict[str, Any]) -> bytes:
-    return _codec.dumps({"v": STATE_VERSION, **state})
+    return _codec.dumps(_swap({"v": STATE_VERSION, **state}, _error_out))
 
 
 def decode_state(blob: bytes, *, workflow: str, session_id: str) -> dict[str, Any]:
@@ -211,4 +276,5 @@ def decode_state(blob: bytes, *, workflow: str, session_id: str) -> dict[str, An
             "was written by a different loomflow version; delete it "
             "(Workflow.clear_checkpoint) to start the run over."
         )
-    return state
+    restored: dict[str, Any] = _swap(state, _error_in)
+    return restored
