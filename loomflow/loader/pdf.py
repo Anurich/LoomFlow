@@ -1,53 +1,51 @@
 """PDF loader → markdown.
 
-We replaced ``pypdf`` because its extraction quality on real-world
-PDFs (multi-column layouts, tables, figures, embedded fonts) was
-measurably worse than what's needed for production RAG. Lower
-sections of structured documents would extract cleanly enough to
-*look* fine but be jumbled column-interleaved or silently empty,
-producing the classic "questions about content near the end of
-the PDF go unanswered" symptom — a footgun that survives unit
-tests and only breaks at retrieval time.
+Three backends, picked with ``backend=``:
 
-Two backends ship in-tree; pick at load time via ``backend=``:
+* ``backend="pdfminer"`` (default) — reads the PDF's text layer with
+  ``pdfminer.six`` (MIT, pure Python, one small dependency). Follows
+  the reading order of multi-column pages, turns larger type into
+  headings, bullets into list items and simple grids of short cells
+  into markdown tables. Tables with merged or wrapped cells are
+  beyond it, and it cannot read a scanned page; it warns when it
+  meets one.
+* ``backend="docling"`` — ``docling`` (IBM Research, MIT). A layout
+  model plus a table model plus OCR: tables come out as markdown
+  tables, scanned pages are read, page furniture is removed. The
+  one to use when the PDFs have tables or scans. Heavy install
+  (PyTorch), and it downloads its models on first use.
+* ``backend="unstructured"`` — ``unstructured`` (Apache 2.0), with
+  ``strategy="fast"`` (text layer), ``"hi_res"`` (layout model,
+  tables as HTML) or ``"ocr_only"`` (Tesseract). Heavy install too.
 
-* ``backend="unstructured"`` (default) — wraps ``unstructured``
-  (Apache 2.0, what LangChain's ``UnstructuredPDFLoader`` uses).
-  Element-level parsing (``Title`` / ``NarrativeText`` / ``Table``
-  / ``ListItem``); per-page metadata. Battle-tested across
-  thousands of RAG pipelines. Three quality modes via
-  ``strategy=``:
-    * ``"fast"`` — pure-Python parse via ``pdfminer.six``. Default.
-    * ``"hi_res"`` — YOLO-based layout detection
-      (``unstructured-inference``). Best on multi-column / table-
-      heavy PDFs.
-    * ``"ocr_only"`` — Tesseract OCR for scanned/image-only PDFs.
-* ``backend="docling"`` — wraps ``docling`` (IBM Research, MIT).
-  ML-based structure-aware extraction; the 2026 best-in-class
-  benchmark winner for native PDFs. Outputs clean markdown with
-  preserved hierarchy. Slower first run (downloads layout model)
-  then comparable speed.
+Output (the same shape from every backend):
 
-Output format (both backends produce the same ``Document`` shape):
+* ``content`` — markdown starting with ``# <title>``, then the
+  pages' content in order, with the document's own headings.
+  ``page_headings=True`` adds a ``## Page N`` heading before each
+  page (the layout up to 0.24).
+* ``metadata`` — ``source``, ``format="pdf"``, ``page_count``,
+  ``title``, ``backend``, ``strategy`` and ``page_offsets``: where
+  each page starts in ``content``, which is how
+  :func:`~loomflow.loader.chunk_document` puts a ``page`` on every
+  chunk.
 
-* ``content`` — markdown string starting with ``# <title>``,
-  per-page ``## Page N`` sections, paragraph / heading / list /
-  table content within.
-* ``metadata`` — ``{"source", "format": "pdf", "page_count",
-  "title", "backend", "strategy"}``.
+Lines that repeat at the top or bottom of the pages (running
+headers, footers, page numbers) are removed unless
+``strip_repeated=False``.
 
-Per-page extraction failures emit a ``warnings.warn`` with the
-backend, page number, and underlying exception. Pre-replacement
-versions used ``except Exception: text = ""`` which produced
-empty pages with zero log signal — the silent footgun behind the
-"lower-half pages have no answers" symptom.
+A file that can't be parsed gives a warning and an empty document
+(``metadata["extraction_error"]``) rather than an exception, so one
+bad file doesn't stop a batch.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import statistics
 import warnings
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -56,7 +54,7 @@ from .base import Document
 
 _log = logging.getLogger("loomflow.loader.pdf")
 
-_BACKENDS = ("unstructured", "docling")
+_BACKENDS = ("pdfminer", "unstructured", "docling")
 
 # Docling escapes markdown special chars in body text (so an
 # identifier like ``PAGE_ONE`` ends up as ``PAGE\_ONE`` in its
@@ -66,6 +64,13 @@ _BACKENDS = ("unstructured", "docling")
 # the escapes back out — body text doesn't need markdown emphasis
 # markers preserved, just plain content.
 _MD_ESCAPE_RE = re.compile(r"\\([_*#<>\[\]()!`~|\\])")
+
+# A bullet at the start of a line: a bullet character, or the
+# ``(cid:N)`` pdfminer prints for a glyph it can't map (very often
+# the bullet of a symbol font).
+_BULLET_RE = re.compile(r"^\s*(?:[•‣◦▪▫●○■□·∙➢➤►▶–—]|\(cid:\d+\))\s+")
+_CID_RE = re.compile(r"\(cid:\d+\)")
+_DIGITS_RE = re.compile(r"\d+")
 
 
 def _unescape_markdown(text: str) -> str:
@@ -77,9 +82,11 @@ def _unescape_markdown(text: str) -> str:
 def load_pdf(
     path: str | Path,
     *,
-    backend: str = "unstructured",
+    backend: str = "pdfminer",
     strategy: str = "fast",
     languages: list[str] | None = None,
+    page_headings: bool = False,
+    strip_repeated: bool = True,
 ) -> Document:
     """Load a PDF and convert it to clean markdown.
 
@@ -88,27 +95,31 @@ def load_pdf(
     path
         Filesystem path to the PDF.
     backend
-        ``"unstructured"`` (default) or ``"docling"``. See module
-        docstring for the trade-offs. Defaults to unstructured
-        because it's the more battle-tested option; switch to
-        docling for the 2026 best-in-class quality on native PDFs.
+        ``"pdfminer"`` (default), ``"docling"`` or ``"unstructured"``.
+        See the module docstring: the default reads the text layer
+        and is light; use ``"docling"`` for PDFs with tables or
+        scanned pages.
     strategy
-        Only meaningful for ``backend="unstructured"``: ``"fast"``
-        (default), ``"hi_res"``, or ``"ocr_only"``. Ignored by the
-        docling backend (which always runs its full layout-aware
-        pipeline).
+        Only for ``backend="unstructured"``: ``"fast"`` (default),
+        ``"hi_res"``, or ``"ocr_only"``.
     languages
-        Optional list of language codes (``["eng", "fra"]``) for
-        the OCR / layout backends. Only used by
-        ``backend="unstructured"`` with ``strategy="ocr_only"`` /
-        ``"hi_res"``. Defaults to English.
+        Language codes (``["eng", "fra"]``) for OCR. Only used by
+        ``backend="unstructured"``. Defaults to English.
+    page_headings
+        ``True`` puts a ``## Page N`` heading before each page. Off
+        by default: a section that runs over a page break then stays
+        one section, and the page is in ``metadata["page_offsets"]``
+        anyway.
+    strip_repeated
+        Drop lines that repeat at the top or bottom of the pages
+        (running headers, footers, page numbers). On by default.
 
     Returns
     -------
     Document
         ``content`` is the markdown rendering; ``metadata`` carries
         ``source``, ``format="pdf"``, ``page_count``, ``title``,
-        ``backend``, and ``strategy``.
+        ``backend``, ``strategy`` and ``page_offsets``.
     """
     if backend not in _BACKENDS:
         raise ValueError(
@@ -120,9 +131,452 @@ def load_pdf(
     if not p.exists():
         raise FileNotFoundError(f"PDF not found: {p}")
 
-    if backend == "unstructured":
-        return _load_via_unstructured(p, strategy=strategy, languages=languages)
-    return _load_via_docling(p)
+    extra: dict[str, Any] = {}
+    try:
+        if backend == "pdfminer":
+            strategy = "text"
+            title, pages, extra = _pages_via_pdfminer(p, page_headings)
+        elif backend == "unstructured":
+            title, pages = _pages_via_unstructured(p, strategy, languages, page_headings)
+        else:
+            strategy = "default"
+            title, pages = _pages_via_docling(p)
+    except ImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — surface to caller w/ context
+        return _failed_doc(p, backend, strategy, exc)
+
+    if strip_repeated and backend != "docling":  # docling drops furniture itself
+        pages = _strip_repeated(pages)
+    title = title or p.stem
+    content, offsets = _assemble(title, pages, page_headings)
+    return Document(
+        content=content,
+        metadata={
+            "source": str(p),
+            "format": "pdf",
+            "page_count": len(pages),
+            "title": title,
+            "backend": backend,
+            "strategy": strategy,
+            "page_offsets": offsets,
+            **extra,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared: pages of markdown blocks → one document
+# ---------------------------------------------------------------------------
+
+
+def _assemble(
+    title: str, pages: list[list[str]], page_headings: bool
+) -> tuple[str, list[int]]:
+    """Join the pages' blocks into the document and note where each
+    page starts."""
+    parts: list[str] = [f"# {title}\n\n"]
+    length = len(parts[0])
+    offsets: list[int] = []
+    title_line = f"{title}".strip()
+    for number, blocks in enumerate(pages, start=1):
+        offsets.append(length)
+        if number == 1:
+            # The title is already the document's heading: drop it
+            # where it opens the page (a running header may sit above).
+            for at, block in enumerate(blocks[:3]):
+                if block.lstrip("# ").strip() == title_line:
+                    blocks = blocks[:at] + blocks[at + 1 :]
+                    break
+        body = "\n\n".join(block.strip("\n") for block in blocks if block.strip())
+        if page_headings:
+            piece = f"## Page {number}\n\n{body or '(no extractable text)'}\n\n"
+        else:
+            piece = f"{body}\n\n" if body else ""
+        parts.append(piece)
+        length += len(piece)
+    content = "".join(parts).rstrip("\n") + "\n"
+    return content, [min(offset, len(content)) for offset in offsets]
+
+
+def _strip_repeated(pages: list[list[str]]) -> list[list[str]]:
+    """Remove blocks that repeat at the top or bottom of the pages:
+    running headers, footers, page numbers ("Page 3 of 9" and
+    "Page 4 of 9" count as the same line).
+
+    Cautious on purpose: it needs three pages to tell furniture from
+    content, the line must sit at the edge of most of them, and a
+    heading, a table or a list is never removed.
+    """
+    if len(pages) < 3:
+        return pages
+
+    def furniture(block: str) -> bool:
+        return len(block) <= 100 and not block.lstrip().startswith(("#", "|", "- ", "<"))
+
+    def key(block: str) -> str:
+        return _DIGITS_RE.sub("#", " ".join(block.split())).lower()
+
+    def edges(blocks: list[str]) -> set[int]:
+        return set(range(min(2, len(blocks)))) | set(range(max(0, len(blocks) - 2), len(blocks)))
+
+    seen: Counter[str] = Counter()
+    for blocks in pages:
+        seen.update({key(blocks[i]) for i in edges(blocks) if furniture(blocks[i])})
+    needed = max(2, -(-len(pages) * 3 // 5))  # at least 60% of the pages
+    repeated = {k for k, n in seen.items() if n >= needed and k}
+    if not repeated:
+        return pages
+    return [
+        [
+            b
+            for i, b in enumerate(blocks)
+            if not (i in edges(blocks) and furniture(b) and key(b) in repeated)
+        ]
+        for blocks in pages
+    ]
+
+
+def _bullets(text: str) -> str | None:
+    """``text`` as markdown list items when every line is a bullet."""
+    lines = [line for line in text.split("\n") if line.strip()]
+    if not lines or not all(_BULLET_RE.match(line) for line in lines):
+        return None
+    return "\n".join("- " + _BULLET_RE.sub("", line).strip() for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# pdfminer backend (default)
+# ---------------------------------------------------------------------------
+
+
+def _pages_via_pdfminer(
+    p: Path, page_headings: bool
+) -> tuple[str, list[list[str]], dict[str, Any]]:
+    try:
+        from pdfminer.high_level import (  # type: ignore[import-not-found, import-untyped]
+            extract_pages,
+        )
+        from pdfminer.layout import (  # type: ignore[import-not-found, import-untyped]
+            LAParams,
+            LTChar,
+            LTFigure,
+            LTImage,
+            LTTextContainer,
+            LTTextLine,
+        )
+    except ImportError as exc:  # pragma: no cover — depends on user env
+        raise ImportError(
+            "pdfminer.six is not installed. "
+            "Install with: pip install 'loomflow[loader-pdf]'. "
+            "For PDFs with tables or scanned pages use "
+            "backend='docling' (pip install 'loomflow[loader-pdf-docling]')."
+        ) from exc
+
+    # Per page, the text boxes in reading order; per box, its lines as
+    # (text, type size, bold, x0, y0, y1, x1).
+    raw: list[list[list[_Line]]] = []
+    without_text: list[int] = []
+    sizes: Counter[float] = Counter()
+    for number, layout in enumerate(extract_pages(str(p), laparams=LAParams()), start=1):
+        placed: list[tuple[_Box, list[_Line]]] = []
+        picture_area = 0.0
+        for element in layout:
+            if isinstance(element, LTFigure | LTImage):
+                picture_area += max(element.width, 0.0) * max(element.height, 0.0)
+            if not isinstance(element, LTTextContainer):
+                continue
+            lines: list[_Line] = []
+            for line in element:
+                if not isinstance(line, LTTextLine):
+                    continue
+                text = line.get_text().strip()
+                chars = [
+                    c for c in line if isinstance(c, LTChar) and not c.get_text().isspace()
+                ]
+                if not text or not chars:
+                    continue
+                size = statistics.median(round(c.size, 1) for c in chars)
+                bold = sum("bold" in c.fontname.lower() for c in chars) > len(chars) / 2
+                sizes.update({size: len(chars)})
+                lines.append((text, size, bold, line.x0, line.y0, line.y1, line.x1))
+            if lines:
+                placed.append(((element.x0, element.y0, element.x1, element.y1), lines))
+        # A page that is mostly picture with next to no text is a scan.
+        page_area = max(layout.width * layout.height, 1.0)
+        text_length = sum(len(line[0]) for _, lines in placed for line in lines)
+        if picture_area >= 0.15 * page_area and text_length < 300:
+            without_text.append(number)
+        raw.append([lines for _, lines in _reading_order(placed)])
+
+    body_size = sizes.most_common(1)[0][0] if sizes else 0.0
+
+    # Larger type than the body, on a short run of lines, is a heading;
+    # the distinct sizes rank the levels.
+    def is_heading(text: str, size: float, bold: bool) -> bool:
+        if len(text) > 200 or text.count("\n") > 2:
+            return False
+        return size >= body_size * 1.15 or (bold and size >= body_size * 1.05)
+
+    # A box becomes runs of lines in the same type: a heading set
+    # right above its paragraph is one box to pdfminer.
+    pages_runs: list[list[tuple[str, float, bool] | str]] = []
+    for boxes in raw:
+        tables = _find_tables(boxes)
+        runs: list[tuple[str, float, bool] | str] = []
+        for lines in boxes:
+            run: list[_Line] = []
+            for line in [*lines, None]:
+                table = tables.get(id(line)) if line is not None else None
+                same = (
+                    line is not None
+                    and table is None
+                    and bool(run)
+                    and (line[1], line[2]) == (run[0][1], run[0][2])
+                )
+                if run and not same:
+                    runs.append(("\n".join(item[0] for item in run), run[0][1], run[0][2]))
+                    run = []
+                if table:  # the table's first line carries its markdown
+                    runs.append(table)
+                elif line is not None and table is None:
+                    run.append(line)
+        pages_runs.append(runs)
+
+    heading_sizes = sorted(
+        {
+            run[1]
+            for runs in pages_runs
+            for run in runs
+            if not isinstance(run, str) and is_heading(*run)
+        },
+        reverse=True,
+    )
+    title = _pdf_title(p)
+    first_page = [run for run in (pages_runs[0] if pages_runs else []) if not isinstance(run, str)]
+    largest = heading_sizes[0] if heading_sizes else None
+    if not title and largest is not None:
+        title = next(
+            (" ".join(text.split()) for text, size, _ in first_page if size == largest), ""
+        )
+    title_size = largest if largest is not None and any(
+        size == largest and " ".join(text.split()) == title for text, size, _ in first_page
+    ) else None
+    # Heading levels come from the sizes of the headings other than
+    # the title (a first-level heading may be set as large as it).
+    levels = sorted(
+        {
+            run[1]
+            for runs in pages_runs
+            for run in runs
+            if not isinstance(run, str)
+            and is_heading(*run)
+            and not (run[1] == title_size and " ".join(run[0].split()) == title)
+        },
+        reverse=True,
+    )
+    base = 3 if page_headings else 2
+
+    pages: list[list[str]] = []
+    for runs in pages_runs:
+        blocks: list[str] = []
+        for item in runs:
+            if isinstance(item, str):
+                blocks.append(item)
+                continue
+            text, size, bold = item
+            flat = " ".join(text.split())
+            if size == title_size and flat == title:
+                blocks.append(f"# {flat}")
+            elif is_heading(text, size, bold):
+                level = min(base + (levels.index(size) if size in levels else 0), 6)
+                blocks.append(f"{'#' * level} {_CID_RE.sub('', flat).strip()}")
+            else:
+                bullets = _bullets(text)
+                if bullets and blocks and blocks[-1].startswith("- "):
+                    blocks[-1] += "\n" + bullets  # one list, not one per item
+                else:
+                    blocks.append(bullets or _paragraph(text))
+        pages.append(blocks)
+
+    extra: dict[str, Any] = {}
+    if without_text:
+        extra["pages_without_text"] = without_text
+        warnings.warn(
+            f"{p.name}: page(s) {', '.join(map(str, without_text))} have no text "
+            "layer to speak of (scanned, or mostly a picture), so little or "
+            "nothing was read from them. Use backend='docling', or "
+            "backend='unstructured' with strategy='ocr_only'.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+    return title, pages, extra
+
+
+_Line = tuple[str, float, bool, float, float, float, float]
+_Box = tuple[float, float, float, float]  # x0, y0, x1, y1 (y grows upwards)
+_GUTTER = 5.0  # points of clear space that separate two columns
+
+
+def _reading_order(
+    boxes: list[tuple[_Box, list[_Line]]], depth: int = 0
+) -> list[tuple[_Box, list[_Line]]]:
+    """Order a page's text boxes the way a person reads them.
+
+    A recursive X-Y cut: where a clear vertical strip runs through
+    the whole group it is a set of columns, read left to right;
+    otherwise the group is cut at its clear horizontal strips and
+    read top to bottom. Trying columns first is what keeps a
+    full-width title above them (it covers the gutter, so the first
+    cut there is horizontal) while two paragraph gaps that happen to
+    line up across columns are not mistaken for a row.
+    """
+    if len(boxes) < 2:
+        return boxes
+    if depth > 100:  # a pathological layout: stop cutting
+        return sorted(boxes, key=lambda item: (-item[0][3], item[0][0]))
+
+    def cut(
+        group: list[tuple[_Box, list[_Line]]], low: int, high: int, gap: float
+    ) -> list[list[tuple[_Box, list[_Line]]]]:
+        """Split ``group`` wherever no box covers a strip at least
+        ``gap`` wide along one axis (``low`` / ``high`` index the
+        box's extent on it)."""
+        ordered = sorted(group, key=lambda item: item[0][low])
+        parts: list[list[tuple[_Box, list[_Line]]]] = [[ordered[0]]]
+        reach = ordered[0][0][high]
+        for item in ordered[1:]:
+            if item[0][low] - reach >= gap:
+                parts.append([item])
+            else:
+                parts[-1].append(item)
+            reach = max(reach, item[0][high])
+        return parts
+
+    columns = cut(boxes, 0, 2, _GUTTER)
+    if len(columns) > 1:
+        return [item for column in columns for item in _reading_order(column, depth + 1)]
+    rows = cut(boxes, 1, 3, 0.5)
+    if len(rows) > 1:  # sorted bottom-up; read top-down
+        return [item for row in reversed(rows) for item in _reading_order(row, depth + 1)]
+    return sorted(boxes, key=lambda item: (-item[0][3], item[0][0]))
+_CELL_MAX = 40  # characters; longer than this is prose, not a table cell
+
+
+def _find_tables(boxes: list[list[_Line]]) -> dict[int, str]:
+    """Spot simple tables on a page: runs of rows that each hold the
+    same number of short, side-by-side pieces of text.
+
+    Returns ``id(line) -> markdown`` for every line that belongs to a
+    table: the table's markdown for its first line (in reading
+    order), ``""`` for the rest. Ruled or not makes no difference;
+    cells that span rows or columns, or wrap onto two lines, are
+    beyond it (use ``backend="docling"`` for those).
+    """
+    lines = [line for box in boxes for line in box]
+    order = {id(line): n for n, line in enumerate(lines)}
+    # Rows: lines whose vertical middles are within half a line height.
+    rows: list[list[_Line]] = []
+    for line in sorted(lines, key=lambda item: -(item[4] + item[5]) / 2):
+        middle = (line[4] + line[5]) / 2
+        height = max(line[5] - line[4], 1.0)
+        if rows and abs((rows[-1][0][4] + rows[-1][0][5]) / 2 - middle) <= height / 2:
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+
+    def cells(row: list[_Line]) -> int:
+        """How many cells, or 0 when the row isn't table-like."""
+        if len(row) < 2 or any(len(line[0]) > _CELL_MAX for line in row):
+            return 0
+        return len(row)
+
+    def filled(table: list[list[_Line]]) -> float:
+        """How much of its column the typical cell fills. Columns of
+        running text fill theirs (lines run to the gutter); table
+        cells mostly don't."""
+        ratios = [
+            (left[6] - left[3]) / max(right[3] - left[3], 1.0)
+            for row in table
+            for left, right in zip(row, row[1:], strict=False)
+        ]
+        return statistics.median(ratios) if ratios else 1.0
+
+    found: dict[int, str] = {}
+    start = 0
+    while start < len(rows):
+        width = cells(rows[start])
+        stop = start + 1
+        while width and stop < len(rows) and cells(rows[stop]) == width:
+            stop += 1
+        # Two columns of short text is common outside tables too, so
+        # ask for more rows there.
+        table = [sorted(row, key=lambda item: item[3]) for row in rows[start:stop]]
+        if (
+            width >= 3 and stop - start >= 2 or width == 2 and stop - start >= 3
+        ) and filled(table) < 0.75:
+            text = [[line[0].replace("|", "\\|") for line in row] for row in table]
+            # The row above is the header when its words fill the same
+            # columns: pdfminer joins header cells that sit close
+            # together ("Q1 Q2") into one piece of text.
+            # (One piece of text alone is a caption, not a header row.)
+            if start > 0 and all(len(line[0]) <= _CELL_MAX for line in rows[start - 1]):
+                above = sorted(rows[start - 1], key=lambda item: item[3])
+                words = [w.replace("|", "\\|") for line in above for w in line[0].split()]
+                if (
+                    len(above) >= 2
+                    and len(words) == width
+                    and not any(id(line) in found for line in above)
+                ):
+                    table.insert(0, above)
+                    text.insert(0, words)
+            markdown = "\n".join(
+                [
+                    "| " + " | ".join(text[0]) + " |",
+                    "| " + " | ".join("---" for _ in text[0]) + " |",
+                    *("| " + " | ".join(row) + " |" for row in text[1:]),
+                ]
+            )
+            members = [line for row in table for line in row]
+            first = min(members, key=lambda item: order[id(item)])
+            for line in members:
+                found[id(line)] = markdown if line is first else ""
+        start = stop if width else start + 1
+    return found
+
+
+def _paragraph(text: str) -> str:
+    """A text box as one paragraph: its lines joined, words broken
+    across a line with a hyphen put back together."""
+    joined = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", text)
+    return _CID_RE.sub("", " ".join(joined.split())).strip()
+
+
+def _pdf_title(p: Path) -> str:
+    """The title in the PDF's own metadata, if it has a real one."""
+    try:
+        from pdfminer.pdfdocument import (  # type: ignore[import-not-found, import-untyped]
+            PDFDocument,
+        )
+        from pdfminer.pdfparser import (  # type: ignore[import-not-found, import-untyped]
+            PDFParser,
+        )
+
+        with p.open("rb") as handle:
+            info = PDFDocument(PDFParser(handle)).info
+        raw = info[0].get("Title") if info else None
+        if isinstance(raw, bytes):
+            encoding = "utf-16" if raw.startswith((b"\xfe\xff", b"\xff\xfe")) else "latin-1"
+            raw = raw.decode(encoding, "ignore")
+        title = " ".join(str(raw or "").split())
+    except Exception:  # noqa: BLE001 — metadata is optional
+        return ""
+    # Authoring tools leave placeholders here.
+    if title.lower() in {"", "untitled", "(anonymous)", "none"} or title.lower().endswith(
+        (".doc", ".docx", ".pdf", ".tex", ".indd")
+    ):
+        return ""
+    return title
 
 
 # ---------------------------------------------------------------------------
@@ -130,12 +584,9 @@ def load_pdf(
 # ---------------------------------------------------------------------------
 
 
-def _load_via_unstructured(
-    p: Path,
-    *,
-    strategy: str,
-    languages: list[str] | None,
-) -> Document:
+def _pages_via_unstructured(
+    p: Path, strategy: str, languages: list[str] | None, page_headings: bool
+) -> tuple[str, list[list[str]]]:
     try:
         from unstructured.partition.pdf import (  # type: ignore[import-not-found, import-untyped]
             partition_pdf,
@@ -143,42 +594,32 @@ def _load_via_unstructured(
     except ImportError as exc:  # pragma: no cover — depends on user env
         raise ImportError(
             "unstructured is not installed. "
-            "Install with: pip install 'loomflow[loader-pdf]' "
-            "(or 'loomflow[loader]' for all loader extras). "
+            "Install with: pip install 'loomflow[loader-pdf-unstructured]'. "
             "If you want OCR / hi-res layout analysis, install "
-            "with: pip install 'unstructured[pdf,ocr]'."
+            "with: pip install 'unstructured[pdf,ocr]'. Or use the default "
+            "backend='pdfminer', or backend='docling'."
         ) from exc
 
-    try:
-        elements = partition_pdf(
-            filename=str(p),
-            strategy=strategy,
-            languages=languages or ["eng"],
-        )
-    except Exception as exc:  # noqa: BLE001 — surface to caller w/ context
-        return _failed_doc(p, "unstructured", strategy, exc)
-
-    title = _extract_title_unstructured(elements) or p.stem
-    page_count = max(
-        (
-            getattr(e.metadata, "page_number", None) or 0
-            for e in elements
-        ),
-        default=0,
+    options: dict[str, Any] = {}
+    if strategy == "hi_res":
+        options["infer_table_structure"] = True  # tables as HTML
+    elements = partition_pdf(
+        filename=str(p),
+        strategy=strategy,
+        languages=languages or ["eng"],
+        **options,
     )
-    content = _render_markdown_unstructured(elements, title)
-
-    return Document(
-        content=content,
-        metadata={
-            "source": str(p),
-            "format": "pdf",
-            "page_count": page_count,
-            "title": title,
-            "backend": "unstructured",
-            "strategy": strategy,
-        },
-    )
+    title = _extract_title_unstructured(elements)
+    count = max((getattr(e.metadata, "page_number", None) or 0 for e in elements), default=0)
+    by_page: dict[int, list[Any]] = {}
+    for e in elements:
+        by_page.setdefault(getattr(e.metadata, "page_number", None) or 1, []).append(e)
+    level = "###" if page_headings else "##"
+    pages = [
+        _render_page_unstructured(by_page.get(number, []), doc_title=title, heading=level)
+        for number in range(1, max(count, 1) + 1)
+    ]
+    return title, pages
 
 
 def _extract_title_unstructured(elements: Iterable[Any]) -> str:
@@ -195,69 +636,40 @@ def _extract_title_unstructured(elements: Iterable[Any]) -> str:
     return ""
 
 
-def _render_markdown_unstructured(
-    elements: Iterable[Any], title: str
-) -> str:
-    """Group elements by page, emit `## Page N` sections, render
-    each element by its category."""
-    parts: list[str] = []
-    if title:
-        parts.append(f"# {title}\n")
-
-    pages: dict[int, list[Any]] = {}
-    for e in elements:
-        page = getattr(e.metadata, "page_number", None) or 1
-        pages.setdefault(page, []).append(e)
-
-    for page_no in sorted(pages):
-        parts.append(f"## Page {page_no}\n")
-        rendered = _render_page_unstructured(
-            pages[page_no], doc_title=title
-        )
-        parts.append(rendered or "(no extractable text)")
-        parts.append("")
-
-    return "\n".join(parts)
-
-
 def _render_page_unstructured(
-    elements: list[Any], *, doc_title: str
-) -> str:
-    """Render one page's unstructured elements in arrival order."""
-    out: list[str] = []
-    in_list = False
+    elements: list[Any], *, doc_title: str, heading: str = "###"
+) -> list[str]:
+    """One page's unstructured elements as markdown blocks, in
+    arrival order."""
+    blocks: list[str] = []
+    items: list[str] = []
+
+    def end_list() -> None:
+        if items:
+            blocks.append("\n".join(items))
+            items.clear()
+
     for e in elements:
         category = e.category
         text = (e.text or "").strip()
-        if not text:
+        if not text or category in ("Image", "Header", "Footer", "PageBreak", "PageNumber"):
             continue
-
-        # Skip the doc-level title if it leaks onto page 1.
         if category == "Title" and text == doc_title:
             continue
-
-        if category == "ListItem":
-            out.append(f"- {text}")
-            in_list = True
+        bullet = _BULLET_RE.match(text)
+        if category == "ListItem" or (bullet and category != "Table"):
+            items.append("- " + _CID_RE.sub("", _BULLET_RE.sub("", text)).strip())
             continue
-        if in_list:
-            out.append("")
-            in_list = False
-
+        end_list()
         if category == "Title":
-            out.append(f"### {text}\n")
+            blocks.append(f"{heading} {_CID_RE.sub('', text).strip()}")
         elif category == "Table":
             html = getattr(e.metadata, "text_as_html", None)
-            out.append(html if html else text)
-            out.append("")
-        elif category == "Image":
-            # No vision pipeline downstream — skip.
-            continue
+            blocks.append(html if html else text)
         else:
-            out.append(text)
-            out.append("")
-
-    return "\n".join(out).rstrip() + "\n"
+            blocks.append(text)
+    end_list()
+    return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +677,7 @@ def _render_page_unstructured(
 # ---------------------------------------------------------------------------
 
 
-def _load_via_docling(p: Path) -> Document:
+def _pages_via_docling(p: Path) -> tuple[str, list[list[str]]]:
     try:
         from docling.document_converter import (  # type: ignore[import-not-found, import-untyped]
             DocumentConverter,
@@ -275,58 +687,20 @@ def _load_via_docling(p: Path) -> Document:
             "docling is not installed. "
             "Install with: pip install 'loomflow[loader-pdf-docling]' "
             "(adds docling and its layout-model deps). "
-            "Or pass backend='unstructured' to use the default."
+            "Or use the default backend='pdfminer'."
         ) from exc
 
-    try:
-        converter = DocumentConverter()
-        result = converter.convert(str(p))
-    except Exception as exc:  # noqa: BLE001 — surface to caller w/ context
-        return _failed_doc(p, "docling", "default", exc)
-
-    document = result.document
-
-    # ``export_to_markdown`` returns clean markdown with hierarchy
-    # preserved (Docling's ``DoclingDocument`` knows about titles,
-    # sections, tables, lists, etc.). We prepend a per-page section
-    # header so the output shape matches the unstructured backend's
-    # ``# title`` + ``## Page N`` convention.
-    title = _unescape_markdown(_extract_title_docling(document) or p.stem)
+    document = DocumentConverter().convert(str(p)).document
+    title = _unescape_markdown(_extract_title_docling(document))
     page_count = _docling_page_count(document)
-    body = _unescape_markdown(document.export_to_markdown())
-
-    parts: list[str] = []
-    parts.append(f"# {title}\n")
     if page_count > 1:
-        # Docling's per-page export keeps section structure; if we
-        # have multiple pages, render them as ``## Page N`` blocks.
-        for page_no in range(1, page_count + 1):
-            page_md = _unescape_markdown(
-                _docling_page_markdown(document, page_no)
-            )
-            parts.append(f"## Page {page_no}\n")
-            parts.append(page_md or "(no extractable text)")
-            parts.append("")
+        pages = [
+            [_unescape_markdown(_docling_page_markdown(document, number)).strip()]
+            for number in range(1, page_count + 1)
+        ]
     else:
-        # Single-page doc — match the unstructured convention by
-        # wrapping the whole body under ``## Page 1``.
-        parts.append("## Page 1\n")
-        parts.append(body.strip() or "(no extractable text)")
-        parts.append("")
-
-    content = "\n".join(parts)
-
-    return Document(
-        content=content,
-        metadata={
-            "source": str(p),
-            "format": "pdf",
-            "page_count": page_count,
-            "title": title,
-            "backend": "docling",
-            "strategy": "default",
-        },
-    )
+        pages = [[_unescape_markdown(document.export_to_markdown()).strip()]]
+    return title, [[block for block in blocks if block] for blocks in pages]
 
 
 def _extract_title_docling(document: Any) -> str:
@@ -444,6 +818,7 @@ def _failed_doc(
             "title": "",
             "backend": backend,
             "strategy": strategy,
+            "page_offsets": [],
             "extraction_error": str(exc),
         },
     )

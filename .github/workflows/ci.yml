@@ -40,7 +40,7 @@ jobs:
           # resolve the SDK type hints in the lazy-import paths.
           # ``typesafe`` runs the real-SDK JevModel test (mock transport,
           # no key, no network) instead of skipping it.
-          pip install -e '.[dev,anthropic,openai,otel,chroma,redis,postgres,mcp,litellm,voyage,cohere,typesafe]'
+          pip install -e '.[dev,anthropic,openai,otel,chroma,redis,postgres,mcp,litellm,voyage,cohere,typesafe,loader]'
 
       - name: Ruff
         run: ruff check loomflow tests

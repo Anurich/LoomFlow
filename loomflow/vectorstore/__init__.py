@@ -27,13 +27,10 @@ One-liner usage::
 
     from loomflow import HashEmbedder
     from loomflow.vectorstore import InMemoryVectorStore
-    from loomflow.loader import load, MarkdownChunker
+    from loomflow.vectorstore import index_document
 
     vs = InMemoryVectorStore(embedder=HashEmbedder())
-
-    doc = load("research.pdf")
-    chunks = MarkdownChunker().split(doc.content, source=str(doc.metadata["source"]))
-    await vs.add(chunks)
+    await index_document("research.pdf", vs)      # load + chunk + add
 
     results = await vs.search("what is RAG?", k=5)
     for r in results:
@@ -48,7 +45,7 @@ Optional dependencies::
     pip install 'loomflow[vectorstore]'              # all of the above
 """
 
-from ._ingest import index_document
+from ._ingest import IndexReport, index_chunks, index_directory, index_document
 from .base import SearchResult, VectorStore
 from .chroma import ChromaVectorStore
 from .faiss import FAISSVectorStore
@@ -60,9 +57,12 @@ __all__ = [
     "ChromaVectorStore",
     "FAISSVectorStore",
     "InMemoryVectorStore",
+    "IndexReport",
     "Neo4jVectorStore",
     "PostgresVectorStore",
     "SearchResult",
     "VectorStore",
+    "index_chunks",
+    "index_directory",
     "index_document",
 ]

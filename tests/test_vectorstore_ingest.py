@@ -121,7 +121,23 @@ async def test_index_document_returns_ids_matching_count(tmp_path) -> None:
 
 async def test_index_document_adds_rather_than_replaces(tmp_path) -> None:
     # Regression for the from_texts "throwaway store" footgun: a second
-    # call must GROW the store, not start fresh.
+    # document must GROW the store, not start fresh.
+    path = tmp_path / "doc.md"
+    path.write_text(_MARKDOWN_DOC, encoding="utf-8")
+    other = tmp_path / "other.md"
+    other.write_text(_MARKDOWN_DOC.replace("Intro", "Other"), encoding="utf-8")
+    store = InMemoryVectorStore(embedder=HashEmbedder())
+
+    first_ids = await index_document(path, store)
+    second_ids = await index_document(other, store)
+
+    assert set(first_ids).isdisjoint(second_ids)
+    assert await store.count() == len(first_ids) + len(second_ids)
+
+
+async def test_index_document_twice_does_not_duplicate(tmp_path) -> None:
+    # The same file indexed again replaces its chunks (0.25): before,
+    # every run added a second copy under fresh random ids.
     path = tmp_path / "doc.md"
     path.write_text(_MARKDOWN_DOC, encoding="utf-8")
     store = InMemoryVectorStore(embedder=HashEmbedder())
@@ -129,7 +145,8 @@ async def test_index_document_adds_rather_than_replaces(tmp_path) -> None:
     first_ids = await index_document(path, store)
     second_ids = await index_document(path, store)
 
-    assert await store.count() == len(first_ids) + len(second_ids)
+    assert second_ids == first_ids
+    assert await store.count() == len(first_ids)
 
 
 async def test_index_document_first_ids_still_retrievable(tmp_path) -> None:
@@ -175,8 +192,8 @@ async def test_index_document_markdown_chunker_carries_headers(
 async def test_index_document_default_chunker_sets_strategy(
     tmp_path,
 ) -> None:
-    # RecursiveChunker (the default) tags each chunk with
-    # strategy="recursive".
+    # MarkdownChunker (the default since 0.25: every loader emits
+    # markdown) tags each chunk with strategy="markdown".
     path = tmp_path / "doc.md"
     path.write_text(_MARKDOWN_DOC, encoding="utf-8")
     store = InMemoryVectorStore(embedder=HashEmbedder())
@@ -185,7 +202,7 @@ async def test_index_document_default_chunker_sets_strategy(
 
     chunks = await store.get_by_ids(ids)
     assert chunks
-    assert all(c.metadata.get("strategy") == "recursive" for c in chunks)
+    assert all(c.metadata.get("strategy") == "markdown" for c in chunks)
 
 
 def test_index_document_default_chunker_is_recursive() -> None:
