@@ -116,13 +116,35 @@ _REDACTION_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
 
 
 def _apply_redaction(text: str) -> str:
-    out = text
+    # Every secret is found in the ORIGINAL text, known values and
+    # credential shapes alike, and overlapping finds are replaced as
+    # one. Replacing in turn let one find break another: a stored
+    # value inside a longer ``sk-...`` key left the key's tail behind.
+    spans: list[tuple[int, int, str]] = []
     known = _known_values_pattern()
     if known is not None:
-        out = known.sub(REDACTED, out)
+        spans.extend((m.start(), m.end(), REDACTED) for m in known.finditer(text))
     for pat, replacement in _REDACTION_PATTERNS:
-        out = pat.sub(replacement, out)
-    return out
+        spans.extend(
+            (m.start(), m.end(), m.expand(replacement)) for m in pat.finditer(text)
+        )
+    if not spans:
+        return text
+    # Earliest first, the longest of those first: its replacement
+    # (which may keep a prefix such as "Bearer ") stands for the group.
+    spans.sort(key=lambda s: (s[0], -s[1]))
+    parts: list[str] = []
+    pos = 0
+    start, end, replacement = spans[0]
+    for s_start, s_end, s_replacement in spans[1:]:
+        if s_start < end:
+            end = max(end, s_end)
+            continue
+        parts += [text[pos:start], replacement]
+        pos = end
+        start, end, replacement = s_start, s_end, s_replacement
+    parts += [text[pos:start], replacement, text[end:]]
+    return "".join(parts)
 
 
 def redact_secrets(text: str) -> str:

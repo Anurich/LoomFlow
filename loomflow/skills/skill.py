@@ -33,6 +33,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -193,7 +194,12 @@ class Skill:
         """Build an inline skill from a SKILL.md-formatted string.
 
         No filesystem path; bundled scripts and ``tools.py`` aren't
-        accessible. Useful for one-off skill definitions in code."""
+        accessible. Useful for one-off skill definitions in code.
+
+        A triple-quoted string may start on the line after the
+        quotes and be indented with the surrounding code: the common
+        indent and leading blank lines are removed first."""
+        text = textwrap.dedent(text).lstrip()
         instance = cls.__new__(cls)
         instance.path = Path("<inline>")
         instance._skill_md_path = Path("<inline>")

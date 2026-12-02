@@ -157,7 +157,7 @@ class JournalEntry:
 class Checkpoint(BaseModel):
     """Durable transcript snapshot taken between turns (G4).
 
-    Unlike journal step entries (pickled step *results* keyed by input
+    Unlike journal step entries (step *results* keyed by input
     fingerprint), a checkpoint captures the whole conversational state
     an agent loop needs to resume after a crash: the message
     transcript, cumulative usage, and an architecture-local ``cursor``

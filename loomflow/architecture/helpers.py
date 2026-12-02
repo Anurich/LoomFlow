@@ -1032,18 +1032,29 @@ async def run_single_tool(
                     _nested_tool_gate(deps, turn=turn, parent_step=resolved_step)
                 )
 
+                async def _timed_host_call(
+                    tool: str, args: dict[str, Any], *, call_id: str
+                ) -> ToolResult:
+                    # Measured inside the journaled step, so a replayed
+                    # result keeps the duration of the run that did it.
+                    began = anyio.current_time()
+                    hosted: ToolResult = await deps.tools.call(
+                        tool, args, call_id=call_id
+                    )
+                    return _with_duration(hosted, began)
+
                 async def _call_host(
                     call: ToolCall = call, resolved_step: str = resolved_step
                 ) -> ToolResult:
                     if deps.fast_runtime:
-                        return await deps.tools.call(
+                        return await _timed_host_call(
                             call.tool,
                             call.args,
                             call_id=call.id,
                         )
                     stepped: ToolResult = await deps.runtime.step(
                         resolved_step,
-                        deps.tools.call,
+                        _timed_host_call,
                         call.tool,
                         call.args,
                         call_id=call.id,
@@ -1055,6 +1066,7 @@ async def run_single_tool(
                     )
                     return stepped
 
+                exec_began = anyio.current_time()
                 try:
                     if timeout_s is None:
                         result = await _call_host()
@@ -1075,6 +1087,9 @@ async def run_single_tool(
                     result = ToolResult.from_exception(call.id, exc)
                 finally:
                     _tool_gate_var.reset(gate_token)
+                # A timeout or a raised exception never got a duration
+                # from the host call; time the attempt from here.
+                result = _with_duration(result, exec_began)
 
                 if not deps.fast_hooks:
                     if accepts_kwarg(deps.hooks.post_tool, "user_id"):
@@ -1118,6 +1133,16 @@ async def run_single_tool(
     if not deps.fast_guardrails and result.ok and result.output is not None:
         result = await _guard_tool_result(deps, result)
     return result
+
+
+def _with_duration(result: ToolResult, began: float) -> ToolResult:
+    """``result`` with ``duration_ms`` filled in from ``began`` (an
+    ``anyio.current_time()`` reading), unless it already has one."""
+    if not isinstance(result, ToolResult) or result.duration_ms is not None:
+        return result
+    return result.model_copy(
+        update={"duration_ms": (anyio.current_time() - began) * 1000}
+    )
 
 
 def _timeout_message(timeout_s: float, tool_def: ToolDef | None) -> str:
@@ -1252,6 +1277,24 @@ def _nested_tool_gate(
     return gate
 
 
+def stamp_destructive(
+    call: ToolCall, destructive_map: Mapping[str, bool] | None
+) -> ToolCall:
+    """``call`` marked ``destructive`` when its tool is declared so.
+
+    Model adapters build a :class:`ToolCall` from the model's reply
+    without the tool's ``destructive`` flag. Stamping it before the
+    ``tool_call`` event and audit entry makes both report what the
+    permission check will see. :func:`run_single_tool` still stamps
+    (and fails closed) on its own when no map is given.
+    """
+    if call.destructive or not destructive_map:
+        return call
+    if not destructive_map.get(call.tool, False):
+        return call
+    return call.model_copy(update={"destructive": True})
+
+
 async def run_gated_tool(
     deps: Dependencies,
     session: AgentSession,
@@ -1269,6 +1312,7 @@ async def run_gated_tool(
     do — so architectures that execute planned tool calls outside a
     ReAct turn (ReWOO) leave the same audit trail.
     """
+    call = stamp_destructive(call, destructive_map)
     if not deps.fast_audit:
         await audit(
             deps.audit_log,
@@ -1444,6 +1488,40 @@ def delegation_depth(context: RunContext | None = None) -> int:
         return max(0, int(ctx.metadata.get(_DELEGATION_DEPTH_KEY, 0)))
     except (TypeError, ValueError):
         return 0
+
+
+# Reserved RunContext.metadata key: the tightest delegation depth
+# limit set by any coordinator above the current run.
+_DELEGATION_LIMIT_KEY = "_loomflow_delegation_limit"
+
+
+def delegation_limit(
+    max_depth: int, context: RunContext | None = None
+) -> int:
+    """The depth limit that applies to a coordinator configured with
+    ``max_depth``: its own, or a tighter one set by a coordinator
+    above it (see :func:`with_delegation_limit`)."""
+    ctx = context if context is not None else get_run_context()
+    try:
+        inherited = int(ctx.metadata[_DELEGATION_LIMIT_KEY])
+    except (KeyError, TypeError, ValueError):
+        return max_depth
+    return min(max_depth, inherited)
+
+
+def with_delegation_limit(
+    max_depth: int, context: RunContext | None = None
+) -> RunContext:
+    """``context`` (default: the current run's) carrying the depth
+    limit in force, so a nested coordinator's own larger
+    ``max_delegation_depth`` can't loosen an outer one."""
+    ctx = context if context is not None else get_run_context()
+    return ctx.with_overrides(
+        metadata={
+            **ctx.metadata,
+            _DELEGATION_LIMIT_KEY: delegation_limit(max_depth, ctx),
+        }
+    )
 
 
 def child_run_context(context: RunContext | None = None) -> RunContext:

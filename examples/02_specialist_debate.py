@@ -18,7 +18,7 @@ agent synthesises a single grounded answer.
     Team.debate(
         debaters=[it, phys, med, fin, law],
         judge=judge,
-        rounds=2,
+        rounds=1,
     )
 
 Run::

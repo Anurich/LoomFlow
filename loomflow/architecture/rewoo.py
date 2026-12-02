@@ -82,6 +82,7 @@ from .helpers import (
     parse_fenced_json,
     resolve_role_model,
     run_gated_tool,
+    stamp_destructive,
     text_only_model_call,
 )
 
@@ -569,10 +570,13 @@ async def _run_one_step(
     resolved_args = _substitute_placeholders(
         step.args, prior_results
     )
-    call = ToolCall(
-        id=f"rewoo_{step.id}",
-        tool=step.tool,
-        args=resolved_args if isinstance(resolved_args, dict) else {},
+    call = stamp_destructive(
+        ToolCall(
+            id=f"rewoo_{step.id}",
+            tool=step.tool,
+            args=resolved_args if isinstance(resolved_args, dict) else {},
+        ),
+        destructive_map,
     )
     tool_result: ToolResult = await run_gated_tool(
         deps,

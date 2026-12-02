@@ -383,7 +383,7 @@ class LocalDiskWorkspace:
         user_id: str | None = None,
         mark_answered: str | None = None,
     ) -> Note:
-        note_path = self._find_note_path(user_id, author, slug)
+        note_path = self._find_note_path_any_author(user_id, author, slug)
         if note_path is None:
             raise FileNotFoundError(
                 f"note {slug!r} not found under author {author!r}"
@@ -449,7 +449,7 @@ class LocalDiskWorkspace:
         slug: str,
         user_id: str | None = None,
     ) -> Note:
-        note_path = self._find_note_path(user_id, author, slug)
+        note_path = self._find_note_path_any_author(user_id, author, slug)
         if note_path is None:
             raise FileNotFoundError(
                 f"note {slug!r} not found under author {author!r}"
@@ -744,6 +744,27 @@ class LocalDiskWorkspace:
             if not p.resolve().is_relative_to(partition):
                 continue
             return p
+        return None
+
+    def _find_note_path_any_author(
+        self, user_id: str | None, author: str, slug: str
+    ) -> Path | None:
+        """The caller's own note with this slug, else another
+        author's (the first match, as :meth:`read_note` finds it).
+
+        ``update_note`` and ``archive_note`` need the note even when
+        ``author`` doesn't own it: to apply the ``mark_answered``
+        carve-out, or to refuse with ``PermissionError`` rather than
+        report the note missing. Same safety checks as
+        :meth:`_find_note_path`.
+        """
+        own = self._find_note_path(user_id, author, slug)
+        if own is not None or not _is_safe_slug(slug):
+            return own
+        partition = self._user_root(user_id).resolve()
+        for p in self._walk_note_files(user_id):
+            if p.stem == slug and p.resolve().is_relative_to(partition):
+                return p
         return None
 
     def _next_counter_across_namespaces(self, author_root: Path) -> int:
@@ -1273,7 +1294,13 @@ def _should_prune(
     # Age filter. When ``older_than`` is None, age is not a factor
     # — every note is age-eligible (the caller opted into that).
     if older_than is not None:
-        last_activity = note.last_cited_at or note.updated_at
+        # The later of an edit and a citation, as the protocol says:
+        # an edit after the last citation is activity too.
+        last_activity = (
+            max(note.updated_at, note.last_cited_at)
+            if note.last_cited_at is not None
+            else note.updated_at
+        )
         if now - last_activity < older_than:
             return False
     return True

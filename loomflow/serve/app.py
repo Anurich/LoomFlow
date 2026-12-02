@@ -28,7 +28,7 @@ Routes:
   A client disconnect cancels the underlying run (the stream
   generator is closed, which triggers the agent's break-to-cancel
   contract).
-* ``POST /resume`` — ``{session_id, prompt?, from_checkpoint?}`` →
+* ``POST /resume`` — ``{session_id, prompt?, from_checkpoint?, user_id?}`` →
   same shape as ``/run``, via ``agent.resume(...)``.
 * ``GET /health``  — liveness + version.
 

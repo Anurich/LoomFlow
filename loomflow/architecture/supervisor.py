@@ -52,7 +52,11 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from anyio.streams.memory import MemoryObjectSendStream
 
-from ..core.context import get_run_context, inherit_ambient_memory
+from ..core.context import (
+    get_run_context,
+    inherit_ambient_memory,
+    set_run_context,
+)
 from ..core.ids import new_id
 from ..core.protocols import Memory, Model
 from ..core.streaming import relay
@@ -71,7 +75,9 @@ from .helpers import (
     child_run_context,
     consume_worker_usage,
     delegation_depth,
+    delegation_limit,
     fill_template,
+    with_delegation_limit,
 )
 from .react import ReAct
 from .tool_host_wrappers import ExtendedToolHost
@@ -574,6 +580,17 @@ def _make_delegate_tool(
     async def _run_worker(
         agent: Agent, instructions: str, worker_session_id: str
     ) -> str:
+        # The worker's run inherits the depth limit in force here, so
+        # a nested Supervisor with a larger max_delegation_depth can't
+        # delegate deeper than this one allows.
+        async with set_run_context(with_delegation_limit(max_depth)):
+            return await _run_worker_inner(
+                agent, instructions, worker_session_id
+            )
+
+    async def _run_worker_inner(
+        agent: Agent, instructions: str, worker_session_id: str
+    ) -> str:
         """Run ``agent`` and return its output (marked when it was
         interrupted). Its usage is rolled into the parent session and
         charged to the parent budget on EVERY exit path: a worker that
@@ -659,9 +676,10 @@ def _make_delegate_tool(
         # Depth limit: a worker that is itself a coordinator can
         # delegate further, and a cycle (A → B → A) would otherwise
         # recurse until the budget is gone.
-        if delegation_depth() >= max_depth:
+        limit = delegation_limit(max_depth)
+        if delegation_depth() >= limit:
             return (
-                f"Error: delegation depth limit reached ({max_depth} "
+                f"Error: delegation depth limit reached ({limit} "
                 "levels of sub-agents). Do this part of the task "
                 "yourself instead of delegating it."
             )
