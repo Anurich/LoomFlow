@@ -134,13 +134,14 @@ def _make_pdf(path: Path, pages: list[str], *, title: str = "Test PDF Title") ->
 
 
 def test_load_pdf_extracts_per_page_content(tmp_path: Path) -> None:
-    """The default ``unstructured`` backend should produce a
-    markdown ``Document`` with a ``# title``, per-page ``## Page N``
-    sections, and the actual extracted text from EVERY page —
-    including the last. The pypdf-backed loader silently dropped
-    pages on extraction errors, which was the source of the
-    lower-half-of-PDF retrieval miss."""
-    pytest.importorskip("unstructured")
+    """The default ``pdfminer`` backend should produce a markdown
+    ``Document`` with a ``# title`` and the actual extracted text
+    from EVERY page — including the last — plus where each page
+    starts. ``page_headings=True`` adds the ``## Page N`` sections.
+    The pypdf-backed loader silently dropped pages on extraction
+    errors, which was the source of the lower-half-of-PDF retrieval
+    miss."""
+    pytest.importorskip("pdfminer")
     f = tmp_path / "small.pdf"
     _make_pdf(
         f,
@@ -155,13 +156,19 @@ def test_load_pdf_extracts_per_page_content(tmp_path: Path) -> None:
     assert isinstance(doc, Document)
     assert doc.metadata["format"] == "pdf"
     assert doc.metadata["page_count"] == 2
-    assert doc.metadata["backend"] == "unstructured"
-    assert doc.metadata["strategy"] == "fast"
-    assert "## Page 1" in doc.content
-    assert "## Page 2" in doc.content
+    assert doc.metadata["backend"] == "pdfminer"
+    assert doc.content.startswith("# Acme Handbook\n")
+    assert "## Page" not in doc.content
     assert "Acme was founded in 2008" in doc.content
     assert "Mira Castellanos" in doc.content
     assert "(no extractable text)" not in doc.content
+    first, second = doc.metadata["page_offsets"]
+    assert "Founding facts" in doc.content[first:second]
+    assert "Operating facts" in doc.content[second:]
+
+    paged = load_pdf(f, page_headings=True)
+    assert "## Page 1" in paged.content
+    assert "## Page 2" in paged.content
 
 
 def test_load_pdf_rejects_unknown_backend(tmp_path: Path) -> None:
@@ -249,7 +256,7 @@ def test_load_pdf_unstructured_recovers_every_page(tmp_path: Path) -> None:
     pytest.importorskip("unstructured")
     f = tmp_path / "eight.pdf"
     _make_eight_page_pdf(f)
-    doc = load_pdf(f, backend="unstructured")
+    doc = load_pdf(f, backend="unstructured", page_headings=True)
 
     assert doc.metadata["page_count"] == 8
     # Every page-section header is present in arrival order.
@@ -295,12 +302,12 @@ def test_load_pdf_chunks_cover_all_pages(tmp_path: Path) -> None:
     came back blank. After the loader fix, a recursive chunker at
     600/80 (the user's reported config) emits chunks covering
     every page, including the last."""
-    pytest.importorskip("unstructured")
+    pytest.importorskip("pdfminer")
     from loomflow.loader.chunking import RecursiveChunker
 
     f = tmp_path / "eight.pdf"
     _make_eight_page_pdf(f)
-    doc = load_pdf(f, backend="unstructured")
+    doc = load_pdf(f)
 
     chunker = RecursiveChunker(chunk_size=600, chunk_overlap=80)
     chunks = chunker.split(doc.content, source=str(f))

@@ -65,9 +65,10 @@ async def main() -> None:
     ids = await index_document(str(tmp), store)
     print(f"indexed {len(ids)} chunks from {tmp.name}\n")
 
-    # Grow the index over time — index_document ADDS to the same
-    # store (this is the difference from the from_* factories).
-    # (Re-indexing the same file here just to show the count grow.)
+    # Indexing the same file again is safe: chunk ids come from the
+    # file's path, so the second run replaces the first (and, the
+    # file being unchanged, embeds nothing). Other files ADD to the
+    # same store — the difference from the from_* factories.
     await index_document(str(tmp), store)
     print(f"total chunks after a second ingest: {await store.count()}\n")
 

@@ -6,7 +6,7 @@ End-to-end pipeline using only Loom's own building blocks:
        │
        ▼
     load_pdf(pdf_path, backend=...)              ← built-in PDF loader
-       │  → Document(content=markdown, metadata)   (unstructured | docling)
+       │  → Document(content=markdown, metadata)   (pdfminer | docling | …)
        ▼
     RecursiveChunker.split(content)              ← built-in chunker
        │  → list[Chunk]
@@ -35,12 +35,14 @@ only the agent loop re-runs against OpenAI.
 
 PDF backends:
 
-* ``unstructured`` (default) — Apache 2.0, what LangChain wraps.
-  Element-level parsing (Title / NarrativeText / Table / ListItem)
-  with per-page metadata. ``pip install 'loomflow[loader-pdf]'``.
-* ``docling`` — IBM Research, MIT, ML-based, 2026 best-in-class on
-  native PDFs per published benchmarks. Slower first run (downloads
-  layout model on first use). ``pip install 'loomflow[loader-pdf-docling]'``.
+* ``pdfminer`` (default) — MIT, pure Python, light. Reads the text
+  layer: reading order, headings, simple tables. No OCR.
+  ``pip install 'loomflow[loader-pdf]'``.
+* ``docling`` — IBM Research, MIT, layout + table models and OCR:
+  the one for PDFs with tables or scanned pages. Slower first run
+  (downloads its models). ``pip install 'loomflow[loader-pdf-docling]'``.
+* ``unstructured`` — Apache 2.0, what LangChain wraps.
+  ``pip install 'loomflow[loader-pdf-unstructured]'``.
 
 Both replace the historical ``pypdf`` backend whose silent per-page
 extraction failures produced the "questions about content near the
@@ -211,7 +213,7 @@ async def build_or_load_index(backend: str) -> ChromaVectorStore:
     for pdf in sorted(pdf_dir.glob("*.pdf")):
         # Explicit ``load_pdf(..., backend=)`` so the example
         # surfaces the choice. ``load(pdf)`` (the dispatcher) also
-        # works and uses the unstructured default.
+        # works and uses the pdfminer default.
         doc = load_pdf(pdf, backend=backend)
         chunks = chunker.split(doc.content, source=str(pdf))
         for ch in chunks:
@@ -294,14 +296,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
         "--backend",
-        choices=("unstructured", "docling"),
-        default="unstructured",
+        choices=("pdfminer", "docling", "unstructured"),
+        default="pdfminer",
         help=(
-            "PDF extraction backend. 'unstructured' (default) is "
-            "Apache 2.0, fast, what LangChain wraps. 'docling' is "
-            "MIT, IBM Research, ML-based, 2026 best-in-class on "
-            "native PDFs (slower first run while the layout model "
-            "downloads)."
+            "PDF extraction backend. 'pdfminer' (default) is light "
+            "and reads the text layer. 'docling' (MIT, IBM Research) "
+            "adds layout and table models and OCR, for PDFs with "
+            "tables or scans (slower first run while its models "
+            "download). 'unstructured' is Apache 2.0, what LangChain "
+            "wraps."
         ),
     )
     args = parser.parse_args()

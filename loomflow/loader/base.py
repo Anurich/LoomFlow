@@ -73,6 +73,36 @@ class Chunk:
 DEFAULT_ENCODING = "utf-8-sig"
 
 
+def _decode_auto(data: bytes, path: Path) -> str:
+    """Decode ``data`` without being told its encoding.
+
+    A byte-order mark decides; otherwise UTF-8 is tried first (text
+    in another encoding is almost never valid UTF-8), then Windows-1252
+    and finally Latin-1, which accepts any byte. A fallback is a guess,
+    so it warns and names the encoding it used.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    import warnings
+
+    for guess in ("cp1252", "latin-1"):
+        try:
+            text = data.decode(guess)
+        except UnicodeDecodeError:
+            continue
+        warnings.warn(
+            f"{path} is not UTF-8; read as {guess!r} (a guess). Pass "
+            "encoding= with the file's real encoding to be sure.",
+            stacklevel=4,
+        )
+        return text
+    raise AssertionError("latin-1 decodes any byte")  # pragma: no cover
+
+
 def read_text_file(
     path: Path,
     *,
@@ -85,25 +115,32 @@ def read_text_file(
     The default ``utf-8-sig`` reads plain UTF-8 and drops a BOM if
     there is one. A file in another encoding raises
     :class:`UnicodeDecodeError` whose message names the way out:
-    pass ``encoding=`` (``"latin-1"``, ``"cp1252"``, ``"utf-16"`` …)
-    or ``errors="replace"`` to the loader.
+    pass ``encoding=`` (``"latin-1"``, ``"cp1252"``, ``"utf-16"`` …),
+    ``encoding="auto"`` to let the loader work it out (UTF-8, UTF-16
+    by its byte-order mark, else Windows-1252 with a warning), or
+    ``errors="replace"``.
 
     ``universal_newlines=False`` keeps CRLF / CR line endings as
     they are (the csv module does its own line handling).
     """
-    try:
-        text = path.read_bytes().decode(encoding, errors)
-    except UnicodeDecodeError as exc:
-        raise UnicodeDecodeError(
-            exc.encoding,
-            exc.object,
-            exc.start,
-            exc.end,
-            f"{exc.reason} — {path} is not valid {encoding!r} text. Pass "
-            "encoding= with the file's real encoding (e.g. "
-            "encoding='latin-1' or 'cp1252'), or errors='replace' to "
-            "substitute the undecodable bytes",
-        ) from exc
+    data = path.read_bytes()
+    if encoding == "auto":
+        text = _decode_auto(data, path)
+    else:
+        try:
+            text = data.decode(encoding, errors)
+        except UnicodeDecodeError as exc:
+            raise UnicodeDecodeError(
+                exc.encoding,
+                exc.object,
+                exc.start,
+                exc.end,
+                f"{exc.reason} — {path} is not valid {encoding!r} text. Pass "
+                "encoding= with the file's real encoding (e.g. "
+                "encoding='latin-1' or 'cp1252'), encoding='auto' to let "
+                "the loader guess, or errors='replace' to substitute the "
+                "undecodable bytes",
+            ) from exc
     # ``utf-8-sig`` strips the BOM itself; cover an explicit "utf-8".
     text = text.removeprefix("\ufeff")
     if universal_newlines:

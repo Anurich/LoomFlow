@@ -7,6 +7,96 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+Document loading and chunking, after a head-to-head evaluation against
+LangChain, LlamaIndex, Chonkie and Haystack.
+
+### Changed (read before upgrading)
+
+- **`load_pdf` defaults to a new, light backend, `backend="pdfminer"`.**
+  It reads the text layer with `pdfminer.six` (one small dependency):
+  column-aware reading order, headings from type size, bullets, simple
+  tables as markdown tables. Pass `backend="unstructured"` for the old
+  default, or `backend="docling"` for PDFs with complex tables or
+  scanned pages.
+- **`loomflow[loader-pdf]` and `loomflow[loader]` no longer install
+  `unstructured`** (83 packages including PyTorch, OpenCV and
+  Transformers). They install `pdfminer.six`. The old backend is
+  `pip install 'loomflow[loader-pdf-unstructured]'`.
+- **PDF content has no `## Page N` headings by default.** A section
+  that runs over a page break is one section again, and headings keep
+  their own levels. Where each page starts is in
+  `metadata["page_offsets"]`; `chunk_document` puts `page` on every
+  chunk. `page_headings=True` restores the old layout.
+- **Repeated page headers, footers and page numbers are removed from
+  PDFs** of three pages or more (`strip_repeated=False` keeps them).
+  Headings, tables and lists are never removed.
+- **`index_document` no longer duplicates a file indexed twice.** Chunk
+  ids come from the file's absolute path and the chunk's position, so a second
+  run replaces the first, an unchanged file is not embedded again, and
+  chunks a shortened file no longer has are deleted. Ids are now
+  `doc_<hash>_<n>` instead of random. A PDF the loader could not parse
+  now raises instead of being indexed as an empty placeholder.
+- **`index_document` chunks with `MarkdownChunker` by default** (was
+  `RecursiveChunker`): every loader produces markdown, and it keeps
+  tables and code blocks whole. Pass `chunker=RecursiveChunker()` for
+  the old behaviour.
+- **`MarkdownChunker` splits a long section block by block.** A fenced
+  code block or a table that fits stays whole; a longer one is split
+  between lines / rows with the fence (and its language) or the header
+  rows repeated in every piece. Underlined (`===` / `---`) headings are
+  recognised.
+- **`SentenceChunker` chunks are slices of the source.** Sentences used
+  to be re-joined with a single space, which dropped paragraph breaks
+  and put spaces into Chinese and Japanese text.
+- **`TokenChunker` no longer cuts inside a word** (`respect_words=False`
+  for exact windows).
+- **DOCX:** hyperlinks become `[text](url)`, numbered lists `1.` items,
+  nested items are indented, a merged table cell is written once, and
+  Word's `Heading 1` is `##` under the document's `#` title.
+- **Excel:** hidden sheets are skipped (`include_hidden=True`), a
+  formula with no saved value shows its formula text with a warning
+  instead of an empty cell, and dates without a time lose `00:00:00`.
+- **HTML:** menus, sidebars, the page footer and cookie banners are
+  left out (`main_content=False` keeps them); links become
+  `[text](url)`, described images `![alt](src)`, `<pre>` a fenced code
+  block.
+- **CSV:** the delimiter is detected (comma, semicolon, tab, pipe);
+  a row longer than the header widens the table.
+- `unstructured` `hi_res` now asks for table structure, so tables come
+  out as HTML tables.
+
+### Added
+
+- **Every chunk knows where it came from:** `start_index` / `end_index`
+  (character span of the source) from all chunkers; `chunk_document(doc)`
+  also copies the document's metadata onto each chunk and adds `page`
+  (and `page_end`) for PDFs and presentations.
+- `load_dir` / `iter_dir` (a folder, lazily), `load_url` (http/https,
+  format from the content type), `aload` / `aload_dir` / `aload_url`.
+- New formats: PowerPoint (`load_pptx`, extra `loader-pptx`), JSON and
+  JSON Lines (`load_json`), source code and YAML / TOML / XML
+  (`load_code`), plus `.rst`, `.log`, `.mdx`. `load()` passes extra
+  keywords to the format's loader (`load("x.pdf", backend="docling")`).
+- `encoding="auto"` for text files (UTF-8, UTF-16 by its byte-order
+  mark, else Windows-1252 with a warning).
+- `RecursiveChunker.for_language("python")` (and 12 more languages) and
+  `keep_separator="start"`; `chunk(strategy="code", language=...)`.
+- `length_function=` on the recursive, markdown and sentence chunkers,
+  with `token_counter()` to size chunks in tokens; `TokenChunker(tokenizer=)`
+  accepts a Hugging Face or `transformers` tokenizer.
+- `SemanticChunker(embedder)`: a new chunk where the meaning shifts.
+- `index_directory(path, store)` with an `IndexReport`, and
+  `index_chunks(document, chunks, store)` for your own chunking.
+- The scanned-page warning: the default PDF backend says which pages
+  it could not read and which backend can.
+
+### Fixed
+
+- pdfminer's own ordering read some two- and three-column pages right
+  column first; pages are now ordered with a recursive X-Y cut.
+
 ## [0.24.0] — 2026-12-01
 
 ### Added
