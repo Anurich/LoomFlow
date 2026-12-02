@@ -32,10 +32,13 @@ Provided builders
 * :meth:`Team.actor_critic` — actor + critic pair
 * :meth:`Team.blackboard` — shared workspace + coordinator
 
-Each method exposes **every** :class:`Agent` constructor kwarg
+Each method lists the :class:`Agent` constructor kwargs it forwards
 explicitly (rather than forwarding through ``**kwargs``) so that
 IDEs and type-checkers surface the full parameter list with proper
-types, defaults, and docstrings on hover.
+types, defaults, and docstrings on hover. ``guardrails``,
+``rate_limiter``, ``timeout``, ``output_schema``, ``name`` and
+``tuning`` are not among them; the common :class:`Tuning` fields
+are flat kwargs instead.
 
 Standalone-run helper
 ---------------------
@@ -884,8 +887,8 @@ class Team:
     ) -> Agent:
         """Build a blackboard team where ``agents`` collaborate via
         a shared workspace; an optional ``coordinator`` selects who
-        acts each round and an optional ``decider`` decides when
-        the work is done.
+        acts each round and when to stop, and an optional
+        ``decider`` writes the final answer from the board.
 
         ``workspace`` adds a persistent shared notebook on top of
         the in-memory blackboard contributions, so notes survive

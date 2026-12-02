@@ -12,9 +12,10 @@ exposing it via :meth:`~loomflow.Workflow.as_tool` gives the
 Agent a deterministic compliance gate inside its otherwise free
 reasoning.
 
-The unified audit log shows both the agent's tool_call entry and
-the workflow's per-step entries — same ``user_id``, same
-``session_id``, single trace.
+The agent's audit log records the workflow call as one tool_call /
+tool_result pair under the run's ``user_id`` and ``session_id``. To
+log each workflow step as well, give the workflow its own
+``audit_log=`` (see Example 12).
 
 Run::
 

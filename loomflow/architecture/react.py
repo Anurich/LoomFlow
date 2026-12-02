@@ -55,6 +55,7 @@ from .helpers import (
     raise_from_task_group,
     render_tool_output,
     run_gated_tool,
+    stamp_destructive,
     truncation_note,
 )
 
@@ -520,6 +521,12 @@ class ReAct:
                 #   them. Slower but preserves arrival-order
                 #   semantics so a consumer that breaks out of the
                 #   stream cancels long-running tools promptly.
+                # Mark calls to destructive tools before anything
+                # reports them, so the tool_call event and audit entry
+                # carry the flag the permission check acts on.
+                tool_calls = [
+                    stamp_destructive(c, destructive_map) for c in tool_calls
+                ]
                 results: list[ToolResult | None] = [None] * len(tool_calls)
                 batches = _dispatch_batches(deps, tool_calls, destructive_map)
 

@@ -7,6 +7,48 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+Fixes for bugs found while checking every docs page against the code.
+
+### Fixed
+
+- **`ToolResult.duration_ms` is filled in.** The agent loop never set
+  it, so `@after_tool` hooks and full-transcript audit entries saw
+  `None`. It is now the time the tool call took, including for a call
+  that raised or timed out. It is measured inside the journaled step,
+  so a replayed result keeps its original duration.
+- **The `tool_call` event and audit entry report `destructive=True`**
+  for a tool declared `@tool(destructive=True)`. The permission check
+  already saw the flag; the event and the audit entry said `False`.
+- **`LocalDiskWorkspace`: another author can mark a question
+  answered**, as `InMemoryWorkspace` already allowed. The note lookup
+  only searched the caller's own folder, so `answer_question` failed
+  on disk with `FileNotFoundError`. A non-owner's `update_note` or
+  `archive_note` now raises `PermissionError` instead of
+  `FileNotFoundError`.
+- **Workspace `prune` counts an edit after the last citation as
+  activity**, as documented (`max(updated_at, last_cited_at)`). A note
+  edited today but last cited long ago was pruned.
+- **An outer `max_delegation_depth` holds for nested supervisors.** A
+  `Supervisor` inside a worker checked only its own limit (default 5),
+  so `Team.supervisor(max_delegation_depth=1)` still let it delegate a
+  level further. The tightest limit above a run now applies.
+- **`Neo4jGraph.transaction()` re-raises your own exceptions as they
+  are.** Any `OSError` raised in the block, such as a `TimeoutError`
+  from another service, came out as `GraphUnavailable`. Server errors
+  are still `GraphError`, and an unreachable server is still
+  `GraphUnavailable`.
+- **Secret redaction scrubs a stored value inside a longer key whole.**
+  A `DictSecrets` value that appeared inside an `sk-...` key left the
+  rest of the key in the text.
+- **`Skill.from_text` accepts an indented triple-quoted string** that
+  starts on the line after the quotes; the common indent and leading
+  blank lines are removed first.
+- Docstrings in `loomflow.team`, the Postgres runtime and the HTTP
+  server, and `examples/README.md` (35 scripts, with rows for 16, 20,
+  21, 33 and 34 corrected or added).
+
 ## [0.25.0] — 2026-12-02
 
 Document loading and chunking, after a head-to-head evaluation against

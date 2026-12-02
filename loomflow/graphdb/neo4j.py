@@ -617,20 +617,28 @@ class Neo4jGraph:
         neo4j = _import_neo4j()
         driver = await self._get_driver()
         timeout = self._timeout if timeout is None else timeout
+        # An exception raised by the caller's own code in the block is
+        # raised again as it is: an OSError there (a timeout, a failed
+        # HTTP call) says nothing about the Neo4j server. ``tx.run``
+        # already reports the server's errors as GraphError.
+        body_error: BaseException | None = None
         try:
             async with self._session(driver, neo4j, read=False) as session:
                 tx = await session.begin_transaction(timeout=timeout)
                 handle = GraphTransaction(tx, self._max_rows, self._max_list_items)
                 try:
                     yield handle
-                except BaseException:
+                except BaseException as exc:
                     handle._finished = True
                     with anyio.CancelScope(shield=True):
                         await tx.rollback()
+                    body_error = exc
                     raise
                 handle._finished = True
                 await tx.commit()
         except Exception as exc:
+            if exc is body_error:
+                raise
             wrapped = _wrap_error(exc)
             if wrapped is None:
                 raise
