@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.25.1] — 2026-12-02
 
 Fixes for bugs found while checking every docs page against the code.
 
