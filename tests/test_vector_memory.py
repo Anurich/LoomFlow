@@ -8,8 +8,8 @@ import pytest
 
 from loomflow import Agent
 from loomflow.core.types import Episode
+from loomflow.embeddings import HashEmbedder
 from loomflow.memory import VectorMemory
-from loomflow.memory.embedder import HashEmbedder
 
 pytestmark = pytest.mark.anyio
 

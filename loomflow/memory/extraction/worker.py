@@ -32,7 +32,7 @@ from typing import Any
 
 import anyio
 
-from ..core.protocols import Memory
+from ...core.protocols import Memory
 
 OnConsolidatedCb = Callable[[int], Awaitable[None]]
 OnErrorCb = Callable[[BaseException], Awaitable[None]]

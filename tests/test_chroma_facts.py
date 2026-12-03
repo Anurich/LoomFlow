@@ -15,8 +15,10 @@ import uuid  # noqa: E402
 from datetime import UTC, datetime, timedelta  # noqa: E402
 
 from loomflow.core.types import Fact  # noqa: E402
-from loomflow.memory import ChromaMemory  # noqa: E402
-from loomflow.memory.chroma_facts import ChromaFactStore  # noqa: E402
+from loomflow.memory import (
+    ChromaFactStore,  # noqa: E402
+    ChromaMemory,  # noqa: E402
+)
 
 pytestmark = pytest.mark.anyio
 

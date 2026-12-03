@@ -18,9 +18,8 @@ from pathlib import Path
 import pytest
 
 from loomflow import Episode, Fact, MemoryExport, MemoryProfile
-from loomflow.memory import SqliteMemory
+from loomflow.memory import InMemoryMemory, SqliteMemory
 from loomflow.memory.facts import InMemoryFactStore
-from loomflow.memory.inmemory import InMemoryMemory
 
 pytestmark = pytest.mark.anyio
 

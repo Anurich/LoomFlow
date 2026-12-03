@@ -35,9 +35,9 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from ..core.errors import ConfigError
-from ..core.protocols import Embedder
-from ..core.types import (
+from ...core.errors import ConfigError
+from ...core.protocols import Embedder
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -47,7 +47,10 @@ from ..core.types import (
     Message,
     Role,
 )
-from ..vectorstore._pgvector import (
+from ...embeddings._vectors import vector_to_list
+from ...embeddings.hash import HashEmbedder
+from ...embeddings.resolver import warn_hash_embedder_fallback
+from ...vectorstore.pgvector import (
     HNSW_MAX_DIMENSIONS,
     ensure_vector_extension,
     hnsw_scan,
@@ -58,16 +61,10 @@ from ..vectorstore._pgvector import (
     validate_schema,
     validate_table_prefix,
 )
-from . import _extractions
-from ._bounds import (
-    DEFAULT_MAX_BLOCK_CHARS,
-    resolve_max_block_chars,
-    validate_limit,
-)
-from ._embedding_util import vector_to_list
-from ._user_key import ANON_USER_ID, decode_user_id, encode_user_id
-from .embedder import HashEmbedder, warn_hash_embedder_fallback
-from .facts import count_facts, delete_facts
+from .._user_key import ANON_USER_ID, decode_user_id, encode_user_id
+from ..extraction import _tracking as _extractions
+from ..facts.base import count_facts, delete_facts
+from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, validate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -219,7 +216,7 @@ class PostgresMemory:
             max_block_chars=max_block_chars,
         )
         if with_facts:
-            from .postgres_facts import PostgresFactStore
+            from ..facts.postgres import PostgresFactStore
 
             instance.facts = PostgresFactStore(
                 pool,
@@ -636,7 +633,7 @@ class PostgresMemory:
         scores; a no-match query falls through to recency with
         ``0.0``.
         """
-        from ._hybrid import hybrid_rank_episodes
+        from ..hybrid import hybrid_rank_episodes
 
         validate_limit(limit)
         if not query.strip():

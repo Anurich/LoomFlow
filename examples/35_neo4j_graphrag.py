@@ -45,9 +45,9 @@ import os
 import anyio
 
 from loomflow import Agent
+from loomflow.embeddings import OpenAIEmbedder
 from loomflow.graphdb import CypherNotReadOnly, Neo4jGraph, Triple
 from loomflow.loader.base import Chunk
-from loomflow.memory import OpenAIEmbedder
 from loomflow.vectorstore import Neo4jVectorStore
 
 CHUNKS = {

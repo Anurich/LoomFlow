@@ -28,11 +28,11 @@ from typing import Any
 
 import anyio
 
-from ..core.protocols import Embedder
-from ..core.types import Fact, _normalize_predicate
-from ._embedding_util import cosine as _cosine
-from ._embedding_util import pack_float32, unpack_float32
-from .facts import plan_supersession
+from ...core.protocols import Embedder
+from ...core.types import Fact, _normalize_predicate
+from ...embeddings._vectors import cosine as _cosine
+from ...embeddings._vectors import pack_float32, unpack_float32
+from .base import _tokenize, plan_supersession
 
 _FACTS_DDL = """
 CREATE TABLE IF NOT EXISTS facts (
@@ -458,38 +458,3 @@ def _row_to_fact(row: tuple[Any, ...]) -> Fact:
         recorded_at=recorded_at,
         sources=sources,
     )
-
-
-def _tokenize(text: str) -> set[str]:
-    """Same tokenisation as :mod:`memory.facts`.
-
-    Duplicated here rather than imported to avoid a circular import
-    between ``facts`` and ``sqlite_facts``.
-    """
-    out: set[str] = set()
-    buf: list[str] = []
-    for ch in text.lower():
-        if ch.isalnum():
-            buf.append(ch)
-        else:
-            if buf:
-                token = "".join(buf)
-                if len(token) >= 2 and token not in _STOP_WORDS:
-                    out.add(token)
-            buf = []
-    if buf:
-        token = "".join(buf)
-        if len(token) >= 2 and token not in _STOP_WORDS:
-            out.add(token)
-    return out
-
-
-_STOP_WORDS: frozenset[str] = frozenset(
-    {
-        "the", "and", "for", "with", "from", "into", "this", "that",
-        "what", "tell", "you", "are", "is", "be", "of", "to", "in",
-        "on", "an", "or", "me", "my", "us", "our", "by", "as", "at",
-        "it", "its", "have", "has", "had", "do", "does", "did",
-        "will", "would", "could", "should", "can",
-    }
-)

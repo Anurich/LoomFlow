@@ -41,26 +41,15 @@ import anyio
 
 from ..core.errors import ConfigError
 from ..core.protocols import Embedder
+from ..embeddings._batching import embed_all
+from ..embeddings.mismatch import EmbedderMismatchError, embedder_identity
 from ..loader.base import Chunk
-from ._bm25 import fuse_weighted
+from ..ranking.fusion import fuse_weighted
+from ..ranking.mmr import rerank_tail
 from ._filter import COMPARISON_OPERATORS, LOGICAL_OPERATORS, FilterError
-from ._mmr import rerank_tail
-from ._pgvector import (
-    HNSW_MAX_DIMENSIONS,
-    hnsw_scan,
-    index_name,
-    qualified_name,
-    split_table_name,
-)
-from ._util import (
-    dedupe_last,
-    embed_all,
-    embedder_identity,
-    resolve_ids,
-    validate_k,
-    validate_query_vector,
-)
+from ._util import dedupe_last, resolve_ids, validate_k, validate_query_vector
 from .base import SearchResult, _chunks_from_texts
+from .pgvector import HNSW_MAX_DIMENSIONS, hnsw_scan, index_name, qualified_name, split_table_name
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +325,7 @@ class PostgresVectorStore:
         """The constructor's ``dimension=`` is a promise about the
         embedder's output; a vector of another size breaks it."""
         if self._dimension is not None and actual != self._dimension:
-            raise ValueError(
+            raise EmbedderMismatchError(
                 f"embedder produced {actual}-dimensional vectors but "
                 f"the store was configured for {self._dimension} "
                 "(dimension=). Use an embedder with that output size, "

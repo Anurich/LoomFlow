@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Episode
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.redis import RedisMemory, _pack_float32, _unpack_float32
+from loomflow.embeddings import HashEmbedder
+from loomflow.memory.backends.redis import RedisMemory, _pack_float32, _unpack_float32
 
 pytestmark = pytest.mark.anyio
 

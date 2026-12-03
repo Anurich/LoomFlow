@@ -43,16 +43,12 @@ from typing import Any
 import anyio
 
 from ..core.protocols import Embedder
+from ..embeddings._batching import embed_all
+from ..embeddings.mismatch import EmbedderMismatchError
 from ..loader.base import Chunk
+from ..ranking.mmr import rerank_tail
 from ._filter import evaluate_filter
-from ._mmr import rerank_tail
-from ._util import (
-    dedupe_last,
-    embed_all,
-    resolve_ids,
-    validate_k,
-    validate_query_vector,
-)
+from ._util import dedupe_last, resolve_ids, validate_k, validate_query_vector
 from .base import SearchResult, _chunks_from_texts
 
 
@@ -163,7 +159,7 @@ class FAISSVectorStore:
         if self._dimension is None:
             self._dimension = dim
         elif self._dimension != dim:
-            raise ValueError(
+            raise EmbedderMismatchError(
                 f"embedder produced {dim}-dim vectors; "
                 f"store was configured for {self._dimension}. Use the "
                 "embedder the store was built with, or a new store."
@@ -235,7 +231,7 @@ class FAISSVectorStore:
         """Every vector in one index has the same size; a different
         one means the embedder changed."""
         if self._dimension is not None and self._dimension != dim:
-            raise ValueError(
+            raise EmbedderMismatchError(
                 f"embedder produced {dim}-dim vectors; "
                 f"store holds {self._dimension}-dim vectors. Use the "
                 "embedder the store was built with, or a new store."

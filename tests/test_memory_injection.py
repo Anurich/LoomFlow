@@ -1,6 +1,6 @@
 """G7 — Token-budgeted + decaying memory injection tests.
 
-Unit-level coverage of :mod:`loomflow.memory._injection`
+Unit-level coverage of :mod:`loomflow.memory.injection`
 (:func:`budget_items` packing, decay ordering, truncation marker,
 always-at-least-one) plus integration through the ReAct seed assembly
 (:func:`loomflow.architecture.react._build_seed_messages`): budget
@@ -21,12 +21,7 @@ from loomflow.architecture import Dependencies
 from loomflow.architecture.react import _build_seed_messages
 from loomflow.core.types import Episode, Fact, Message, Role, ToolResult
 from loomflow.governance.budget import NoBudget
-from loomflow.memory._injection import (
-    TRUNCATION_MARKER,
-    budget_items,
-    decay_factor,
-    estimate_tokens,
-)
+from loomflow.memory.injection import TRUNCATION_MARKER, budget_items, decay_factor, estimate_tokens
 from loomflow.observability.tracing import NoTelemetry
 from loomflow.runtime.inproc import InProcRuntime
 from loomflow.security.hooks import HookRegistry

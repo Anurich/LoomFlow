@@ -28,16 +28,11 @@ from typing import Any
 import anyio
 
 from ..core.protocols import Embedder
+from ..embeddings._batching import embed_all
 from ..loader.base import Chunk
+from ..ranking.mmr import rerank_tail
 from ._filter import COMPARISON_OPERATORS, LOGICAL_OPERATORS, FilterError, evaluate_filter
-from ._mmr import rerank_tail
-from ._util import (
-    dedupe_last,
-    embed_all,
-    resolve_ids,
-    validate_k,
-    validate_query_vector,
-)
+from ._util import dedupe_last, resolve_ids, validate_k, validate_query_vector
 from .base import SearchResult, _chunks_from_texts
 
 

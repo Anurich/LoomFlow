@@ -12,7 +12,7 @@ The ``vector(N)`` dimension is locked at table-creation time. Switching
 embedders later requires migrating the table.
 
 Lazy ``asyncpg`` + ``pgvector.asyncpg`` imports inside :meth:`connect`
-mirror the pattern in :mod:`memory.postgres`.
+mirror the pattern in :mod:`loomflow.memory.backends.postgres`.
 """
 
 from __future__ import annotations
@@ -22,9 +22,9 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from ..core.protocols import Embedder
-from ..core.types import Fact, _normalize_predicate
-from ..vectorstore._pgvector import (
+from ...core.protocols import Embedder
+from ...core.types import Fact, _normalize_predicate
+from ...vectorstore.pgvector import (
     HNSW_MAX_DIMENSIONS,
     ensure_vector_extension,
     hnsw_scan,
@@ -35,7 +35,7 @@ from ..vectorstore._pgvector import (
     validate_schema,
     validate_table_prefix,
 )
-from .facts import plan_supersession
+from .base import plan_supersession
 
 logger = logging.getLogger(__name__)
 

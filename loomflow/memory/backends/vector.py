@@ -18,9 +18,9 @@ from typing import Any
 
 import anyio
 
-from ..core._eviction import BoundedDict
-from ..core.protocols import Embedder
-from ..core.types import (
+from ...core._eviction import BoundedDict
+from ...core.protocols import Embedder
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -30,23 +30,18 @@ from ..core.types import (
     Message,
     Role,
 )
-from . import _extractions
+from ...embeddings._vectors import cosine as _cosine
+from ...embeddings.hash import HashEmbedder
+from ..extraction import _tracking as _extractions
+from ..extraction.consolidator import Consolidator
+from ..facts.base import FactStore, count_facts, delete_blocks, delete_facts
+from ..facts.inmemory import InMemoryFactStore
 from ._bounds import (
     DEFAULT_MAX_BLOCK_CHARS,
     EpisodeIndex,
     resolve_max_block_chars,
     trim_block,
     validate_limit,
-)
-from ._embedding_util import cosine as _cosine
-from .consolidator import Consolidator
-from .embedder import HashEmbedder
-from .facts import (
-    FactStore,
-    InMemoryFactStore,
-    count_facts,
-    delete_blocks,
-    delete_facts,
 )
 from .inmemory import _DEFAULT_MAX_USERS, _DEFAULT_USER_TTL_SECONDS
 
@@ -250,7 +245,7 @@ class VectorMemory:
         Empty queries fall through to recency ordering with
         neutral scores.
         """
-        from ._hybrid import hybrid_rank_episodes
+        from ..hybrid import hybrid_rank_episodes
 
         validate_limit(limit)
         if not query.strip():

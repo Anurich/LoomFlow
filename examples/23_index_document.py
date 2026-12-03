@@ -36,7 +36,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from loomflow.memory import HashEmbedder
+from loomflow.embeddings import HashEmbedder
 from loomflow.vectorstore import InMemoryVectorStore, index_document
 
 

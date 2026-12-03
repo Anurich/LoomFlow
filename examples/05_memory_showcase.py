@@ -50,7 +50,7 @@ from loomflow import (  # noqa: E402
     Agent,
     MemoryProfile,
 )
-from loomflow.memory.embedder import OpenAIEmbedder  # noqa: E402
+from loomflow.embeddings import OpenAIEmbedder  # noqa: E402
 
 MODEL = "gpt-4.1-mini"
 

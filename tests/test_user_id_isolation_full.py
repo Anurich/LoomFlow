@@ -21,7 +21,7 @@ from loomflow import Agent, InMemoryAuditLog, InMemoryMemory, Mode, StandardPerm
 from loomflow.core import AuditEntry
 from loomflow.core.types import ToolCall
 from loomflow.governance.budget import BudgetConfig, StandardBudget
-from loomflow.memory.sqlite import SqliteMemory
+from loomflow.memory import SqliteMemory
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
 from loomflow.security import PerUserPermissions
 

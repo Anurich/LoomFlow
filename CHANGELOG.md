@@ -138,6 +138,43 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   need `pgvector>=0.3.4` (was 0.2.5), the first version that can
   register the type in a schema other than `public`.
 - CI runs the live Postgres tests against a fresh pgvector database.
+- **Embedders have their own package: `loomflow.embeddings`.** They
+  were in `loomflow.memory`, though vector stores, chunking and Neo4j
+  use them too:
+
+  ```python
+  from loomflow.embeddings import OpenAIEmbedder, HashEmbedder, resolve_embedder
+  ```
+
+  `resolve_embedder("openai")` (or `resolve_embedder()`, from
+  `LOOMFLOW_EMBEDDER` / `OPENAI_API_KEY`) is the name-to-embedder
+  logic `memory=` always used, now public. `from loomflow import
+  HashEmbedder` is unchanged.
+- **`loomflow.memory` is split into folders named for what they hold:**
+  `backends/` (the six `Memory` backends), `facts/` (the fact stores),
+  `extraction/` (consolidator, auto-extract, worker), plus `graph`,
+  `hybrid` and `injection`. Every name importable from `loomflow.memory`
+  still is.
+- **Old import paths still work, with a `DeprecationWarning`** naming
+  the new one: `loomflow.memory.embedder`, `loomflow.memory.sqlite`
+  (and the other backends), `loomflow.memory.sqlite_facts` (and the
+  other fact stores), `loomflow.memory.consolidator` /
+  `auto_extract` / `worker`, and the embedders and
+  `EmbedderMismatchError` on `loomflow.memory`. They will be removed
+  in a future release. Type checkers don't see the old module paths:
+  update those imports when mypy or Pyright reports them.
+- **Vector stores raise `EmbedderMismatchError`** (was a plain
+  `ValueError`, which it subclasses) for vectors from another embedder:
+  a query vector of the wrong size, an embedder whose output size
+  changed, or a saved store loaded with a different embedder. Memory
+  already did.
+- Internal: one copy of each shared helper. BM25, rank fusion and MMR
+  live in `loomflow.ranking` (memory's hybrid recall had its own BM25
+  and fusion); cosine similarity and batching in `loomflow.embeddings`
+  (vector stores and the semantic chunker had their own); the fact
+  stores share one tokenizer. Results are unchanged: 210 memory-recall
+  and vector-search result lists compared exactly against 0.25's, and
+  108,872 semantic chunks of 157 documents.
 
 ## [0.25.1] — 2026-12-02
 

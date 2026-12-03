@@ -23,10 +23,8 @@ import anyio
 import pytest
 
 from loomflow.core.types import Episode, Fact
-from loomflow.memory.auto_extract import AutoExtractMemory
-from loomflow.memory.consolidator import Consolidator
+from loomflow.memory import AutoExtractMemory, Consolidator, InMemoryMemory
 from loomflow.memory.facts import InMemoryFactStore
-from loomflow.memory.inmemory import InMemoryMemory
 
 pytestmark = pytest.mark.anyio
 

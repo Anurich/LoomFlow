@@ -7,7 +7,7 @@
 4.  Redis fact store — per-SCAN-page pipelined HGETALLs (with a
     sequential fallback for fakes without pipeline support).
 5.  ``_cosine`` copies deleted — all memory backends share
-    ``memory._embedding_util.cosine``.
+    ``loomflow.embeddings._vectors.cosine``.
 6.  ``hybrid_rank_episodes`` — shared BM25+cosine+RRF ranking tail.
 11. Postgres ``remember`` — ``ON CONFLICT DO UPDATE`` so a
     re-``remember`` with the same id refreshes the row (SQLite
@@ -26,12 +26,10 @@ import pytest
 
 from loomflow.core._eviction import BoundedDict
 from loomflow.core.types import Episode
-from loomflow.memory._embedding_util import cosine as shared_cosine
-from loomflow.memory._hybrid import hybrid_rank_episodes
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.redis import RedisMemory
-from loomflow.memory.redis_facts import RedisFactStore
-from loomflow.memory.vector import VectorMemory
+from loomflow.embeddings import HashEmbedder
+from loomflow.embeddings._vectors import cosine as shared_cosine
+from loomflow.memory import RedisFactStore, RedisMemory, VectorMemory
+from loomflow.memory.hybrid import hybrid_rank_episodes
 
 pytestmark = pytest.mark.anyio
 
@@ -228,15 +226,13 @@ async def test_redis_facts_scan_sequential_fallback() -> None:
 
 
 def test_memory_backends_share_one_cosine() -> None:
-    from loomflow.memory import (
-        _hybrid,
-        facts,
-        redis_facts,
-        sqlite_facts,
-        vector,
-    )
-    from loomflow.memory import redis as redis_mod
-    from loomflow.memory import sqlite as sqlite_mod
+    from loomflow.memory import hybrid as _hybrid
+    from loomflow.memory.backends import redis as redis_mod
+    from loomflow.memory.backends import sqlite as sqlite_mod
+    from loomflow.memory.backends import vector
+    from loomflow.memory.facts import inmemory as facts
+    from loomflow.memory.facts import redis as redis_facts
+    from loomflow.memory.facts import sqlite as sqlite_facts
 
     assert vector._cosine is shared_cosine
     assert facts._cosine is shared_cosine
@@ -387,7 +383,7 @@ class _PgFakePool:
 
 
 async def test_postgres_remember_upserts_on_conflict() -> None:
-    from loomflow.memory.postgres import PostgresMemory
+    from loomflow.memory import PostgresMemory
 
     store = _PgFakeStore()
     mem = PostgresMemory(
@@ -444,7 +440,7 @@ async def test_redis_memory_blocks_bounded() -> None:
 
 
 async def test_chroma_memory_blocks_bounded() -> None:
-    from loomflow.memory.chroma import ChromaMemory
+    from loomflow.memory import ChromaMemory
 
     # Blocks never touch the client (collection init is lazy), so a
     # bare object stands in — no chromadb needed for this test.

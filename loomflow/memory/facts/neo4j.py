@@ -60,14 +60,14 @@ from typing import Any
 
 import anyio
 
-from ..core.protocols import Embedder
-from ..core.types import Fact, _normalize_predicate
-from ..graphdb._cypher import quote, validate_identifier
-from ..graphdb.neo4j import Neo4jGraph
-from ..vectorstore._util import embed_all
-from ._user_key import encode_user_id
-from .facts import _tokenize, _triple_text, as_utc, plan_supersession
-from .graph import Edge, Path, _normalize_entity
+from ...core.protocols import Embedder
+from ...core.types import Fact, _normalize_predicate
+from ...embeddings._batching import embed_all
+from ...graphdb._cypher import quote, validate_identifier
+from ...graphdb.neo4j import Neo4jGraph
+from .._user_key import encode_user_id
+from ..graph import Edge, Path, _normalize_entity
+from .base import _tokenize, _triple_text, as_utc, plan_supersession
 
 __all__ = ["Neo4jFactStore"]
 

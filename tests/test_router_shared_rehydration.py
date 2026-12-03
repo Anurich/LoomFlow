@@ -30,7 +30,7 @@ import pytest
 
 from loomflow import Agent, ScriptedModel, ScriptedTurn
 from loomflow.architecture import Router, RouterRoute
-from loomflow.memory.sqlite import SqliteMemory
+from loomflow.memory import SqliteMemory
 
 pytestmark = pytest.mark.anyio
 

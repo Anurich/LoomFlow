@@ -39,8 +39,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
-from ..core.protocols import Memory, Telemetry
-from ..core.types import (
+from ...core.protocols import Memory, Telemetry
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -49,8 +49,8 @@ from ..core.types import (
     MemoryProfile,
     Message,
 )
-from . import _extractions
-from ._hybrid import default_recall_scored
+from ..hybrid import default_recall_scored
+from . import _tracking as _extractions
 from .consolidator import Consolidator
 
 __all__ = ["AutoExtractMemory"]

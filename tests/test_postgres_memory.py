@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Episode
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.postgres import (
+from loomflow.embeddings import HashEmbedder
+from loomflow.memory.backends.postgres import (
     _ANON_USER_ID,
     PostgresMemory,
     _decode_user_id,

@@ -14,9 +14,9 @@ from typing import Any
 
 import anyio
 
-from ..core._eviction import BoundedDict
-from ..core.context import IsolationWarning
-from ..core.types import (
+from ...core._eviction import BoundedDict
+from ...core.context import IsolationWarning
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -26,22 +26,17 @@ from ..core.types import (
     Message,
     Role,
 )
-from . import _extractions
+from ..extraction import _tracking as _extractions
+from ..extraction.consolidator import Consolidator
+from ..facts.base import FactStore, count_facts, delete_blocks, delete_facts
+from ..facts.inmemory import InMemoryFactStore
+from ..hybrid import hybrid_rank_episodes
 from ._bounds import (
     DEFAULT_MAX_BLOCK_CHARS,
     EpisodeIndex,
     resolve_max_block_chars,
     trim_block,
     validate_limit,
-)
-from ._hybrid import hybrid_rank_episodes
-from .consolidator import Consolidator
-from .facts import (
-    FactStore,
-    InMemoryFactStore,
-    count_facts,
-    delete_blocks,
-    delete_facts,
 )
 
 _DEFAULT_MAX_USERS = 100_000

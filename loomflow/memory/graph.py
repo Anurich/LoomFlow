@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from ..core.types import Fact
-from .facts import FactStore, _is_valid_at
+from .facts.base import FactStore, _is_valid_at
 
 __all__ = ["Edge", "FactGraph", "Path", "recall_graph"]
 

@@ -1,6 +1,4 @@
-"""Shared hybrid-recall helpers for memory backends.
-
-Two pieces:
+"""Hybrid recall for memory backends: BM25 + cosine, fused.
 
 * :func:`default_recall_scored` — a no-op fallback that wraps each
   :class:`Episode` from a backend's :meth:`recall` in an
@@ -8,37 +6,27 @@ Two pieces:
   backends that haven't implemented native hybrid scoring yet, so
   the ``Memory`` protocol stays coherent.
 
-* :class:`HybridRanker` — a tiny BM25 + cosine + Reciprocal Rank
-  Fusion (RRF) implementation that backends can use to compute
-  scored matches over their episode rows. RRF is the field-standard
-  fusion algorithm: it scores by rank position only (ignoring raw
-  score magnitudes), which is robust when the two rankings come
-  from different scoring systems (cosine ∈ [-1, 1] vs BM25 ∈
-  [0, ∞)).
+* :func:`hybrid_rank_episodes` — ranks a backend's candidate episodes
+  by BM25 and cosine and fuses the two with Reciprocal Rank Fusion
+  (RRF), which scores by rank position only and so is robust when
+  the rankings come from different scoring systems (cosine in
+  [-1, 1] vs BM25 in [0, inf)).
 
-Lives here rather than in :mod:`loomflow.vectorstore` to keep the
-memory module self-contained — vectorstore has its own copy for
-RAG retrieval and doesn't share state with this one.
+The scoring itself is shared with the vector stores' ``search_hybrid``
+(:mod:`loomflow.ranking`), so memory recall and RAG search rank alike.
 """
 
 from __future__ import annotations
 
-import math
-import re
-from collections import Counter
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from ._embedding_util import cosine
+from ..embeddings._vectors import cosine
+from ..ranking.bm25 import BM25Index
+from ..ranking.fusion import fuse_weighted
 
 if TYPE_CHECKING:
     from ..core.types import Episode, EpisodeMatch
-
-_TOKEN_RE = re.compile(r"\w+")
-
-
-def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
 
 
 # ---------------------------------------------------------------------------
@@ -71,99 +59,6 @@ def default_recall_scored(
 # ---------------------------------------------------------------------------
 
 
-# ``cosine`` is re-exported (see the import at the top of the module)
-# from ``memory._embedding_util`` — the single shared implementation
-# for all memory backends. Kept in ``__all__`` for back-compat with
-# callers that imported it from here.
-
-
-class _BM25:
-    """Minimal Okapi BM25 over a parallel-list corpus.
-
-    Stateless across queries; the corpus is rebuilt by the caller
-    on each ``recall_scored`` call (since memory is small and the
-    rebuild cost is dominated by the tokenizer regex, not by IDF
-    computation). For a real production fact store with millions
-    of episodes, swap this for a persistent inverted index — but
-    in-process memory backends won't have that scale.
-    """
-
-    def __init__(
-        self, texts: list[str], *, k1: float = 1.5, b: float = 0.75
-    ) -> None:
-        self.k1 = k1
-        self.b = b
-        self._tokens: list[list[str]] = [_tokenize(t) for t in texts]
-        self._freqs: list[Counter[str]] = [
-            Counter(toks) for toks in self._tokens
-        ]
-        self._df: Counter[str] = Counter()
-        for f in self._freqs:
-            for term in f:
-                self._df[term] += 1
-        self._n_docs = len(self._tokens)
-        total_len = sum(len(t) for t in self._tokens)
-        self._avg_dl = total_len / self._n_docs if self._n_docs else 0.0
-
-    def score(self, query: str, doc_idx: int) -> float:
-        if doc_idx < 0 or doc_idx >= self._n_docs:
-            return 0.0
-        q_tokens = _tokenize(query)
-        if not q_tokens or self._avg_dl == 0:
-            return 0.0
-        doc_freqs = self._freqs[doc_idx]
-        dl = len(self._tokens[doc_idx])
-        score = 0.0
-        for term in q_tokens:
-            f = doc_freqs.get(term, 0)
-            if f == 0:
-                continue
-            df = self._df.get(term, 0)
-            idf = math.log(
-                (self._n_docs - df + 0.5) / (df + 0.5) + 1
-            )
-            num = f * (self.k1 + 1)
-            denom = f + self.k1 * (
-                1 - self.b + self.b * (dl / self._avg_dl)
-            )
-            score += idf * num / denom if denom else 0.0
-        return score
-
-    def rank(self, query: str) -> list[tuple[int, float]]:
-        """``[(doc_idx, bm25_score), ...]`` sorted best-first.
-
-        Zero-score docs are filtered out so RRF doesn't pollute the
-        ranking with completely-irrelevant rows."""
-        scored = [(i, self.score(query, i)) for i in range(self._n_docs)]
-        scored = [s for s in scored if s[1] > 0]
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored
-
-
-def reciprocal_rank_fusion(
-    rankings: list[list[tuple[int, float]]],
-    *,
-    k: int = 60,
-) -> list[tuple[int, float]]:
-    """Combine multiple per-component rankings via RRF.
-
-    Each ``rankings`` entry is ``[(doc_idx, raw_score), ...]``
-    already sorted best-first. The fused score is
-    ``sum(1 / (k + rank + 1))`` across components a doc appears in.
-    ``k=60`` is the original Cormack et al. recommendation —
-    dampens the weight of top-1 just enough that doc #2 in ranking
-    A can outrank doc #1 in ranking B when it also appears in B.
-
-    Raw scores are intentionally ignored: the whole point of RRF is
-    to be robust across mismatched scoring scales (cosine vs BM25).
-    """
-    fused: dict[int, float] = {}
-    for ranking in rankings:
-        for rank, (idx, _score) in enumerate(ranking):
-            fused[idx] = fused.get(idx, 0.0) + 1.0 / (k + rank + 1)
-    return sorted(fused.items(), key=lambda x: x[1], reverse=True)
-
-
 def hybrid_rank(
     *,
     bm25_ranking: list[tuple[int, float]],
@@ -176,7 +71,7 @@ def hybrid_rank(
 
     ``alpha`` ∈ ``[0, 1]`` controls the lexical-vs-vector weighting:
     ``0`` = pure BM25, ``1`` = pure vector cosine, ``0.5`` = balanced.
-    It is the vector stores' :func:`~loomflow.vectorstore._bm25.fuse_weighted`,
+    It is the vector stores' :func:`~loomflow.ranking.fusion.fuse_weighted`,
     so the two surfaces rank alike (an extreme ``alpha`` really drops
     the other ranking; it used to keep one vote).
 
@@ -184,8 +79,6 @@ def hybrid_rank(
     :class:`EpisodeMatch` ``bm25_score`` / ``vector_score`` fields
     for downstream consumers (rerankers, A/B experiments).
     """
-    from ..vectorstore._bm25 import fuse_weighted
-
     fused = fuse_weighted(vector_ranking, bm25_ranking, alpha)
 
     bm25_lookup = {idx: s for idx, s in bm25_ranking}
@@ -256,7 +149,9 @@ def hybrid_rank_episodes(
 
     # BM25 arm — lexical ranking over the same candidate pool.
     texts = [f"{e.input}\n{e.output}" for e in candidates]
-    bm25_ranking = _BM25(texts).rank(query)
+    index = BM25Index()
+    index.add(texts)
+    bm25_ranking = index.search(query, len(texts))
 
     fused = hybrid_rank(
         bm25_ranking=bm25_ranking,
@@ -279,17 +174,8 @@ def hybrid_rank_episodes(
     ]
 
 
-# Kept for symmetry with the public API of vectorstore._bm25; some
-# downstream tests / extensions may want to reach into this module.
 __all__ = [
     "default_recall_scored",
-    "cosine",
-    "_BM25",
-    "reciprocal_rank_fusion",
     "hybrid_rank",
     "hybrid_rank_episodes",
 ]
-
-
-# Quiet "imported but unused" complaints for the optional Any helper
-_ = Any

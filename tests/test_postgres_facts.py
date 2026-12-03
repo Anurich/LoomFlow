@@ -16,8 +16,8 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Fact
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.postgres_facts import PostgresFactStore
+from loomflow.embeddings import HashEmbedder
+from loomflow.memory import PostgresFactStore
 
 pytestmark = pytest.mark.anyio
 
@@ -257,7 +257,7 @@ async def test_postgres_memory_init_schema_runs_fact_store_schema_too() -> None:
     """When ``with_facts=True`` was used, ``init_schema`` should also
     apply the facts schema."""
 
-    from loomflow.memory.postgres import PostgresMemory
+    from loomflow.memory import PostgresMemory
 
     state = _FakeStore()
     pool = _FakePool(state)

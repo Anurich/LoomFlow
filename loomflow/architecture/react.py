@@ -827,7 +827,7 @@ async def _build_seed_messages(
         # in RRF: the best fact and the best episode count the same.
         from datetime import UTC, datetime
 
-        from ..memory._injection import budget_items, estimate_tokens
+        from ..memory.injection import budget_items, estimate_tokens
 
         block_cost = sum(estimate_tokens(b.format()) for b in blocks)
         remaining = deps.memory_token_budget - block_cost

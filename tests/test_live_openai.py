@@ -32,7 +32,7 @@ from pydantic import BaseModel
 
 from loomflow import Agent, get_run_context, tool
 from loomflow.governance import RetryPolicy
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import InMemoryMemory
 
 
 # Try .env (developer ergonomics). CI sets OPENAI_API_KEY directly.
@@ -318,7 +318,7 @@ async def test_auto_extract_populates_facts_after_one_run() -> None:
     by user_id, with no manual ``Consolidator`` call from the
     user. ``auto_extract=True`` is the default for in-tree network
     adapters."""
-    from loomflow.memory.inmemory import InMemoryMemory
+    from loomflow.memory import InMemoryMemory
 
     memory = InMemoryMemory()
     agent = Agent(

@@ -1,6 +1,6 @@
 """Background fact extractions that ``forget`` stops before erasing.
 
-An :class:`~loomflow.memory.auto_extract.AutoExtractMemory` extracts
+An :class:`~loomflow.memory.extraction.auto_extract.AutoExtractMemory` extracts
 facts after ``remember`` returns. An extraction still running when the
 user's data is erased would write the erased facts back, so every
 backend's ``forget`` first calls :func:`stop_extractions` on itself.

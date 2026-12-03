@@ -1,6 +1,13 @@
-"""HNSW scan settings shared by the Postgres stores.
+"""pgvector plumbing shared by every Postgres store: the vector store,
+:class:`~loomflow.memory.PostgresMemory` and
+:class:`~loomflow.memory.PostgresFactStore`.
 
-pgvector's HNSW index scan returns at most ``hnsw.ef_search`` rows
+Installing the extension and registering its type
+(:func:`ensure_vector_extension`, :func:`register_vector_codec`),
+checking schema and table-prefix names, and the HNSW scan settings
+below. Internal: the names may change between releases.
+
+HNSW scan settings: pgvector's HNSW index scan returns at most ``hnsw.ef_search`` rows
 (40 by default) and, before 0.8, applied ``WHERE`` filters *after* the
 scan — so a query for k > 40 rows, or a per-tenant filtered query,
 could return fewer rows than exist. :func:`hnsw_scan` sets, for one

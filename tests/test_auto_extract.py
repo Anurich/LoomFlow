@@ -21,9 +21,7 @@ import pytest
 
 from loomflow import Agent, Episode, Fact
 from loomflow.core.types import ModelChunk, Usage
-from loomflow.memory.auto_extract import AutoExtractMemory
-from loomflow.memory.consolidator import Consolidator
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import AutoExtractMemory, Consolidator, InMemoryMemory
 
 pytestmark = pytest.mark.anyio
 

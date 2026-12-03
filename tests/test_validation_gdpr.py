@@ -18,9 +18,14 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Episode, MemoryBlock
-from loomflow.memory import AutoExtractMemory, Consolidator, InMemoryMemory, SqliteMemory
+from loomflow.memory import (
+    AutoExtractMemory,
+    Consolidator,
+    InMemoryMemory,
+    SqliteMemory,
+    VectorMemory,
+)
 from loomflow.memory.facts import delete_blocks
-from loomflow.memory.vector import VectorMemory
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
 
 pytestmark = pytest.mark.anyio
@@ -50,7 +55,7 @@ async def test_forget_stops_background_extraction_from_restoring_facts() -> None
 
 
 def _chroma() -> Any:
-    chroma = pytest.importorskip("loomflow.memory.chroma")
+    chroma = pytest.importorskip("loomflow.memory.backends.chroma")
     pytest.importorskip("chromadb")
     return chroma.ChromaMemory.ephemeral(collection_name=f"gdpr_{uuid.uuid4().hex}")
 
