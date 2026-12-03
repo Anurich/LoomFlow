@@ -26,8 +26,11 @@ from ..core.protocols import Embedder
 from ..core.types import Fact, _normalize_predicate
 from ..vectorstore._pgvector import (
     HNSW_MAX_DIMENSIONS,
+    ensure_vector_extension,
     hnsw_scan,
     index_reference,
+    register_vector_codec,
+    require_pgvector,
     table_reference,
     validate_schema,
     validate_table_prefix,
@@ -78,6 +81,13 @@ class PostgresFactStore:
         table_prefix: str = "",
         schema: str | None = None,
     ) -> PostgresFactStore:
+        """Open an asyncpg pool with the pgvector codec registered.
+
+        Installs the ``vector`` extension first when the database
+        doesn't have it, and finds it in whatever schema it lives in
+        (``extensions`` on Supabase). Call :meth:`init_schema` to
+        create the table.
+        """
         try:
             import asyncpg  # type: ignore[import-not-found, import-untyped]
         except ImportError as exc:  # pragma: no cover
@@ -85,24 +95,20 @@ class PostgresFactStore:
                 "asyncpg is not installed. "
                 "Install with: pip install 'loomflow[postgres]'"
             ) from exc
+        require_pgvector()
+        # Every pooled connection registers the ``vector`` codec, so the
+        # extension must exist before the pool opens: installed here
+        # when it's missing.
+        bootstrap = await asyncpg.connect(dsn=dsn)
         try:
-            from pgvector.asyncpg import (  # type: ignore[import-not-found, import-untyped]
-                register_vector,
-            )
-        except ImportError as exc:  # pragma: no cover
-            raise ImportError(
-                "pgvector is not installed. "
-                "Install with: pip install pgvector"
-            ) from exc
-
-        async def _setup(conn: Any) -> None:
-            await register_vector(conn)
-
+            await ensure_vector_extension(bootstrap)
+        finally:
+            await bootstrap.close()
         pool = await asyncpg.create_pool(
             dsn=dsn,
             min_size=min_size,
             max_size=max_size,
-            init=_setup,
+            init=register_vector_codec,
         )
         return cls(
             pool, embedder=embedder, table_prefix=table_prefix, schema=schema

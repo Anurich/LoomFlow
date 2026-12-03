@@ -47,6 +47,30 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   Postgres journal stores. `JournalStore.prune(before=...)` also
   removes old run keys.
 
+### Fixed
+
+- **Postgres memory on a fresh database.** `PostgresMemory.connect()`
+  without `init_schema=True`, and `PostgresFactStore.connect()`
+  always, crashed with `unknown type: public.vector` on a database
+  that didn't have the pgvector extension yet. `connect()` now
+  installs the extension first when it's missing (it checks first, so
+  a database that has it runs no DDL). If the role isn't allowed to
+  install it, a `ConfigError` says what to run.
+- **Postgres memory on Supabase.** Supabase installs pgvector in an
+  `extensions` schema, and the stores only looked for
+  `public.vector`, so every connect crashed, `init_schema=True` and
+  `memory="postgres://..."` included. They now find the extension in
+  whatever schema it lives in. If that schema isn't on the
+  connection's `search_path`, a `ConfigError` says so instead of a
+  confusing error later.
+
+### Changed
+
+- The `postgres`, `vectorstore-postgres` and `vectorstore` extras now
+  need `pgvector>=0.3.4` (was 0.2.5), the first version that can
+  register the type in a schema other than `public`.
+- CI runs the live Postgres tests against a fresh pgvector database.
+
 ## [0.25.1] — 2026-12-02
 
 Fixes for bugs found while checking every docs page against the code.

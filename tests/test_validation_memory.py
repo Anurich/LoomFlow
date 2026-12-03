@@ -61,6 +61,11 @@ async def _postgres(tmp: Path) -> Any:
     # live tests (created with a different vector size) isn't touched.
     schema = f"loomtest_{uuid.uuid4().hex[:8]}"
     admin = await asyncpg.connect(dsn)
+    # Install pgvector on the default search path first. Left to
+    # init_schema below, a fresh database would get it inside this
+    # throwaway schema (first on the pool's search_path), where no
+    # other test's connection can see it.
+    await admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
     await admin.execute(f"CREATE SCHEMA {schema}")
     await admin.close()
     pool = await asyncpg.create_pool(dsn, server_settings={"search_path": f"{schema},public"})

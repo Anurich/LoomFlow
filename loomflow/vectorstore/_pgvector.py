@@ -17,6 +17,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from ..core.errors import ConfigError
+
 #: Upper bound for ``hnsw.ef_search`` (pgvector's maximum is 1000).
 MAX_EF_SEARCH = 1000
 
@@ -148,3 +150,108 @@ def index_reference(prefix: str, name: str) -> str:
     return quote_identifier(
         validate_identifier(prefix + name, what="index name")
     )
+
+
+# ---- the pgvector extension ---------------------------------------------
+#
+# The memory and fact stores register pgvector's binary codec on every
+# pooled connection, which needs the ``vector`` type to exist before the
+# pool opens. The type lives wherever the extension was installed:
+# ``public`` usually, ``extensions`` on Supabase, which is why the
+# schema is looked up rather than assumed.
+
+_FIND_EXTENSION_SQL = (
+    "SELECT n.nspname, n.nspname = ANY (current_schemas(false)) "
+    "FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+    "WHERE e.extname = 'vector'"
+)
+
+_INSTALL_HINT = (
+    "Ask a database admin to run `CREATE EXTENSION vector;` in this "
+    "database (it needs a superuser), or see "
+    "https://github.com/pgvector/pgvector#installation if the server "
+    "doesn't have pgvector at all."
+)
+
+
+def require_pgvector() -> Any:
+    """Return pgvector's asyncpg ``register_vector``.
+
+    Raises :class:`ImportError` with the install hint when the
+    ``pgvector`` package is missing.
+    """
+    try:
+        from pgvector.asyncpg import (  # type: ignore[import-not-found, import-untyped]
+            register_vector,
+        )
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "pgvector is not installed. "
+            "Install with: pip install 'loomflow[postgres]'"
+        ) from exc
+    return register_vector
+
+
+async def _find_vector_extension(conn: Any) -> tuple[str, bool] | None:
+    """``(schema, on_search_path)`` of the installed ``vector``
+    extension, or ``None`` when it isn't installed."""
+    row = await conn.fetchrow(_FIND_EXTENSION_SQL)
+    if row is None:
+        return None
+    return str(row[0]), bool(row[1])
+
+
+async def ensure_vector_extension(conn: Any) -> None:
+    """Install the ``vector`` extension if this database lacks it.
+
+    It checks first, so a database that already has the extension
+    (installed by anyone, in any schema) runs no DDL at all. When it's
+    missing, ``CREATE EXTENSION IF NOT EXISTS vector`` puts it in the
+    connection's default schema, as running it by hand would.
+
+    If the install fails — the role isn't allowed to create extensions,
+    or the server has no pgvector — this raises :class:`ConfigError`
+    saying what to run. Two processes installing it at the same moment
+    is fine: the loser sees the winner's extension and carries on.
+    """
+    if await _find_vector_extension(conn) is not None:
+        return
+    try:
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) is None:
+            raise  # not an error from the server (network, cancel, ...)
+        if await _find_vector_extension(conn) is not None:
+            return  # another process installed it meanwhile
+        raise ConfigError(
+            "The pgvector extension isn't installed in this database, "
+            f"and loomflow couldn't install it ({exc}). {_INSTALL_HINT}"
+        ) from exc
+
+
+async def register_vector_codec(conn: Any) -> None:
+    """Register pgvector's codec on an asyncpg connection.
+
+    Meant as an asyncpg pool's ``init``. It finds the schema the
+    extension is installed in instead of assuming ``public``.
+    Raises :class:`ConfigError` when the extension is missing, or when
+    its schema isn't on the connection's ``search_path``: loomflow's
+    SQL names the ``vector`` type and the ``<=>`` operator unqualified,
+    so Postgres must be able to find them there.
+    """
+    found = await _find_vector_extension(conn)
+    if found is None:
+        raise ConfigError(
+            "The pgvector extension isn't installed in this database. "
+            + _INSTALL_HINT
+        )
+    schema, on_search_path = found
+    if not on_search_path:
+        raise ConfigError(
+            f"The pgvector extension is installed in schema {schema!r}, "
+            "which isn't on this connection's search_path, so Postgres "
+            "can't find the vector type or its operators. Add the "
+            "schema to the search_path, e.g. `ALTER ROLE <your role> "
+            f'SET search_path = "$user", public, {schema};`'
+        )
+    await require_pgvector()(conn, schema=schema)

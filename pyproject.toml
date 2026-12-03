@@ -37,7 +37,7 @@ litellm = ["litellm>=1.40.0"]
 typesafe = ["typesafe-sdk>=0.7.5"]
 # 1.8 is the first release with the Streamable HTTP transport.
 mcp = ["mcp>=1.8.0", "httpx>=0.27.0"]
-postgres = ["asyncpg>=0.29.0", "pgvector>=0.2.5"]
+postgres = ["asyncpg>=0.29.0", "pgvector>=0.3.4"]
 chroma = ["chromadb>=0.5.0"]
 redis = ["redis>=5.0.0"]
 # Neo4j: loomflow.graphdb.Neo4jGraph (Cypher, schema, agent tools),
@@ -101,13 +101,13 @@ loader = [
     "tiktoken>=0.7",
 ]
 vectorstore-chroma = ["chromadb>=0.5.0"]
-vectorstore-postgres = ["asyncpg>=0.29.0", "pgvector>=0.2.5"]
+vectorstore-postgres = ["asyncpg>=0.29.0", "pgvector>=0.3.4"]
 vectorstore-faiss = ["faiss-cpu>=1.8.0", "numpy>=1.26"]
 vectorstore-neo4j = ["neo4j>=5.25"]
 vectorstore = [
     "chromadb>=0.5.0",
     "asyncpg>=0.29.0",
-    "pgvector>=0.2.5",
+    "pgvector>=0.3.4",
     "faiss-cpu>=1.8.0",
     "numpy>=1.26",
     "neo4j>=5.25",
