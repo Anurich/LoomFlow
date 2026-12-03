@@ -5,11 +5,21 @@ build-backend = "hatchling.build"
 [project]
 name = "loomflow"
 version = "0.25.1"
-description = "Production workflow + agent framework. Multi-tenant, MCP-native, model-agnostic."
+description = "Build AI agents and workflows in Python, and run them for real users."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Jeeves" }]
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "anyio>=4.4.0",
     "pydantic>=2.6.0",
@@ -120,6 +130,12 @@ docs = [
     "myst-parser>=2.0",
     "linkify-it-py>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://loomflow.app"
+Documentation = "https://loomflow.app/docs"
+Repository = "https://github.com/Anurich/LoomFlow"
+Changelog = "https://github.com/Anurich/LoomFlow/blob/main/CHANGELOG.md"
 
 [project.scripts]
 loom = "loomflow.cli:main"
