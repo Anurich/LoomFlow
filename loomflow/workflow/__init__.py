@@ -85,7 +85,7 @@ import inspect
 import math
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import aclosing
+from contextlib import AbstractContextManager, aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -1773,13 +1773,9 @@ class Workflow:
             metadata=run_meta,
         )
         token = _ctx_var.set(ctx)
-        # Agent nodes run as child runs of this workflow run on a
-        # journaled runtime: separate journal namespaces, no waiting
-        # on each other (see ``journal_container``).
-        container = journal_container(
-            sid, user_id, label=f"workflow:{self.name}", run_id=ctx.run_id or new_id("wfrun")
-        )
-        container.__enter__()
+        # Opened once the checkpoint is read (below): a continued run
+        # reuses the journal key its checkpoint saved.
+        container: AbstractContextManager[None] | None = None
         # Install the workflow's ``memory=`` (if any) as the
         # ambient memory for this run. Nested ``Agent`` steps that
         # didn't get their own ``memory=`` at construction read
@@ -1874,6 +1870,23 @@ class Workflow:
                 # from the run's metadata; the classifier that put it
                 # there is not run again.
                 run_meta.setdefault("_route_original_input", input)
+
+            # ---- journal ----------------------------------------
+            # Agent nodes run as child runs of this workflow run on a
+            # journaled runtime: separate journal namespaces, no
+            # waiting on each other (see ``journal_container``). A run
+            # continued from its checkpoint keeps the key it started
+            # with, so a node that runs again (a paused node, resumed)
+            # replays the steps it journaled, instead of asking the
+            # model again. Checkpoints written before the key was
+            # saved get a fresh one: their nodes re-run, as they did.
+            journal_run = str(
+                (restored or {}).get("journal_run") or ctx.run_id or new_id("wfrun")
+            )
+            container = journal_container(
+                sid, user_id, label=f"workflow:{self.name}", run_id=journal_run
+            )
+            container.__enter__()
 
             # ---- shared state -----------------------------------
             # ``base_state`` plus the writes in ``write_log``, applied
@@ -2113,6 +2126,7 @@ class Workflow:
                         "input": input_digest,
                         "input_value": input,
                         "graph": graph_digest,
+                        "journal_run": journal_run,
                         "visit_counts": dict(visit_counts),
                         "total_steps": total_steps,
                         "arrival": arrival,
@@ -2234,7 +2248,18 @@ class Workflow:
                                 ctx, "step_started", {"node": node}
                             )
                             try:
-                                out = await fn(val)
+                                # The agent runs inside this visit of
+                                # the node get their journal keys from
+                                # (node, wave), not from how many runs
+                                # the workflow opened before: a resumed
+                                # run skips the nodes that finished, so
+                                # only this keeps a paused node on the
+                                # journal it wrote before the pause,
+                                # and two visits of a loop apart.
+                                with journal_container(
+                                    sid, user_id, label=f"node:{node}#{wave}", run_id=""
+                                ):
+                                    out = await fn(val)
                             except BaseException as exc:
                                 signal = _as_pause(exc)
                                 if signal is not None:
@@ -2376,6 +2401,12 @@ class Workflow:
                         elif first is not None:
                             _deliver(first, -1, input, 0)
                             _fire_ready(tg)
+                            # Saved as soon as the first nodes start, so
+                            # a run that fails or dies before any node
+                            # finishes is unfinished too: resuming it
+                            # keeps its journal key, and a durable
+                            # agent's finished tools don't run again.
+                            await _save()
                         while inflight > 0:
                             if unsaved and recv.statistics().current_buffer_used == 0:
                                 await _save()
@@ -2589,7 +2620,8 @@ class Workflow:
             _ambient_workspace_var.reset(workspace_token)
             _ambient_response_tone_var.reset(tone_token)
             _ambient_memory_var.reset(memory_token)
-            container.__exit__(None, None, None)
+            if container is not None:
+                container.__exit__(None, None, None)
             _ctx_var.reset(token)
 
     # ---- visualisation ----------------------------------------------------

@@ -59,7 +59,7 @@ from ..architecture.helpers import (
 from ..architecture.helpers import audit as _append_audit
 from ..architecture.tool_host_wrappers import ExtendedToolHost
 from ..core.context import RunContext, get_run_context, set_run_context
-from ..core.errors import OutputValidationError, RunTimeout
+from ..core.errors import AgentPauseError, OutputValidationError, RunTimeout
 from ..core.ids import new_id
 from ..core.protocols import (
     Budget,
@@ -74,8 +74,10 @@ from ..core.protocols import (
 from ..core.streaming import stream_from
 from ..core.types import (
     TRUNCATED_FINISH_REASONS,
+    ApprovalRequest,
     Episode,
     Event,
+    EventKind,
     Message,
     PromptCacheConfig,
     Role,
@@ -98,6 +100,7 @@ from ..security.hooks import HookRegistry, PostToolHook, PreToolHook
 from ..security.permissions import AllowAll
 from ..studio import _hooks as _studio
 from ..tools.registry import InProcessToolHost, Tool
+from ._approvals import NO_ANSWER as _NO_ANSWER
 from .stop_hooks import GoalStopHook, StopHook, StopHookResult
 
 DEFAULT_MAX_TURNS = 50
@@ -2020,13 +2023,25 @@ class Agent:
         ``InProcRuntime`` keeps them in this process's memory.
         """
         schema = output_schema if output_schema is not None else self._default_output_schema
+        run_user_id = user_id if user_id is not None else (
+            context.user_id if context is not None else None
+        )
+        # The session the run actually used (resolved as ``_loop``
+        # would), for a pause to save.
+        used_session: list[str] = []
 
         async def _run(run_session_id: str | None) -> RunResult:
+            resolved = run_session_id if run_session_id is not None else (
+                context.session_id if context is not None else None
+            )
+            if resolved is None:
+                resolved = new_id("sess")
+            used_session.append(resolved)
             return await self._loop_guarded(
                 prompt,
                 emit=emit if emit is not None else _noop_emit,
                 user_id=user_id,
-                session_id=run_session_id,
+                session_id=resolved,
                 metadata=metadata,
                 context=context,
                 extra_tools=extra_tools,
@@ -2039,28 +2054,158 @@ class Agent:
                 effort=effort if effort is not None else self._default_effort,
             )
 
-        if idempotency_key is None:
-            return await _run(session_id)
+        async def _go() -> RunResult:
+            if idempotency_key is None:
+                return await _run(session_id)
 
-        from ._idempotency import check_key, run_once
+            from ._idempotency import check_key, run_once
 
-        check_key(idempotency_key)
-        if not isinstance(prompt, str):
-            raise TypeError(f"prompt must be a string, not {type(prompt).__name__}")
-        return await run_once(
-            runtime=self._runtime,
-            key=idempotency_key,
-            prompt=prompt,
-            user_id=user_id if user_id is not None else (
-                context.user_id if context is not None else None
-            ),
-            session_id=session_id if session_id is not None else (
-                context.session_id if context is not None else None
-            ),
-            output_schema=schema,
-            lease_s=self._idempotency_lease_s,
-            run=_run,
+            check_key(idempotency_key)
+            if not isinstance(prompt, str):
+                raise TypeError(f"prompt must be a string, not {type(prompt).__name__}")
+            return await run_once(
+                runtime=self._runtime,
+                key=idempotency_key,
+                prompt=prompt,
+                user_id=run_user_id,
+                session_id=session_id if session_id is not None else (
+                    context.session_id if context is not None else None
+                ),
+                output_schema=schema,
+                lease_s=self._idempotency_lease_s,
+                run=_run,
+            )
+
+        from ._approvals import AnswerBook, as_pause, book_var, resume_answers_var
+
+        if book_var.get() is not None:
+            # A run inside another agent's run (a sub-agent, an agent
+            # used as a tool): a pause travels up to the outer run.
+            return await _go()
+        book = AnswerBook(answers=list(resume_answers_var.get() or []))
+        book_token = book_var.set(book)
+        started = datetime.now(UTC)
+        try:
+            return await _go()
+        except BaseException as exc:
+            pause = as_pause(exc)
+            if pause is None or not used_session:
+                raise
+            # A tool call is waiting for a person. The run raised its
+            # way out, so its journal stays open for the resume to
+            # replay (an idempotency key was released the same way).
+            return await self._paused_result(
+                pause.requests,
+                book=book,
+                prompt=prompt,
+                user_id=run_user_id,
+                session_id=used_session[-1],
+                explicit_session_id=session_id,
+                idempotency_key=idempotency_key,
+                started=started,
+            )
+        finally:
+            book_var.reset(book_token)
+
+    async def _paused_result(
+        self,
+        requests: list[ApprovalRequest],
+        *,
+        book: Any,
+        prompt: str,
+        user_id: str | None,
+        session_id: str,
+        explicit_session_id: str | None,
+        idempotency_key: str | None,
+        started: datetime,
+    ) -> RunResult:
+        """Save a paused run for :meth:`resume` and report it."""
+        from ._approvals import save_pause
+
+        with anyio.CancelScope(shield=True):
+            await save_pause(
+                self._runtime,
+                user_id=user_id,
+                session_id=session_id,
+                prompt=prompt,
+                explicit_session_id=explicit_session_id,
+                idempotency_key=idempotency_key,
+                requests=requests,
+                answers=book.answers,
+            )
+        return RunResult(
+            session_id=session_id,
+            output="",
+            turns=0,
+            started_at=started,
+            finished_at=datetime.now(UTC),
+            paused=True,
+            requests=requests,
         )
+
+    async def _resume_paused(
+        self,
+        prompt: str | None,
+        *,
+        session_id: str,
+        user_id: str | None,
+        answer: Any,
+        kwargs: dict[str, Any],
+    ) -> RunResult | None:
+        """:meth:`resume` for a paused run; ``None`` when the session
+        has none (and no ``answer`` was given)."""
+        from ._approvals import (
+            answers_of,
+            clear_pause,
+            load_pause,
+            match_answers,
+            requests_of,
+            resume_answers_var,
+        )
+
+        record = await load_pause(self._runtime, user_id=user_id, session_id=session_id)
+        if record is None:
+            if answer is not _NO_ANSWER:
+                raise AgentPauseError(
+                    f"session {session_id!r} has no paused run waiting for an answer "
+                    "(it finished, or a later run on the session replaced it)"
+                )
+            return None
+        requests = requests_of(record)
+        if answer is _NO_ANSWER:
+            now = datetime.now(UTC)
+            return RunResult(
+                session_id=session_id, output="", turns=0, started_at=now,
+                finished_at=now, paused=True, requests=requests,
+            )
+        if prompt is not None:
+            raise AgentPauseError(
+                "a paused run continues with its own prompt: resume it with "
+                "answer= only, or start a new run with Agent.run"
+            )
+        given = match_answers(answer, requests)
+        answers = answers_of(record) + [
+            ({"kind": "tool_approval", "tool": r.tool, "args": dict(r.args)}, given[r.id])
+            for r in requests
+            if r.id in given
+        ]
+        key = record.get("idempotency_key")
+        token = resume_answers_var.set(answers)
+        try:
+            result = await self.run(
+                record["prompt"],
+                user_id=user_id,
+                # With a key, the same session argument as the first
+                # call: the key's claim knows the session it ran under.
+                session_id=record.get("explicit_session_id") if key else session_id,
+                idempotency_key=key,
+                **kwargs,
+            )
+        finally:
+            resume_answers_var.reset(token)
+        if not result.paused:
+            await clear_pause(self._runtime, user_id=user_id, session_id=session_id)
+        return result
 
     def run_sync(
         self,
@@ -2130,9 +2275,25 @@ class Agent:
         session_id: str,
         from_checkpoint: str = "latest",
         user_id: str | None = None,
+        answer: Any = _NO_ANSWER,
         **kwargs: Any,
     ) -> RunResult:
-        """Resume an interrupted run from a durable checkpoint (G4).
+        """Resume an interrupted run from a durable checkpoint (G4), or
+        a paused run with the person's ``answer``.
+
+        **A paused run** (``result.paused``, see
+        :func:`~loomflow.workflow.pause_for_approval`) continues with
+        ``answer``: ``True`` / ``False``, an action name (``"allow"``,
+        ``"deny"``, ``"remember_allow"``, ``"remember_deny"``), a dict
+        ``{"action": "edit", "edited_args": {...}, "reason": "..."}``,
+        or, with several open requests, ``{request.id: answer, ...}``
+        (all of them or some; the rest stay open). The run starts
+        again from its top with its own prompt, so don't pass one; on a
+        durable runtime its journal replays the steps done before the
+        pause. It may pause again, for another call. Without an
+        ``answer`` a paused run is just reported again, and nothing
+        runs. An ``answer`` for a session with nothing waiting raises
+        :class:`~loomflow.AgentPauseError`.
 
         When the configured runtime supports checkpoints (the built-in
         ``InProcRuntime`` / ``JournaledRuntime`` + Sqlite/Postgres
@@ -2177,6 +2338,12 @@ class Agent:
         constructed with ``tuning=Tuning(checkpoint=True)``; with
         ``InProcRuntime`` they are process-local (lost on exit).
         """
+        paused = await self._resume_paused(
+            prompt, session_id=session_id, user_id=user_id, answer=answer, kwargs=kwargs
+        )
+        if paused is not None:
+            return paused
+
         effective_prompt = (
             prompt if prompt is not None else _RESUME_CONTINUATION_PROMPT
         )
@@ -2362,6 +2529,12 @@ class Agent:
             resolved_session_id = new_id("sess")
 
         async def _produce(send: Callable[[Event], Awaitable[None]]) -> None:
+            from ._approvals import AnswerBook, as_pause, book_var
+
+            # As in ``run``: the outermost run owns a pause.
+            book = AnswerBook() if book_var.get() is None else None
+            book_token = book_var.set(book) if book is not None else None
+            started = datetime.now(UTC)
             try:
                 await self._loop_guarded(
                     prompt,
@@ -2380,6 +2553,30 @@ class Agent:
                 with anyio.CancelScope(shield=True):
                     await send(Event.error(resolved_session_id, exc))
                 raise
+            except BaseException as exc:
+                pause = as_pause(exc) if book is not None else None
+                if pause is None:
+                    raise
+                result = await self._paused_result(
+                    pause.requests,
+                    book=book,
+                    prompt=prompt,
+                    user_id=user_id if user_id is not None else (
+                        context.user_id if context is not None else None
+                    ),
+                    session_id=resolved_session_id,
+                    explicit_session_id=resolved_session_id,
+                    idempotency_key=None,
+                    started=started,
+                )
+                await send(Event(
+                    kind=EventKind.PAUSED,
+                    session_id=resolved_session_id,
+                    payload={"requests": [r.model_dump() for r in result.requests]},
+                ))
+            finally:
+                if book_token is not None:
+                    book_var.reset(book_token)
 
         # No task group is held open across ``yield`` (see
         # core/streaming.py), so a consumer may simply ``break``.

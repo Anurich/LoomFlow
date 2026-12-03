@@ -34,8 +34,13 @@ Routes:
   A client disconnect cancels the underlying run (the stream
   generator is closed, which triggers the agent's break-to-cancel
   contract).
-* ``POST /resume`` — ``{session_id, prompt?, from_checkpoint?, user_id?}`` →
-  same shape as ``/run``, via ``agent.resume(...)``.
+* ``POST /resume`` — ``{session_id, prompt?, from_checkpoint?, user_id?,
+  answer?}`` → same shape as ``/run``, via ``agent.resume(...)``.
+  A run that waits for a person (``pause_for_approval``) answers
+  ``/run`` with ``"paused": true`` and its ``"requests"``; send the
+  person's ``answer`` here to continue it. ``409 not_paused`` when
+  nothing is waiting for one, or the answer doesn't say which of
+  several requests it is for.
 * ``GET /health``  — liveness + version.
 
 The ``output_schema`` request field is accepted but **ignored in v1**
@@ -88,10 +93,13 @@ from typing import Any, Protocol, cast
 import anyio
 
 from .. import __version__
-from ..core.errors import IdempotencyKeyMismatch, RunInProgress
+from ..core.errors import AgentPauseError, IdempotencyKeyMismatch, RunInProgress
 from ..core.ids import new_id
 from ..core.types import Event, EventKind, RunResult
 from .auth import AuthHook, Identity, authenticate, resolve_user_id, warn_if_open
+
+#: ``POST /resume`` had no ``answer`` (JSON ``null`` is an answer).
+_NO_ANSWER: Any = object()
 
 __all__ = ["ASGIApp", "MAX_BODY_BYTES", "ServableAgent", "create_app"]
 
@@ -226,6 +234,10 @@ def _result_payload(result: RunResult) -> dict[str, Any]:
         "interrupted": result.interrupted,
         "interruption_reason": result.interruption_reason,
         "replayed": bool(getattr(result, "replayed", False)),
+        # Waiting for a person (``pause_for_approval``): answer the
+        # requests through ``POST /resume`` with an ``answer``.
+        "paused": bool(getattr(result, "paused", False)),
+        "requests": [r.model_dump() for r in getattr(result, "requests", [])],
     }
 
 
@@ -293,6 +305,7 @@ async def _call_resume(
     prompt: str | None,
     user_id: str | None,
     from_checkpoint: str | None,
+    answer: Any = _NO_ANSWER,
 ) -> RunResult:
     """Invoke ``agent.resume`` defensively across both known signatures.
 
@@ -338,6 +351,8 @@ async def _call_resume(
         kwargs["user_id"] = user_id
     if from_checkpoint is not None and _supports("from_checkpoint"):
         kwargs["from_checkpoint"] = from_checkpoint
+    if answer is not _NO_ANSWER:
+        kwargs["answer"] = answer  # a paused run's answer: never dropped
     result = await resume(**kwargs)
     return cast(RunResult, result)
 
@@ -584,7 +599,13 @@ def create_app(
                 prompt=_opt_str(data, "prompt"),
                 user_id=user_id,
                 from_checkpoint=_opt_str(data, "from_checkpoint"),
+                answer=data["answer"] if "answer" in data else _NO_ANSWER,
             )
+        except AgentPauseError as exc:
+            # Nothing waiting for an answer, or an answer that doesn't
+            # say which request it is for: the message is ours to show.
+            await _send_json(send, 409, {"error": "not_paused", "message": str(exc)})
+            return
         except Exception as exc:  # noqa: BLE001 — wire boundary: no tracebacks
             await _send_json(send, 500, _error_body(exc, debug=debug, where="POST /resume"))
             return

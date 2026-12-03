@@ -129,6 +129,12 @@ class IdempotencyKeyMismatch(LoomError):
         self.key = key
 
 
+class AgentPauseError(LoomError):
+    """``Agent.resume(answer=...)`` was given an answer it can't use:
+    the session has no paused run waiting for one, or the answer
+    doesn't say which of several open requests it is for."""
+
+
 class RunTimeout(LoomError):
     """The run exceeded the wall-clock limit set via ``Agent(timeout=)``.
 

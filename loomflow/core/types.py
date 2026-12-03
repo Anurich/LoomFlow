@@ -652,6 +652,9 @@ class EventKind(StrEnum):
     PERMISSION_DECISION = "permission_decision"
     ERROR = "error"
     COMPLETED = "completed"
+    # The run stopped to wait for a person (``pause_for_approval``);
+    # payload ``{"requests": [...]}``, as ``RunResult.requests``.
+    PAUSED = "paused"
     ARCHITECTURE_EVENT = "architecture_event"
     # Workflow events — emitted by :class:`loomflow.Workflow.stream`.
     # Distinct from agent events so consumers can filter by pattern.
@@ -782,6 +785,23 @@ FILTERED_FINISH_REASONS: frozenset[str] = frozenset(
 )
 
 
+class ApprovalRequest(BaseModel):
+    """A tool call a paused run is waiting on (see
+    :attr:`RunResult.requests`).
+
+    Answer it with ``Agent.resume(session_id=..., answer=...)``: ``True``
+    / ``False``, an action name (``"allow"``, ``"deny"``,
+    ``"remember_allow"``, ``"remember_deny"``), or a dict
+    ``{"action": "edit", "edited_args": {...}, "reason": "..."}``. With
+    several open requests, answer by id: ``{request.id: answer, ...}``.
+    """
+
+    id: str
+    """What an answer refers to (the tool call's id)."""
+    tool: str
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
 class RunResult(BaseModel):
     """Final outcome of an ``Agent.run`` call.
 
@@ -867,6 +887,16 @@ class RunResult(BaseModel):
     already finished and returned that run's saved result instead of
     running again. Everything else on the result (``run_id``, usage,
     timestamps) is from that earlier run."""
+
+    paused: bool = False
+    """True when the run stopped to wait for a person: a tool call
+    needed approval and the agent's ``approval_handler`` is
+    :func:`~loomflow.workflow.pause_for_approval`. ``requests`` says
+    what is waiting; continue with ``Agent.resume(session_id=...,
+    answer=...)``, from this process or another. ``output`` is empty."""
+
+    requests: list[ApprovalRequest] = Field(default_factory=list)
+    """The tool calls a paused run is waiting on (empty otherwise)."""
 
     @property
     def value(self) -> Any:

@@ -52,6 +52,8 @@ from .agent.snip import snip_messages
 from .agent.stop_hooks import GoalStopHook, StopHook, StopHookResult
 from .architecture import ApprovalDecision, Architecture, ReAct
 from .core import (
+    AgentPauseError,
+    ApprovalRequest,
     Budget,
     BudgetExceeded,
     BudgetStatus,
@@ -119,7 +121,7 @@ from .security import (
     StandardPermissions,
 )
 from .tools import LivingPlan, LivingPlanStep, Tool, tool, web_tool
-from .workflow import END, START, Workflow, WorkflowResult, step
+from .workflow import END, START, Workflow, WorkflowResult, pause_for_approval, step
 from .workspace import (
     InMemoryWorkspace,
     LocalDiskWorkspace,
@@ -224,6 +226,9 @@ __all__ = [
     "RunTimeout",
     "RunInProgress",
     "IdempotencyKeyMismatch",
+    "AgentPauseError",
+    "ApprovalRequest",
+    "pause_for_approval",
     "ConfigError",
     "LoomDeprecationWarning",
     # ----- ID utilities -----
