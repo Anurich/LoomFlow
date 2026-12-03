@@ -7,7 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.26.1] — 2026-12-03
+
+Fixes `create_app` mounted inside FastAPI or Starlette, and where the
+embedder fallback warning points.
 
 ### Fixed
 
