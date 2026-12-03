@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **`serve_a2a` and the Studio web app under a URL prefix answered 404
+  on every route.** That is mounted in FastAPI or Starlette
+  (`api.mount("/a2a", serve_a2a(agent))`, `Mount("/studio", app)`) or
+  behind a proxy that strips a prefix (`uvicorn --root-path /p`): both
+  pass the prefix in `root_path` with the full path in `path`. Both apps
+  now route on the path below the prefix, like `create_app` in 0.26.1.
+  The A2A agent card's `url` already included the prefix. Studio's
+  links, stylesheet, form actions and redirects now point under the
+  prefix too (they pointed at the root); text from recorded runs is
+  left as it is. All three apps were checked end to end on uvicorn in
+  each of these setups.
+
 ## [0.26.1] — 2026-12-03
 
 Fixes `create_app` mounted inside FastAPI or Starlette, and where the
