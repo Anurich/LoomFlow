@@ -176,9 +176,9 @@ def _wrap(text: str, width: int) -> list[str]:
 # --------------------------------------------------------------------
 
 from loomflow import Agent, tool  # noqa: E402
+from loomflow.embeddings import OpenAIEmbedder  # noqa: E402
 from loomflow.loader import RecursiveChunker  # noqa: E402
 from loomflow.loader.pdf import load_pdf  # noqa: E402
-from loomflow.memory.embedder import OpenAIEmbedder  # noqa: E402
 from loomflow.vectorstore import ChromaVectorStore  # noqa: E402
 
 # One persistent Chroma directory per backend — chunks differ

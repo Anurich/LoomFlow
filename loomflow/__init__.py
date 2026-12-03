@@ -11,8 +11,7 @@ Public API tiers:
 * **Submodule imports** — for backend-specific or specialized
   classes. Examples::
 
-      from loomflow.memory.postgres import PostgresMemory
-      from loomflow.memory.chroma import ChromaMemory
+      from loomflow.memory import ChromaMemory, PostgresMemory
       from loomflow.vectorstore.chroma import ChromaVectorStore
       from loomflow.model.openai import OpenAIModel
       from loomflow.model.anthropic import AnthropicModel
@@ -98,13 +97,14 @@ from .core import (
     new_id,
     set_run_context,
 )
+from .embeddings import HashEmbedder
 from .governance import (
     BudgetConfig,
     NoBudget,
     StandardBudget,
     TokenBucketRateLimiter,
 )
-from .memory import HashEmbedder, InMemoryMemory, resolve_memory
+from .memory import InMemoryMemory, resolve_memory
 from .model import EchoModel, ScriptedModel, ScriptedTurn
 from .model.count_tokens import count_tokens
 from .observability import NoTelemetry

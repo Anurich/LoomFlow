@@ -46,9 +46,9 @@ from typing import Any
 
 import anyio
 
-from ..core.context import IsolationWarning
-from ..core.protocols import Embedder
-from ..core.types import (
+from ...core.context import IsolationWarning
+from ...core.protocols import Embedder
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -58,24 +58,18 @@ from ..core.types import (
     Message,
     Role,
 )
-from . import _extractions
-from ._bounds import (
-    DEFAULT_MAX_BLOCK_CHARS,
-    resolve_max_block_chars,
-    trim_block,
-    validate_limit,
-)
-from ._embedding_util import (
+from ...embeddings._vectors import cosine, pack_float32, unpack_float32
+from ...embeddings.hash import HashEmbedder
+from ...embeddings.mismatch import (
     EmbedderMismatchError,
-    cosine,
     embedder_identity,
     embedder_mismatch_message,
-    pack_float32,
-    unpack_float32,
 )
-from .embedder import HashEmbedder, warn_hash_embedder_fallback
-from .facts import FactStore, count_facts, delete_facts
-from .sqlite_facts import SqliteFactStore, open_target
+from ...embeddings.resolver import warn_hash_embedder_fallback
+from ..extraction import _tracking as _extractions
+from ..facts.base import FactStore, count_facts, delete_facts
+from ..facts.sqlite import SqliteFactStore, open_target
+from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, trim_block, validate_limit
 
 __all__ = ["SqliteMemory"]
 
@@ -229,8 +223,8 @@ class SqliteMemory:
     (recorded on the first embedded write; databases created by older
     versions are recorded the first time they are opened). Opening it
     later with a different embedder — another model, another
-    dimension — raises :class:`~loomflow.memory._embedding_util.
-    EmbedderMismatchError` instead of quietly ranking against vectors
+    dimension — raises :class:`~loomflow.embeddings.EmbedderMismatchError`
+    instead of quietly ranking against vectors
     from a different space. An empty database accepts any embedder.
 
     ``append_block`` keeps the newest ``max_block_chars`` characters
@@ -767,7 +761,7 @@ class SqliteMemory:
         with neutral ``1.0`` scores; a query that matches nothing falls
         through to recency with ``0.0``.
         """
-        from ._hybrid import hybrid_rank_episodes
+        from ..hybrid import hybrid_rank_episodes
 
         validate_limit(limit)
         # Footgun protection — mirror ``recall``.

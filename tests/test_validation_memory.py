@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Fact
+from loomflow.memory import SqliteFactStore
 from loomflow.memory.facts import InMemoryFactStore, plan_supersession
-from loomflow.memory.sqlite_facts import SqliteFactStore
 
 pytestmark = pytest.mark.anyio
 
@@ -38,13 +38,13 @@ def _lives_in(city: str, since: datetime, until: datetime | None = None) -> Fact
 
 async def _chroma(tmp: Path) -> Any:
     pytest.importorskip("chromadb")
-    from loomflow.memory.chroma_facts import ChromaFactStore
+    from loomflow.memory import ChromaFactStore
 
     return ChromaFactStore.ephemeral(collection_name=f"facts_{uuid.uuid4().hex}")
 
 
 async def _redis(tmp: Path) -> Any:
-    from loomflow.memory.redis_facts import RedisFactStore
+    from loomflow.memory import RedisFactStore
     from tests.test_redis_facts import _FakeRedis
 
     return RedisFactStore(_FakeRedis())
@@ -55,7 +55,7 @@ async def _postgres(tmp: Path) -> Any:
     if not dsn:
         pytest.skip("JEEVES_TEST_PG_DSN not set")
     asyncpg = pytest.importorskip("asyncpg")
-    from loomflow.memory.postgres_facts import PostgresFactStore
+    from loomflow.memory import PostgresFactStore
 
     # A schema of its own, so the shared ``facts`` table of other
     # live tests (created with a different vector size) isn't touched.
@@ -164,7 +164,7 @@ class _SearchableRedis:
     async def execute_command(self, *args: Any) -> Any:
         import re
 
-        from loomflow.memory._embedding_util import cosine, unpack_float32
+        from loomflow.embeddings._vectors import cosine, unpack_float32
 
         if args[0] == "FT.CREATE":
             return b"OK"
@@ -187,7 +187,8 @@ class _SearchableRedis:
 
 async def test_redis_recall_returns_stored_ids_once() -> None:
     from loomflow.core.types import Episode
-    from loomflow.memory import HashEmbedder, RedisMemory
+    from loomflow.embeddings import HashEmbedder
+    from loomflow.memory import RedisMemory
 
     memory = RedisMemory(_SearchableRedis(), embedder=HashEmbedder())
     ids = {
@@ -205,8 +206,8 @@ async def test_pgvector_filtered_and_large_k_searches_return_every_match() -> No
     if not dsn:
         pytest.skip("JEEVES_TEST_PG_DSN not set")
     pytest.importorskip("asyncpg")
+    from loomflow.embeddings import HashEmbedder
     from loomflow.loader.base import Chunk
-    from loomflow.memory import HashEmbedder
     from loomflow.vectorstore import InMemoryVectorStore
     from loomflow.vectorstore.postgres import PostgresVectorStore
 
@@ -288,7 +289,8 @@ async def test_seed_injection_keeps_cross_session_hits_and_ranks_facts_fairly() 
     from loomflow import Agent
     from loomflow.agent.api import Tuning
     from loomflow.core.types import Episode
-    from loomflow.memory import HashEmbedder, VectorMemory
+    from loomflow.embeddings import HashEmbedder
+    from loomflow.memory import VectorMemory
 
     embedder = HashEmbedder()
     memory = VectorMemory(embedder=embedder)
@@ -309,7 +311,7 @@ async def test_seed_injection_keeps_cross_session_hits_and_ranks_facts_fairly() 
     ]
     for fact in facts:
         await memory.facts.append(fact)
-    from loomflow.memory._injection import estimate_tokens
+    from loomflow.memory.injection import estimate_tokens
 
     episode = (await memory.recall(query, user_id="u", limit=4))[-1]
     assert "4711" in episode.output
@@ -331,7 +333,7 @@ async def test_seed_injection_keeps_cross_session_hits_and_ranks_facts_fairly() 
 
 
 def test_hybrid_alpha_extremes_drop_the_other_ranking() -> None:
-    from loomflow.memory._hybrid import hybrid_rank
+    from loomflow.memory.hybrid import hybrid_rank
 
     bm25 = [(0, 2.0)]
     vector = [(1, 0.9)]
@@ -344,9 +346,8 @@ async def test_chroma_time_range_and_fact_limits_and_cosine_space() -> None:
     from datetime import timedelta
 
     from loomflow.core.types import Episode
-    from loomflow.memory import HashEmbedder
-    from loomflow.memory.chroma import ChromaMemory
-    from loomflow.memory.chroma_facts import ChromaFactStore
+    from loomflow.embeddings import HashEmbedder
+    from loomflow.memory import ChromaFactStore, ChromaMemory
 
     memory = ChromaMemory.ephemeral(collection_name=f"ep_{uuid.uuid4().hex}", embedder=HashEmbedder())
     old = NOW - timedelta(days=30)
@@ -409,8 +410,8 @@ async def test_sqlite_forget_overwrites_the_deleted_bytes(tmp_path: Path, monkey
 
 async def test_chroma_supports_exists_and_not_like_the_other_stores() -> None:
     chromadb = pytest.importorskip("chromadb")
+    from loomflow.embeddings import HashEmbedder
     from loomflow.loader.base import Chunk
-    from loomflow.memory import HashEmbedder
     from loomflow.vectorstore import ChromaVectorStore, InMemoryVectorStore
 
     chunks = [Chunk("a doc", {"tag": "x"}), Chunk("b doc", {"tag": "y"}), Chunk("c doc", {"other": 1})]
@@ -435,7 +436,7 @@ def test_redis_knn_reply_decodes_in_resp3_shape() -> None:
     """redis-py 8 speaks RESP3 by default: FT.SEARCH comes back as a map,
     which the RESP2-only decoder read as "no hits" — vector recall from
     Redis returned nothing."""
-    from loomflow.memory.redis import _decode_ft_search_pairs
+    from loomflow.memory.backends.redis import _decode_ft_search_pairs
 
     attrs = {
         b"score": b"0.25",

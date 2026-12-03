@@ -24,6 +24,16 @@ from typing import Any
 import pytest
 
 from loomflow.core.types import Episode, Fact
+from loomflow.embeddings import HashEmbedder
+from loomflow.memory import (
+    Consolidator,
+    InMemoryMemory,
+    PostgresFactStore,
+    PostgresMemory,
+    RedisFactStore,
+    SqliteFactStore,
+    SqliteMemory,
+)
 from loomflow.memory._user_key import (
     ANON_USER_ID,
     decode_legacy_user_id,
@@ -31,16 +41,8 @@ from loomflow.memory._user_key import (
     encode_user_id,
     user_id_where_clause,
 )
-from loomflow.memory.consolidator import Consolidator
-from loomflow.memory.embedder import HashEmbedder
+from loomflow.memory.backends.redis import RedisMemory, _escape_tag
 from loomflow.memory.facts import InMemoryFactStore
-from loomflow.memory.inmemory import InMemoryMemory
-from loomflow.memory.postgres import PostgresMemory
-from loomflow.memory.postgres_facts import PostgresFactStore
-from loomflow.memory.redis import RedisMemory, _escape_tag
-from loomflow.memory.redis_facts import RedisFactStore
-from loomflow.memory.sqlite import SqliteMemory
-from loomflow.memory.sqlite_facts import SqliteFactStore
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
 
 pytestmark = pytest.mark.anyio
@@ -453,7 +455,7 @@ async def test_postgres_recall_scored_selects_and_returns_score() -> None:
 def test_hash_embedder_fallback_warns_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import loomflow.memory.embedder as embedder_mod
+    import loomflow.embeddings.resolver as embedder_mod
 
     monkeypatch.setattr(embedder_mod, "_HASH_FALLBACK_WARNED", False)
     with pytest.warns(UserWarning, match="HashEmbedder"):
@@ -467,7 +469,7 @@ def test_hash_embedder_fallback_warns_once(
 def test_no_warning_when_embedder_supplied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import loomflow.memory.embedder as embedder_mod
+    import loomflow.embeddings.resolver as embedder_mod
 
     monkeypatch.setattr(embedder_mod, "_HASH_FALLBACK_WARNED", False)
     with warnings.catch_warnings():

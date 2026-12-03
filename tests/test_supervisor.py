@@ -505,7 +505,7 @@ def test_delegate_tool_enumerates_worker_names_in_schema() -> None:
     names at the API boundary."""
     from loomflow.architecture.base import AgentSession
     from loomflow.architecture.supervisor import _make_delegate_tool
-    from loomflow.memory.inmemory import InMemoryMemory
+    from loomflow.memory import InMemoryMemory
 
     coder = _worker("c", "Python coder.")
     writer = _worker("w", "Markdown writer.")
@@ -547,7 +547,7 @@ def test_forward_message_tool_enumerates_worker_names_in_schema() -> None:
 def test_make_delegate_tool_returns_a_real_tool_instance() -> None:
     """Smoke-test the helper that builds the delegate tool."""
     from loomflow.architecture.supervisor import _make_delegate_tool
-    from loomflow.memory.inmemory import InMemoryMemory
+    from loomflow.memory import InMemoryMemory
 
     workers = {"x": _worker("x")}
     t = _make_delegate_tool(

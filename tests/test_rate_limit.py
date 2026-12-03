@@ -27,7 +27,7 @@ from loomflow.core.context import RunContext
 from loomflow.core.errors import RateLimitError, RateLimitExceeded
 from loomflow.governance.budget import NoBudget
 from loomflow.governance.rate_limit import RateLimiter, TokenBucketRateLimiter
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import InMemoryMemory
 from loomflow.model.echo import EchoModel
 from loomflow.observability.tracing import NoTelemetry
 from loomflow.runtime.inproc import InProcRuntime

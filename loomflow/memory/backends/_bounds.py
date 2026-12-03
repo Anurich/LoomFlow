@@ -18,7 +18,7 @@ from __future__ import annotations
 import heapq
 from typing import Any
 
-from ..core.types import Episode
+from ...core.types import Episode
 
 __all__ = [
     "DEFAULT_MAX_BLOCK_CHARS",

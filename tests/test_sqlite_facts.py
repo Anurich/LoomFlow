@@ -10,7 +10,7 @@ import pytest
 
 from loomflow import Fact
 from loomflow.memory import SqliteFactStore
-from loomflow.memory.sqlite_facts import _to_epoch
+from loomflow.memory.facts.sqlite import _to_epoch
 
 pytestmark = pytest.mark.anyio
 

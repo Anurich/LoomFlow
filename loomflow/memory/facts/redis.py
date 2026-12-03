@@ -29,13 +29,13 @@ from typing import Any
 
 import anyio
 
-from ..core.protocols import Embedder
-from ..core.types import Fact, _normalize_predicate
-from ._embedding_util import cosine as _cosine
-from ._embedding_util import pack_float32, unpack_float32
-from ._user_key import decode_legacy_user_id, encode_user_id
-from .embedder import HashEmbedder
-from .facts import plan_supersession
+from ...core.protocols import Embedder
+from ...core.types import Fact, _normalize_predicate
+from ...embeddings._vectors import cosine as _cosine
+from ...embeddings._vectors import pack_float32, unpack_float32
+from ...embeddings.hash import HashEmbedder
+from .._user_key import decode_legacy_user_id, encode_user_id
+from .base import plan_supersession
 
 DEFAULT_KEY_PREFIX = "jeeves:fact:"
 

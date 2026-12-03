@@ -38,7 +38,7 @@ from loomflow import (
     InMemoryMemory,
 )
 from loomflow.core.types import Message, Role, ToolCall
-from loomflow.memory.sqlite import SqliteMemory
+from loomflow.memory import SqliteMemory
 
 pytestmark = pytest.mark.anyio
 

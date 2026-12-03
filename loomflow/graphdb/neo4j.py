@@ -2,7 +2,7 @@
 
 :class:`Neo4jGraph` wraps one async Neo4j driver. It is the connection
 the other Neo4j backends share (:class:`~loomflow.vectorstore.neo4j.
-Neo4jVectorStore`, :class:`~loomflow.memory.neo4j_facts.Neo4jFactStore`,
+Neo4jVectorStore`, :class:`~loomflow.memory.facts.neo4j.Neo4jFactStore`,
 :class:`~loomflow.workflow.neo4j_checkpoint.Neo4jCheckpointer`) and it
 is useful on its own::
 

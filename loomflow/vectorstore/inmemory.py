@@ -29,18 +29,14 @@ from typing import Any
 import anyio
 
 from ..core.protocols import Embedder
+from ..embeddings._batching import embed_all
+from ..embeddings.mismatch import EmbedderMismatchError, embedder_identity
 from ..loader.base import Chunk
-from ._bm25 import BM25Index, fuse_weighted
+from ..ranking.bm25 import BM25Index
+from ..ranking.fusion import fuse_weighted
+from ..ranking.mmr import mmr_select
 from ._filter import evaluate_filter
-from ._mmr import mmr_select
-from ._util import (
-    dedupe_last,
-    embed_all,
-    embedder_identity,
-    resolve_ids,
-    validate_k,
-    validate_query_vector,
-)
+from ._util import dedupe_last, resolve_ids, validate_k, validate_query_vector
 from .base import SearchResult, _chunks_from_texts
 
 
@@ -142,7 +138,7 @@ class InMemoryVectorStore:
         expected = self._dimensions() or len(vectors[0])
         for vec in vectors:
             if len(vec) != expected:
-                raise ValueError(
+                raise EmbedderMismatchError(
                     f"embedder produced a {len(vec)}-dimensional vector "
                     f"but the store holds {expected}-dimensional vectors. "
                     "Use the embedder the store was built with, or "
@@ -382,7 +378,8 @@ class InMemoryVectorStore:
 
         ``embedder`` must be the one the store was saved with: a
         different dimension (or, when the file records it, a different
-        embedder name) raises :class:`ValueError` instead of returning
+        embedder name) raises :class:`EmbedderMismatchError` (a
+        ``ValueError``) instead of returning
         nonsense scores. Files written before the embedder was
         recorded are checked on dimension only.
         """
@@ -403,7 +400,7 @@ class InMemoryVectorStore:
             (dims is not None and saved_dims is not None and dims != saved_dims)
             or (name is not None and saved_name is not None and name != saved_name)
         ):
-            raise ValueError(
+            raise EmbedderMismatchError(
                 f"{path} was saved with embedder "
                 f"{saved_name or 'unknown'!r} ({saved_dims} dimensions) but "
                 f"is being loaded with {name or 'unknown'!r} "

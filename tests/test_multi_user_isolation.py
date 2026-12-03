@@ -28,8 +28,8 @@ from loomflow import (
     tool,
 )
 from loomflow.core.types import ToolCall
+from loomflow.memory import InMemoryMemory
 from loomflow.memory.facts import InMemoryFactStore
-from loomflow.memory.inmemory import InMemoryMemory
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
 
 pytestmark = pytest.mark.anyio

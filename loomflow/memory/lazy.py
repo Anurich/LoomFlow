@@ -45,8 +45,8 @@ from ..core.types import (
     MemoryProfile,
     Message,
 )
-from . import _extractions
-from ._hybrid import default_recall_scored
+from .extraction import _tracking as _extractions
+from .hybrid import default_recall_scored
 
 __all__ = ["LazyMemory"]
 

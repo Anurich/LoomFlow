@@ -17,9 +17,9 @@ from typing import Any
 
 import anyio
 
-from ..core._eviction import BoundedDict
-from ..core.protocols import Embedder
-from ..core.types import (
+from ...core._eviction import BoundedDict
+from ...core.protocols import Embedder
+from ...core.types import (
     Episode,
     EpisodeMatch,
     Fact,
@@ -29,21 +29,13 @@ from ..core.types import (
     Message,
     Role,
 )
-from ..vectorstore.chroma import get_or_create_cosine_collection
-from . import _extractions
-from ._bounds import (
-    DEFAULT_MAX_BLOCK_CHARS,
-    resolve_max_block_chars,
-    trim_block,
-    validate_limit,
-)
-from ._user_key import (
-    decode_legacy_user_id,
-    encode_user_id,
-    user_id_where_clause,
-)
-from .embedder import HashEmbedder, warn_hash_embedder_fallback
-from .facts import count_facts, delete_blocks, delete_facts
+from ...embeddings.hash import HashEmbedder
+from ...embeddings.resolver import warn_hash_embedder_fallback
+from ...vectorstore.chroma import get_or_create_cosine_collection
+from .._user_key import decode_legacy_user_id, encode_user_id, user_id_where_clause
+from ..extraction import _tracking as _extractions
+from ..facts.base import count_facts, delete_blocks, delete_facts
+from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, trim_block, validate_limit
 from .inmemory import _DEFAULT_MAX_USERS, _DEFAULT_USER_TTL_SECONDS
 
 DEFAULT_COLLECTION = "jeeves_episodes"
@@ -122,7 +114,7 @@ class ChromaMemory:
             max_block_chars=max_block_chars,
         )
         if with_facts:
-            from .chroma_facts import ChromaFactStore
+            from ..facts.chroma import ChromaFactStore
 
             instance.facts = ChromaFactStore(
                 client,
@@ -150,7 +142,7 @@ class ChromaMemory:
             max_block_chars=max_block_chars,
         )
         if with_facts:
-            from .chroma_facts import ChromaFactStore
+            from ..facts.chroma import ChromaFactStore
 
             instance.facts = ChromaFactStore(
                 client,
@@ -366,7 +358,7 @@ class ChromaMemory:
         ``1.0`` scores; a no-match query falls through to recency with
         ``0.0``.
         """
-        from ._hybrid import hybrid_rank_episodes
+        from ..hybrid import hybrid_rank_episodes
 
         validate_limit(limit)
         coll = await self._get_collection()

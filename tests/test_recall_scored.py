@@ -24,8 +24,7 @@ from loomflow import (
     EpisodeMatch,
     InMemoryMemory,
 )
-from loomflow.memory import VectorMemory, default_recall_scored
-from loomflow.memory.auto_extract import AutoExtractMemory
+from loomflow.memory import AutoExtractMemory, VectorMemory, default_recall_scored
 
 pytestmark = pytest.mark.anyio
 
@@ -235,7 +234,7 @@ async def test_vector_recall_scored_empty_query_neutral_scores() -> None:
 async def test_sqlite_recall_scored_populates_both_score_components(
     tmp_path: Any,
 ) -> None:
-    from loomflow.memory.sqlite import SqliteMemory
+    from loomflow.memory import SqliteMemory
 
     mem = SqliteMemory(str(tmp_path / "m.db"), with_facts=False)
     await mem.remember(
@@ -255,7 +254,7 @@ async def test_sqlite_recall_scored_populates_both_score_components(
 async def test_sqlite_recall_scored_ranks_lexical_match_first(
     tmp_path: Any,
 ) -> None:
-    from loomflow.memory.sqlite import SqliteMemory
+    from loomflow.memory import SqliteMemory
 
     mem = SqliteMemory(str(tmp_path / "m.db"), with_facts=False)
     await mem.remember(
@@ -282,7 +281,7 @@ async def test_sqlite_recall_scored_ranks_lexical_match_first(
 async def test_sqlite_recall_scored_empty_query_neutral_scores(
     tmp_path: Any,
 ) -> None:
-    from loomflow.memory.sqlite import SqliteMemory
+    from loomflow.memory import SqliteMemory
 
     mem = SqliteMemory(str(tmp_path / "m.db"), with_facts=False)
     await mem.remember(
@@ -299,7 +298,7 @@ async def test_sqlite_recall_scored_empty_query_neutral_scores(
 async def test_sqlite_recall_scored_respects_user_partition(
     tmp_path: Any,
 ) -> None:
-    from loomflow.memory.sqlite import SqliteMemory
+    from loomflow.memory import SqliteMemory
 
     mem = SqliteMemory(str(tmp_path / "m.db"), with_facts=False)
     await mem.remember(

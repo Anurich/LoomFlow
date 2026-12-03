@@ -168,7 +168,7 @@ class Tuning:
     When set, working blocks are pinned (counted, never dropped) and
     facts + episodes are ranked relevance x recency-decay and
     greedily packed into the remainder. See
-    :mod:`loomflow.memory._injection`."""
+    :mod:`loomflow.memory.injection`."""
     memory_decay_half_life_days: float | None = None
     """Half-life in days for the recency decay under
     ``memory_token_budget``. ``None`` (default) disables decay."""
@@ -618,8 +618,8 @@ class Agent:
         if auto_extract is None:
             auto_extract = _default_auto_extract_for(self._model)
         if auto_extract:
-            from ..memory.auto_extract import AutoExtractMemory
-            from ..memory.consolidator import Consolidator
+            from ..memory.extraction.auto_extract import AutoExtractMemory
+            from ..memory.extraction.consolidator import Consolidator
             consolidator = Consolidator(model=self._model)
             self._wrapped_memory: Memory = AutoExtractMemory(
                 self._memory,
@@ -2424,7 +2424,7 @@ class Agent:
         shutdown so pending extractions aren't lost. It doesn't close
         the memory backend you passed in, and the agent stays usable.
         """
-        from ..memory.auto_extract import AutoExtractMemory
+        from ..memory.extraction.auto_extract import AutoExtractMemory
         from ..studio import _state as studio_state
 
         remaining = 0

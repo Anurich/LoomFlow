@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from loomflow.core.errors import ConfigError, LoomError
+from loomflow.embeddings import HashEmbedder
 from loomflow.graphdb import (
     CypherError,
     CypherNotReadOnly,
@@ -39,7 +40,6 @@ from loomflow.graphdb._cypher import (
 )
 from loomflow.loader.base import Chunk
 from loomflow.memory import FactStore, Neo4jFactStore
-from loomflow.memory.embedder import HashEmbedder
 from loomflow.vectorstore import Neo4jVectorStore, VectorStore
 from loomflow.vectorstore._filter import FilterError, evaluate_filter
 from loomflow.vectorstore._neo4j_filter import (

@@ -71,6 +71,8 @@ import anyio
 
 from ..core.errors import ConfigError
 from ..core.protocols import Embedder
+from ..embeddings._batching import embed_all
+from ..embeddings.mismatch import EmbedderMismatchError, embedder_identity
 from ..graphdb._cypher import (
     CypherError,
     CypherTimeout,
@@ -82,9 +84,9 @@ from ..graphdb._cypher import (
 )
 from ..graphdb.neo4j import Neo4jGraph
 from ..loader.base import Chunk
-from ._bm25 import fuse_weighted
+from ..ranking.fusion import fuse_weighted
+from ..ranking.mmr import rerank_tail
 from ._filter import evaluate_filter
-from ._mmr import rerank_tail
 from ._neo4j_filter import (
     Untranslatable,
     flatten_metadata,
@@ -93,14 +95,7 @@ from ._neo4j_filter import (
     search_predicate,
     translate_filter,
 )
-from ._util import (
-    dedupe_last,
-    embed_all,
-    embedder_identity,
-    resolve_ids,
-    validate_k,
-    validate_query_vector,
-)
+from ._util import dedupe_last, resolve_ids, validate_k, validate_query_vector
 from .base import SearchResult, _chunks_from_texts
 
 logger = logging.getLogger(__name__)
@@ -539,7 +534,7 @@ class Neo4jVectorStore:
 
     def _check_dimension(self, actual: int) -> None:
         if self._dimension is not None and actual != self._dimension:
-            raise ValueError(
+            raise EmbedderMismatchError(
                 f"embedder produced {actual}-dimensional vectors but "
                 f"the store holds {self._dimension}-dimensional ones. Use an "
                 "embedder with that output size, or a new index for the new "

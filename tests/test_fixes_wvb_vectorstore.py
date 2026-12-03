@@ -22,10 +22,12 @@ from typing import Any
 
 import pytest
 
+from loomflow.embeddings import HashEmbedder
+from loomflow.embeddings._batching import embed_all
+from loomflow.embeddings._vectors import cosine
 from loomflow.loader.base import Chunk
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.vectorstore._mmr import mmr_select, rerank_tail
-from loomflow.vectorstore._util import cosine, embed_all, resolve_ids
+from loomflow.ranking.mmr import mmr_select, rerank_tail
+from loomflow.vectorstore._util import resolve_ids
 from loomflow.vectorstore.inmemory import InMemoryVectorStore
 
 pytestmark = pytest.mark.anyio
@@ -275,7 +277,7 @@ def test_resolve_ids_validates_length() -> None:
 
 
 def test_shared_cosine_is_single_source() -> None:
-    from loomflow.vectorstore import _mmr
+    from loomflow.ranking import mmr as _mmr
 
     assert _mmr._cosine is cosine
     assert cosine([1.0, 0.0], [2.0, 0.0]) == pytest.approx(1.0)

@@ -26,16 +26,12 @@ from typing import Any
 
 import anyio
 
-from ..core.protocols import Embedder
-from ..core.types import Fact, _normalize_predicate
-from ..vectorstore.chroma import get_or_create_cosine_collection
-from ._user_key import (
-    decode_legacy_user_id,
-    encode_user_id,
-    user_id_where_clause,
-)
-from .embedder import HashEmbedder
-from .facts import plan_supersession
+from ...core.protocols import Embedder
+from ...core.types import Fact, _normalize_predicate
+from ...embeddings.hash import HashEmbedder
+from ...vectorstore.chroma import get_or_create_cosine_collection
+from .._user_key import decode_legacy_user_id, encode_user_id, user_id_where_clause
+from .base import plan_supersession
 
 DEFAULT_FACTS_COLLECTION = "jeeves_facts"
 

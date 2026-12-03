@@ -20,9 +20,9 @@ from pathlib import Path
 import pytest
 
 from loomflow import Agent, ConfigError, Episode, Fact, InMemoryMemory, resolve_memory
+from loomflow.embeddings import HashEmbedder
+from loomflow.embeddings.resolver import _default_embedder
 from loomflow.memory import LazyMemory, SqliteMemory
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.resolver import _default_embedder
 
 pytestmark = pytest.mark.anyio
 

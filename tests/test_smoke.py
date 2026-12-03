@@ -5,7 +5,7 @@ import pytest
 from loomflow import Agent
 from loomflow.core.errors import ConfigError
 from loomflow.governance.budget import BudgetConfig, StandardBudget
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import InMemoryMemory
 from loomflow.model.echo import EchoModel
 from loomflow.runtime.inproc import InProcRuntime
 

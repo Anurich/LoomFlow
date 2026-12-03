@@ -24,7 +24,9 @@ Recognised dict keys:
 * ``namespace`` — partition / collection / key-prefix (consistent
   name across backends; each backend maps it to its native kwarg)
 * ``embedder`` — ``"openai"`` / ``"hash"`` / explicit
-  :class:`Embedder` instance. ``None`` triggers auto-pick (OpenAI
+  :class:`Embedder` instance (see
+  :func:`loomflow.embeddings.resolve_embedder`). ``None`` triggers
+  auto-pick (OpenAI
   if ``OPENAI_API_KEY`` set, else Hash — with a one-time warning,
   because the hash embedder is not semantic). A persistent store
   remembers the embedder it was first written with and refuses to
@@ -44,13 +46,12 @@ so the ``Agent.__init__`` call site stays synchronous.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from typing import Any
 
 from ..core.errors import ConfigError
 from ..core.protocols import Embedder, Memory
-from .embedder import HashEmbedder, warn_hash_embedder_fallback
+from ..embeddings.resolver import _default_embedder, resolve_embedder
 
 __all__ = ["resolve_memory"]
 
@@ -98,9 +99,9 @@ def _resolve_string(spec: str) -> Memory:
     if spec == "inmemory":
         return _build_inmemory()
     if spec == "sqlite":
-        return _build_sqlite(":memory:", embedder=_default_embedder("sqlite"))
+        return _build_sqlite(":memory:", embedder=_default_embedder(_used_by("sqlite")))
     if spec == "chroma":
-        return _build_chroma_ephemeral(embedder=_default_embedder("chroma"))
+        return _build_chroma_ephemeral(embedder=_default_embedder(_used_by("chroma")))
 
     # Schemes carrying a target.
     if spec.startswith("sqlite:") and not spec.startswith("sqlite://"):
@@ -108,15 +109,15 @@ def _resolve_string(spec: str) -> Memory:
         # a network URL. Trim the prefix and pass the rest as a path.
         path = spec[len("sqlite:"):]
         return _build_sqlite(
-            path or ":memory:", embedder=_default_embedder("sqlite")
+            path or ":memory:", embedder=_default_embedder(_used_by("sqlite"))
         )
     if spec.startswith("chroma:") and not spec.startswith("chroma://"):
         path = spec[len("chroma:"):]
-        return _build_chroma_local(path, embedder=_default_embedder("chroma"))
+        return _build_chroma_local(path, embedder=_default_embedder(_used_by("chroma")))
     if spec.startswith(("postgres://", "postgresql://")):
-        return _build_postgres_lazy(spec, embedder=_default_embedder("postgres"))
+        return _build_postgres_lazy(spec, embedder=_default_embedder(_used_by("postgres")))
     if spec.startswith(("redis://", "rediss://")):
-        return _build_redis_lazy(spec, embedder=_default_embedder("redis"))
+        return _build_redis_lazy(spec, embedder=_default_embedder(_used_by("redis")))
 
     raise ConfigError(
         f"memory= unrecognised string spec {spec!r}. Recognised:\n"
@@ -153,10 +154,10 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
         # No embedder involved (and so no hash-fallback warning); an
         # explicit one is still validated so a typo isn't ignored.
         if spec.get("embedder") is not None:
-            _resolve_embedder(spec.get("embedder"), backend=backend)
+            resolve_embedder(spec.get("embedder"), used_by=_used_by(backend))
         return _build_inmemory(with_facts=with_facts)
 
-    embedder = _resolve_embedder(spec.get("embedder"), backend=backend)
+    embedder = resolve_embedder(spec.get("embedder"), used_by=_used_by(backend))
 
     if backend == "sqlite":
         path = spec.get("path") or spec.get("url") or ":memory:"
@@ -194,10 +195,7 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
         table_prefix = spec.get("table_prefix") or ""
         schema = spec.get("schema")
         # Validate now: the connection itself only opens on first use.
-        from ..vectorstore._pgvector import (
-            validate_schema,
-            validate_table_prefix,
-        )
+        from ..vectorstore.pgvector import validate_schema, validate_table_prefix
 
         try:
             validate_table_prefix(table_prefix)
@@ -251,7 +249,7 @@ def _build_inmemory(*, with_facts: bool = True) -> Memory:
     """Default backend — dict-backed, ephemeral. ``with_facts`` is
     accepted for consistency with the dict resolver but the in-memory
     backend always provides a fact store regardless (it's free)."""
-    from .inmemory import InMemoryMemory
+    from .backends.inmemory import InMemoryMemory
 
     _ = with_facts  # InMemoryMemory always carries InMemoryFactStore
     return InMemoryMemory()
@@ -260,7 +258,7 @@ def _build_inmemory(*, with_facts: bool = True) -> Memory:
 def _build_sqlite(
     path: str, *, embedder: Embedder, with_facts: bool = True
 ) -> Memory:
-    from .sqlite import SqliteMemory
+    from .backends.sqlite import SqliteMemory
 
     return SqliteMemory(path, embedder=embedder, with_facts=with_facts)
 
@@ -271,7 +269,7 @@ def _build_chroma_ephemeral(
     with_facts: bool = True,
     collection_name: str = "jeeves_episodes",
 ) -> Memory:
-    from .chroma import ChromaMemory
+    from .backends.chroma import ChromaMemory
 
     return ChromaMemory.ephemeral(
         embedder=embedder,
@@ -287,7 +285,7 @@ def _build_chroma_local(
     with_facts: bool = True,
     collection_name: str = "jeeves_episodes",
 ) -> Memory:
-    from .chroma import ChromaMemory
+    from .backends.chroma import ChromaMemory
 
     return ChromaMemory.local(
         persist_directory=path,
@@ -310,8 +308,8 @@ def _build_postgres_lazy(
     :class:`LazyMemory` so the sync :class:`Agent` constructor
     doesn't have to ``await``. Connection opens on first call into
     the resolved memory."""
+    from .backends.postgres import PostgresMemory
     from .lazy import LazyMemory
-    from .postgres import PostgresMemory
 
     async def _build() -> Memory:
         result: Memory = await PostgresMemory.connect(
@@ -337,8 +335,8 @@ def _build_redis_lazy(
     use_vector_index: bool = True,
     with_facts: bool = True,
 ) -> Memory:
+    from .backends.redis import RedisMemory
     from .lazy import LazyMemory
-    from .redis import RedisMemory
 
     async def _build() -> Memory:
         result: Memory = await RedisMemory.connect(
@@ -353,91 +351,6 @@ def _build_redis_lazy(
     return LazyMemory(_build, description=url)
 
 
-# ---------------------------------------------------------------------------
-# Embedder auto-pick
-# ---------------------------------------------------------------------------
-
-
-def _resolve_embedder(spec: Any, *, backend: str | None = None) -> Embedder:
-    """Convert a string / instance / None into a concrete
-    :class:`Embedder`.
-
-    Strings:
-
-    * ``"hash"`` — :class:`HashEmbedder` (zero-key, deterministic)
-    * ``"openai"`` / ``"openai-small"`` —
-      :class:`OpenAIEmbedder` with ``text-embedding-3-small``
-    * ``"openai-large"`` —
-      :class:`OpenAIEmbedder` with ``text-embedding-3-large``
-    * ``"voyage"`` — :class:`VoyageEmbedder`
-    * ``"cohere"`` — :class:`CohereEmbedder`
-
-    ``None`` → :func:`_default_embedder` auto-picks based on what
-    API keys are present in the environment.
-    """
-    if spec is None:
-        return _default_embedder(backend)
-    if isinstance(spec, str):
-        s = spec.lower()
-        if s == "hash":
-            return HashEmbedder()
-        if s in ("openai", "openai-small"):
-            from .embedder import OpenAIEmbedder
-            return OpenAIEmbedder("text-embedding-3-small")
-        if s == "openai-large":
-            from .embedder import OpenAIEmbedder
-            return OpenAIEmbedder("text-embedding-3-large")
-        if s == "voyage":
-            from .embedder import VoyageEmbedder
-            return VoyageEmbedder()
-        if s == "cohere":
-            from .embedder import CohereEmbedder
-            return CohereEmbedder()
-        raise ConfigError(
-            f"memory= embedder spec {spec!r} not recognised. Use one of: "
-            "'hash', 'openai', 'openai-large', 'voyage', 'cohere', or "
-            "pass an Embedder instance."
-        )
-    # Duck-typed: anything with ``embed``/``embed_batch`` is fine.
-    return spec  # type: ignore[no-any-return]
-
-
-def _default_embedder(backend: str | None = None) -> Embedder:
-    """Pick a sensible embedder based on the environment.
-
-    Resolution order:
-
-    1. ``LOOMFLOW_EMBEDDER`` env var, if set — an explicit global
-       override (same string forms as the ``embedder=`` spec:
-       ``"hash"`` / ``"openai"`` / ``"openai-large"`` / ``"voyage"``
-       / ``"cohere"``). Lets a deployment that drives a *non-OpenAI*
-       chat model (Claude, Gemini, local) force ``"hash"`` so memory
-       recall never makes a cross-provider OpenAI embeddings call —
-       the footgun that otherwise surfaces as an OpenAI 429 during
-       fact recall on an OpenAI-keyed-but-Claude-driven run.
-    2. Otherwise OpenAI when ``OPENAI_API_KEY`` is set (production-
-       quality semantic search).
-    3. Otherwise :class:`HashEmbedder` (deterministic, zero-key —
-       fine for dev / tests, not for production retrieval quality).
-       This silent default is announced with a one-time
-       ``UserWarning``; choosing ``"hash"`` explicitly (step 1 or
-       ``embedder="hash"``) is not.
-    """
-    override = os.environ.get("LOOMFLOW_EMBEDDER")
-    if override:
-        # Reuse the string resolver so the env var accepts every form
-        # ``embedder=`` does, and errors identically on a typo.
-        return _resolve_embedder(override.strip().lower())
-
-    if os.environ.get("OPENAI_API_KEY"):
-        try:
-            from .embedder import OpenAIEmbedder
-            return OpenAIEmbedder("text-embedding-3-small")
-        except ImportError:
-            pass
-    warn_hash_embedder_fallback(
-        f"memory={backend or 'memory'!r} (no embedder configured, "
-        "no OPENAI_API_KEY)",
-        stacklevel=5,
-    )
-    return HashEmbedder()
+def _used_by(backend: str) -> str:
+    """How the hash-fallback warning names a ``memory=`` backend."""
+    return f"memory={backend!r}"

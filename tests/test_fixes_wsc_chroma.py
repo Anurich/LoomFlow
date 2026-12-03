@@ -14,10 +14,12 @@ import uuid  # noqa: E402
 from datetime import UTC, datetime  # noqa: E402
 
 from loomflow.core.types import Episode, Fact  # noqa: E402
+from loomflow.embeddings import HashEmbedder  # noqa: E402
+from loomflow.memory import (
+    ChromaFactStore,  # noqa: E402
+    ChromaMemory,  # noqa: E402
+)
 from loomflow.memory._user_key import ANON_USER_ID  # noqa: E402
-from loomflow.memory.chroma import ChromaMemory  # noqa: E402
-from loomflow.memory.chroma_facts import ChromaFactStore  # noqa: E402
-from loomflow.memory.embedder import HashEmbedder  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 

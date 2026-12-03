@@ -232,8 +232,8 @@ def _ensure_pdf(domain: Domain) -> Path:
 # --------------------------------------------------------------------
 
 from loomflow import Agent, tool  # noqa: E402
+from loomflow.embeddings import OpenAIEmbedder  # noqa: E402
 from loomflow.loader import RecursiveChunker, load  # noqa: E402
-from loomflow.memory.embedder import OpenAIEmbedder  # noqa: E402
 from loomflow.team import Team  # noqa: E402
 from loomflow.vectorstore import ChromaVectorStore  # noqa: E402
 

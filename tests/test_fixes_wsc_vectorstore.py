@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from loomflow.memory.embedder import HashEmbedder
+from loomflow.embeddings import HashEmbedder
 from loomflow.vectorstore._filter import FilterError
 from loomflow.vectorstore.postgres import _build_where_sql
 

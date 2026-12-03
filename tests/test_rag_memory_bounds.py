@@ -19,23 +19,24 @@ import pytest
 
 from loomflow.core.errors import ConfigError
 from loomflow.core.types import Episode
+from loomflow.embeddings import (
+    CohereEmbedder,
+    EmbedderMismatchError,
+    HashEmbedder,
+    OpenAIEmbedder,
+    VoyageEmbedder,
+)
+from loomflow.embeddings import resolver as embedder_mod
+from loomflow.embeddings._batching import split_batches
+from loomflow.embeddings._vectors import cosine
 from loomflow.memory import (
     InMemoryMemory,
+    PostgresFactStore,
     PostgresMemory,
     SqliteMemory,
     VectorMemory,
 )
-from loomflow.memory import embedder as embedder_mod
-from loomflow.memory._bounds import DEFAULT_MAX_BLOCK_CHARS, EpisodeIndex
-from loomflow.memory._embedding_util import EmbedderMismatchError, cosine
-from loomflow.memory.embedder import (
-    CohereEmbedder,
-    HashEmbedder,
-    OpenAIEmbedder,
-    VoyageEmbedder,
-    split_batches,
-)
-from loomflow.memory.postgres_facts import PostgresFactStore
+from loomflow.memory.backends._bounds import DEFAULT_MAX_BLOCK_CHARS, EpisodeIndex
 from loomflow.memory.resolver import resolve_memory
 
 pytestmark = pytest.mark.anyio
@@ -514,7 +515,7 @@ async def test_chroma_recall_recent_fetches_embeddings_for_winners_only() -> Non
     pytest.importorskip("chromadb")
     import uuid
 
-    from loomflow.memory.chroma import ChromaMemory
+    from loomflow.memory import ChromaMemory
 
     memory = ChromaMemory.ephemeral(
         embedder=HashEmbedder(8), collection_name=f"rag_{uuid.uuid4().hex}"

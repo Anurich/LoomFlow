@@ -26,6 +26,7 @@ import pytest
 from loomflow import Agent, InMemoryMemory, Mode, ScriptedModel, ScriptedTurn, StandardPermissions
 from loomflow.core.errors import ConfigError
 from loomflow.core.types import Fact, ToolCall
+from loomflow.embeddings import HashEmbedder
 from loomflow.graphdb import (
     CypherError,
     CypherNotReadOnly,
@@ -39,7 +40,6 @@ from loomflow.graphdb import (
 )
 from loomflow.loader.base import Chunk
 from loomflow.memory import InMemoryFactStore, Neo4jFactStore, recall_graph
-from loomflow.memory.embedder import HashEmbedder
 from loomflow.memory.graph import FactGraph
 from loomflow.vectorstore import InMemoryVectorStore, Neo4jVectorStore, VectorStore
 from loomflow.vectorstore._filter import FilterError

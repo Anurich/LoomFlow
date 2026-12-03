@@ -30,13 +30,9 @@ import pytest
 
 from loomflow.core.errors import ConfigError
 from loomflow.core.types import Episode, Fact
-from loomflow.memory.embedder import HashEmbedder
-from loomflow.memory.postgres import PostgresMemory
-from loomflow.memory.postgres_facts import PostgresFactStore
-from loomflow.vectorstore._pgvector import (
-    ensure_vector_extension,
-    register_vector_codec,
-)
+from loomflow.embeddings import HashEmbedder
+from loomflow.memory import PostgresFactStore, PostgresMemory
+from loomflow.vectorstore.pgvector import ensure_vector_extension, register_vector_codec
 
 pytestmark = pytest.mark.anyio
 

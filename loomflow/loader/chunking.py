@@ -72,6 +72,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from ..embeddings._vectors import cosine as _cosine
 from .base import Chunk, Document
 
 # ---------------------------------------------------------------------------
@@ -1359,12 +1360,6 @@ class SemanticChunker:
             "SemanticChunker.split() can't run inside an event loop; "
             "use `await chunker.asplit(text)`"
         )
-
-
-def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm = (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
-    return dot / norm if norm else 0.0
 
 
 # ---------------------------------------------------------------------------

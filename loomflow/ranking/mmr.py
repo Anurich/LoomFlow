@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from typing import TypeVar
 
-from ._util import cosine as _cosine
+from ..embeddings._vectors import cosine as _cosine
 
 _T = TypeVar("_T")
 

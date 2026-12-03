@@ -21,13 +21,14 @@ import pytest
 
 from loomflow import HashEmbedder
 from loomflow.loader.base import Chunk
+from loomflow.ranking.bm25 import BM25Index
+from loomflow.ranking.fusion import reciprocal_rank_fusion
+from loomflow.ranking.mmr import mmr_select
 from loomflow.vectorstore import InMemoryVectorStore, SearchResult
-from loomflow.vectorstore._bm25 import BM25Index, reciprocal_rank_fusion
 from loomflow.vectorstore._filter import (
     FilterError,
     evaluate_filter,
 )
-from loomflow.vectorstore._mmr import mmr_select
 from loomflow.vectorstore.base import VectorStore, matches_filter
 
 # ---------------------------------------------------------------------------
@@ -1272,7 +1273,7 @@ def test_postgres_invalid_fts_language_raises() -> None:
 
 
 def test_fuse_weighted_alpha_extremes() -> None:
-    from loomflow.vectorstore._bm25 import fuse_weighted
+    from loomflow.ranking.fusion import fuse_weighted
 
     v = [("v1", 0.9), ("both", 0.8)]
     lx = [("both", 5.0), ("l1", 4.0)]

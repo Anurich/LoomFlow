@@ -40,7 +40,7 @@ from loomflow.architecture.supervisor import (
 )
 from loomflow.core.context import RunContext, set_run_context
 from loomflow.core.types import ToolCall
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import InMemoryMemory
 from loomflow.team import Team
 
 pytestmark = pytest.mark.anyio

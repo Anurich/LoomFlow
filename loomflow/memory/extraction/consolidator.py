@@ -18,9 +18,9 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from ..core.protocols import Model
-from ..core.types import Episode, Fact, Message, Role
-from .facts import FactStore
+from ...core.protocols import Model
+from ...core.types import Episode, Fact, Message, Role
+from ..facts.base import FactStore
 
 DEFAULT_SYSTEM_PROMPT = """\
 You extract semantic facts from conversation episodes.

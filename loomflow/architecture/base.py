@@ -455,7 +455,7 @@ class Dependencies:
     injected first (pinned: counted against the budget but never
     dropped) and facts + episodes are ranked
     ``relevance x recency-decay`` and greedily packed into the
-    remainder — see :mod:`loomflow.memory._injection`."""
+    remainder — see :mod:`loomflow.memory.injection`."""
 
     memory_decay_half_life: float | None = None
     """Half-life in DAYS for the recency decay applied to memory

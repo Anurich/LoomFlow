@@ -35,7 +35,7 @@ from loomflow.agent.worker_registry import (
     resolve_persistent_session,
 )
 from loomflow.architecture.router import RouterRoute
-from loomflow.memory.inmemory import InMemoryMemory
+from loomflow.memory import InMemoryMemory
 from loomflow.team import Team
 from loomflow.tools.send_message import make_send_message_tool
 

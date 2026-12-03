@@ -19,11 +19,11 @@ from typing import Any
 import anyio
 import pytest
 
+from loomflow.embeddings import HashEmbedder
+from loomflow.embeddings._batching import embed_all
 from loomflow.loader.base import Chunk
-from loomflow.memory.embedder import HashEmbedder
 from loomflow.vectorstore import InMemoryVectorStore, PostgresVectorStore
 from loomflow.vectorstore._filter import evaluate_filter
-from loomflow.vectorstore._util import embed_all
 from loomflow.vectorstore.postgres import _build_where_sql
 
 pytestmark = pytest.mark.anyio
