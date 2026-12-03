@@ -7,7 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.26.0] — 2026-12-03
+
+Agents that are safe to run unattended: idempotency keys, approvals
+that survive a restart, and a scheduler. Embedders move to their own
+package, `loomflow.embeddings`; the old import paths keep working.
 
 ### Added
 
@@ -163,6 +167,7 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   `EmbedderMismatchError` on `loomflow.memory`. They will be removed
   in a future release. Type checkers don't see the old module paths:
   update those imports when mypy or Pyright reports them.
+  `from loomflow.memory import *` no longer brings in the embedders.
 - **Vector stores raise `EmbedderMismatchError`** (was a plain
   `ValueError`, which it subclasses) for vectors from another embedder:
   a query vector of the wrong size, an embedder whose output size
@@ -175,6 +180,12 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   stores share one tokenizer. Results are unchanged: 210 memory-recall
   and vector-search result lists compared exactly against 0.25's, and
   108,872 semantic chunks of 157 documents.
+- Internal modules moved without the old paths kept:
+  `loomflow.vectorstore._pgvector` is `loomflow.vectorstore.pgvector`,
+  `loomflow.vectorstore._bm25` / `_mmr` are in `loomflow.ranking`, and
+  `loomflow.memory._hybrid` / `_injection` are `loomflow.memory.hybrid`
+  / `injection`. Code that imported these private modules needs the
+  new path.
 
 ## [0.25.1] — 2026-12-02
 
