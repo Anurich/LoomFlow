@@ -372,6 +372,7 @@ async def test_resume_round_trip(agent: Agent) -> None:
         "usage",
         "interrupted",
         "interruption_reason",
+        "replayed",
     }
 
 

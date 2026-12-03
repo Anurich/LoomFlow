@@ -16,7 +16,13 @@ existing service::
 Routes:
 
 * ``POST /run``    — JSON ``{prompt, user_id?, session_id?, tone?}`` →
-  the :class:`~loomflow.RunResult` as JSON.
+  the :class:`~loomflow.RunResult` as JSON. An ``Idempotency-Key``
+  header makes it safe to retry (``agent.run(idempotency_key=...)``):
+  a repeat gets the first run's result with an
+  ``Idempotent-Replayed: true`` header, a repeat while that run is
+  still going gets 409 ``run_in_progress``, and the same key with a
+  different body gets 422 ``idempotency_key_mismatch``. ``/stream``
+  and ``/resume`` reject the header (400).
 * ``POST /stream`` — same body → ``text/event-stream`` of agent
   :class:`~loomflow.Event`\\ s (each frame's ``event:`` is the event
   kind, e.g. ``model_chunk`` or ``error``), terminated by an
@@ -82,6 +88,7 @@ from typing import Any, Protocol, cast
 import anyio
 
 from .. import __version__
+from ..core.errors import IdempotencyKeyMismatch, RunInProgress
 from ..core.ids import new_id
 from ..core.types import Event, EventKind, RunResult
 from .auth import AuthHook, Identity, authenticate, resolve_user_id, warn_if_open
@@ -97,7 +104,7 @@ Receive = Callable[[], Awaitable[ASGIMessage]]
 Send = Callable[[ASGIMessage], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-_Handler = Callable[[Receive, Send, "Identity | None"], Awaitable[None]]
+_Handler = Callable[[Scope, Receive, Send, "Identity | None"], Awaitable[None]]
 
 MAX_BODY_BYTES = 1024 * 1024
 """Request-body cap. Larger bodies get a 413 before any JSON parsing."""
@@ -184,6 +191,24 @@ def _opt_str(data: Mapping[str, Any], key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+_IDEMPOTENCY_HEADER = b"idempotency-key"
+_MAX_IDEMPOTENCY_KEY = 255
+
+
+def _idempotency_key(scope: Scope) -> tuple[bool, str | None]:
+    """``(True, key or None)`` from the ``Idempotency-Key`` header, or
+    ``(False, None)`` when the header is there but unusable (empty,
+    too long, or not printable ASCII)."""
+    for name, value in scope.get("headers") or ():
+        if bytes(name).lower() != _IDEMPOTENCY_HEADER:
+            continue
+        raw = bytes(value)
+        if not 0 < len(raw) <= _MAX_IDEMPOTENCY_KEY or not all(0x20 <= b < 0x7F for b in raw):
+            return False, None
+        return True, raw.decode("ascii")
+    return True, None
+
+
 def _result_payload(result: RunResult) -> dict[str, Any]:
     """Wire shape for a :class:`RunResult` (``model_dump``-style)."""
     return {
@@ -200,6 +225,7 @@ def _result_payload(result: RunResult) -> dict[str, Any]:
         },
         "interrupted": result.interrupted,
         "interruption_reason": result.interruption_reason,
+        "replayed": bool(getattr(result, "replayed", False)),
     }
 
 
@@ -391,24 +417,66 @@ def create_app(
         return prompt, user_id, _opt_str(data, "session_id"), _opt_str(data, "tone")
 
     async def _handle_run(
-        receive: Receive, send: Send, identity: Identity | None
+        scope: Scope, receive: Receive, send: Send, identity: Identity | None
     ) -> None:
+        ok, key = _idempotency_key(scope)
+        if not ok:
+            await _send_error(
+                send,
+                400,
+                "bad_request",
+                f"Idempotency-Key must be 1 to {_MAX_IDEMPOTENCY_KEY} printable ASCII characters",
+            )
+            return
         parsed = await _parse_run_request(receive, send, identity)
         if parsed is None:
             return
         prompt, user_id, session_id, tone = parsed
+        # Only pass the key when the client sent one, so a duck-typed
+        # agent without ``idempotency_key`` keeps working.
+        extra: dict[str, Any] = {} if key is None else {"idempotency_key": key}
         try:
             result = await agent.run(
-                prompt, user_id=user_id, session_id=session_id, response_tone=tone
+                prompt, user_id=user_id, session_id=session_id, response_tone=tone, **extra
             )
+        except RunInProgress as exc:
+            await _send_json(
+                send,
+                409,
+                {"error": "run_in_progress", "message": str(exc), "session_id": exc.session_id},
+            )
+            return
+        except IdempotencyKeyMismatch as exc:
+            await _send_error(send, 422, "idempotency_key_mismatch", str(exc))
+            return
         except Exception as exc:  # noqa: BLE001 — wire boundary: no tracebacks
             await _send_json(send, 500, _error_body(exc, debug=debug, where="POST /run"))
             return
-        await _send_json(send, 200, _result_payload(result))
+        replayed = bool(getattr(result, "replayed", False))
+        await _send_json(
+            send,
+            200,
+            _result_payload(result),
+            extra_headers=[(b"idempotent-replayed", b"true")] if replayed else None,
+        )
+
+    async def _reject_idempotency_key(scope: Scope, send: Send, route: str) -> bool:
+        """400 (and True) when ``route`` got an ``Idempotency-Key``: only
+        ``POST /run`` honours it, and ignoring it silently would let a
+        retried request run twice."""
+        ok, key = _idempotency_key(scope)
+        if ok and key is None:
+            return False
+        await _send_error(
+            send, 400, "bad_request", f"Idempotency-Key is only supported on POST /run, not {route}"
+        )
+        return True
 
     async def _handle_stream(
-        receive: Receive, send: Send, identity: Identity | None
+        scope: Scope, receive: Receive, send: Send, identity: Identity | None
     ) -> None:
+        if await _reject_idempotency_key(scope, send, "POST /stream"):
+            return
         parsed = await _parse_run_request(receive, send, identity)
         if parsed is None:
             return
@@ -495,8 +563,10 @@ def create_app(
             await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def _handle_resume(
-        receive: Receive, send: Send, identity: Identity | None
+        scope: Scope, receive: Receive, send: Send, identity: Identity | None
     ) -> None:
+        if await _reject_idempotency_key(scope, send, "POST /resume"):
+            return
         data = await _parse_json_object(receive, send)
         if data is None:
             return
@@ -521,7 +591,7 @@ def create_app(
         await _send_json(send, 200, _result_payload(result))
 
     async def _handle_health(
-        receive: Receive, send: Send, identity: Identity | None
+        scope: Scope, receive: Receive, send: Send, identity: Identity | None
     ) -> None:
         await _send_json(send, 200, {"status": "ok", "version": __version__})
 
@@ -582,7 +652,7 @@ def create_app(
                 )
                 return
         try:
-            await handler(receive, send, identity)
+            await handler(scope, receive, send, identity)
         except _ClientDisconnect:
             return  # client went away before we could respond
 
