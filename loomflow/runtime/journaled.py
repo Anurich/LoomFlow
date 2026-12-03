@@ -85,6 +85,7 @@ from ._signals import DEFAULT_MAX_PENDING, DEFAULT_PENDING_TTL_S, SessionTable, 
 from .journal import (
     Checkpoint,
     CheckpointMeta,
+    IdempotencyStore,
     InMemoryJournalStore,
     JournalStore,
     journal_scope,
@@ -305,6 +306,14 @@ class JournaledRuntime:
     @property
     def store(self) -> JournalStore:
         return self._store
+
+    @property
+    def idempotency_store(self) -> IdempotencyStore | None:
+        """Where ``Agent.run(idempotency_key=...)`` keeps its run keys:
+        the journal store, when it supports them (every built-in store
+        does). ``None`` for a custom store without them."""
+        store = self._store
+        return store if isinstance(store, IdempotencyStore) else None
 
     # ---- session lifecycle ----------------------------------------------
 

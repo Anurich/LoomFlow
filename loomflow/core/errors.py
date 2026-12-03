@@ -92,6 +92,43 @@ class CancelledByUser(LoomError):
     """A user-driven interruption (signal, timeout) ended the run."""
 
 
+class RunInProgress(LoomError):
+    """Another run with the same ``idempotency_key`` is still going.
+
+    Raised by :meth:`Agent.run` instead of starting a second run. Try
+    again once the first finishes: you then get its result back. Over
+    HTTP (``POST /run`` with an ``Idempotency-Key`` header) it is a
+    409. ``taken_over`` is True when this run had started but lost the
+    key to another process (its lease ran out, e.g. the process
+    stalled) and was stopped so the two don't run side by side.
+    """
+
+    def __init__(self, key: str, *, session_id: str, taken_over: bool = False) -> None:
+        if taken_over:
+            message = (
+                f"stopped: another process took over idempotency key {key!r} "
+                "after this run's lease ran out"
+            )
+        else:
+            message = f"a run with idempotency key {key!r} is still in progress"
+        super().__init__(message)
+        self.key = key
+        self.session_id = session_id
+        self.taken_over = taken_over
+
+
+class IdempotencyKeyMismatch(LoomError):
+    """The ``idempotency_key`` was already used for a different request
+    (another prompt or ``session_id``). Use a new key for a new request.
+    Over HTTP it is a 422."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            f"idempotency key {key!r} was already used with a different prompt or session_id"
+        )
+        self.key = key
+
+
 class RunTimeout(LoomError):
     """The run exceeded the wall-clock limit set via ``Agent(timeout=)``.
 

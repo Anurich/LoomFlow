@@ -197,6 +197,14 @@ class Tuning:
     the order emitted — for tools that share state or must not race.
     Calls to tools marked ``destructive`` always run alone and in
     order, whatever this is set to."""
+    idempotency_lease_s: float = 60.0
+    """How long, in seconds, a run started with
+    ``run(idempotency_key=...)`` holds its key without renewing it. The
+    run renews it every third of this while it goes; if its process
+    dies, another call with the key can take over once it runs out.
+    Shorter means faster takeover after a crash; it must stay well
+    above any pause the process could make (a long GC, a stalled
+    event loop), or a live run is taken over and stopped."""
 
 
 # The fields that moved from flat ``Agent(...)`` kwargs into ``Tuning``.
@@ -482,6 +490,12 @@ class Agent:
             )
         self._tool_timeout: float | None = tuning.tool_timeout
         self._parallel_tool_calls: bool = tuning.parallel_tool_calls
+        lease = tuning.idempotency_lease_s
+        if isinstance(lease, bool) or not isinstance(lease, int | float) or not lease > 0:
+            raise ValueError(
+                f"Tuning.idempotency_lease_s must be > 0 seconds, not {lease!r}"
+            )
+        self._idempotency_lease_s: float = float(lease)
 
         # Skills — packaged on-disk playbooks loaded on demand.
         # Build the registry first so frontmatter validation fires
@@ -1928,6 +1942,7 @@ class Agent:
         output_validation_retries: int = 1,
         response_tone: str | None = None,
         effort: str | None = None,
+        idempotency_key: str | None = None,
     ) -> RunResult:
         """Run the agent to completion and return its :class:`RunResult`.
 
@@ -1988,26 +2003,63 @@ class Agent:
         still fails after the retry budget, the run raises
         :class:`~loomflow.OutputValidationError`. Set retries to
         0 to fail fast.
+
+        ``idempotency_key`` makes the call safe to repeat: one run per
+        key (per ``user_id``). A later call with the same key returns
+        the first run's result (``result.replayed`` is True) without
+        running again; a call while that run is still going raises
+        :class:`~loomflow.RunInProgress`; the same key with another
+        prompt or ``session_id`` raises
+        :class:`~loomflow.IdempotencyKeyMismatch`. If the run fails,
+        or its process dies, the next call with the key continues it
+        under the same session, so on ``SqliteRuntime`` /
+        ``PostgresRuntime`` the steps that finished are not repeated.
+        Use a key that names the job, e.g.
+        ``f"invoice-reminders-{date.today()}"``. Keys are shared
+        between processes only through a durable runtime: the default
+        ``InProcRuntime`` keeps them in this process's memory.
         """
-        return await self._loop_guarded(
-            prompt,
-            emit=emit if emit is not None else _noop_emit,
-            user_id=user_id,
-            session_id=session_id,
-            metadata=metadata,
-            context=context,
-            extra_tools=extra_tools,
-            # Per-call schema wins; fall back to the agent's default
-            # so ``Agent(output_schema=Receipt)`` doesn't need to be
-            # repeated on every ``run()``.
-            output_schema=(
-                output_schema
-                if output_schema is not None
-                else self._default_output_schema
+        schema = output_schema if output_schema is not None else self._default_output_schema
+
+        async def _run(run_session_id: str | None) -> RunResult:
+            return await self._loop_guarded(
+                prompt,
+                emit=emit if emit is not None else _noop_emit,
+                user_id=user_id,
+                session_id=run_session_id,
+                metadata=metadata,
+                context=context,
+                extra_tools=extra_tools,
+                # Per-call schema wins; fall back to the agent's default
+                # so ``Agent(output_schema=Receipt)`` doesn't need to be
+                # repeated on every ``run()``.
+                output_schema=schema,
+                output_validation_retries=output_validation_retries,
+                response_tone=response_tone,
+                effort=effort if effort is not None else self._default_effort,
+            )
+
+        if idempotency_key is None:
+            return await _run(session_id)
+
+        from ._idempotency import check_key, run_once
+
+        check_key(idempotency_key)
+        if not isinstance(prompt, str):
+            raise TypeError(f"prompt must be a string, not {type(prompt).__name__}")
+        return await run_once(
+            runtime=self._runtime,
+            key=idempotency_key,
+            prompt=prompt,
+            user_id=user_id if user_id is not None else (
+                context.user_id if context is not None else None
             ),
-            output_validation_retries=output_validation_retries,
-            response_tone=response_tone,
-            effort=effort if effort is not None else self._default_effort,
+            session_id=session_id if session_id is not None else (
+                context.session_id if context is not None else None
+            ),
+            output_schema=schema,
+            lease_s=self._idempotency_lease_s,
+            run=_run,
         )
 
     def run_sync(
@@ -2024,6 +2076,7 @@ class Agent:
         output_validation_retries: int = 1,
         response_tone: str | None = None,
         effort: str | None = None,
+        idempotency_key: str | None = None,
     ) -> RunResult:
         """Blocking version of :meth:`run` for scripts and REPLs: no
         ``async`` / ``await`` / ``asyncio.run`` needed. Same arguments,
@@ -2065,6 +2118,7 @@ class Agent:
                 output_validation_retries=output_validation_retries,
                 response_tone=response_tone,
                 effort=effort,
+                idempotency_key=idempotency_key,
             )
 
         return anyio.run(_run)

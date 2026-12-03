@@ -12,8 +12,8 @@ Today's stores:
 * :class:`InMemoryJournalStore` — dict-backed; lost on process exit.
   Useful for tests and for runs where you want replay-within-a-run
   semantics but don't need durability across restarts.
-* :class:`SqliteJournalStore` — sqlite3 file with two tables; survives
-  process restarts. Sync sqlite3 calls dispatched through
+* :class:`SqliteJournalStore` — sqlite3 file; survives process
+  restarts. Sync sqlite3 calls dispatched through
   :func:`anyio.to_thread.run_sync` against one long-lived connection
   (WAL mode, ``busy_timeout=5000``) serialised by a thread lock.
 * :class:`PostgresJournalStore` — asyncpg-pool-backed; multi-host.
@@ -24,6 +24,14 @@ architecture cursor) written between turns so a crashed run can resume
 without replaying billed model calls. Checkpoints are stored via
 ``model_dump_json`` (never pickle) and retention is bounded per
 session by each store's ``max_checkpoints_per_session``.
+
+All stores also keep **run keys** (:class:`IdempotencyStore`): one row
+per ``Agent.run(idempotency_key=...)`` key, saying which session the
+key's run uses, whether it finished (and its result), and which
+process holds it for how long (a lease the holder renews while it
+runs). Claiming a key is atomic, also across processes sharing a
+SQLite file or a Postgres database, so two callers with one key never
+both start a run.
 
 All stores expose :meth:`~JournalStore.prune` so operators can purge
 completed sessions (by ``session_id``) or old entries (by ``before``
@@ -63,6 +71,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import anyio
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..core.errors import RuntimeJournalError
 from ..core.ids import new_id
 from ..core.types import Message, Usage
 from . import _codec
@@ -186,6 +195,100 @@ class CheckpointMeta:
     created_at: datetime
 
 
+RunClaimOutcome = Literal["started", "resumed", "finished", "in_progress", "mismatch"]
+
+
+@dataclass(frozen=True)
+class RunClaim:
+    """What :meth:`IdempotencyStore.claim_run` found for a key.
+
+    * ``"started"`` — the key was new; the caller now holds it and runs
+      under ``session_id`` (the one it passed in).
+    * ``"resumed"`` — an earlier run with this key failed or its holder
+      died (its lease ran out); the caller now holds the key and
+      continues that run's ``session_id``.
+    * ``"finished"`` — the key's run completed; ``result`` is the
+      stored result (JSON text). Nothing should run.
+    * ``"in_progress"`` — another caller holds the key and its lease is
+      still live.
+    * ``"mismatch"`` — the key was used for a different request
+      (another fingerprint).
+    """
+
+    outcome: RunClaimOutcome
+    session_id: str
+    result: str | None = None
+
+
+def _claim_outcome(
+    stored_fingerprint: str,
+    lease_until: float,
+    result: str | None,
+    fingerprint: str,
+    now: float,
+) -> RunClaimOutcome:
+    """The rule every store applies to an existing run-key row."""
+    if stored_fingerprint != fingerprint:
+        return "mismatch"
+    if result is not None:
+        return "finished"
+    if lease_until > now:
+        return "in_progress"
+    return "resumed"
+
+
+@runtime_checkable
+class IdempotencyStore(Protocol):
+    """Run keys behind ``Agent.run(idempotency_key=...)``.
+
+    ``key`` is already scoped to the user (see :func:`journal_scope`).
+    ``owner`` is a random token per attempt: only the current holder
+    can renew, finish or release a key, so a process that lost its
+    lease can't overwrite the run that took over. ``now`` is a Unix
+    timestamp (passed in so every check in one call uses one clock
+    reading).
+    """
+
+    async def claim_run(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        session_id: str,
+        owner: str,
+        lease_s: float,
+        now: float,
+    ) -> RunClaim:
+        """Atomically look the key up and, when it is new or free
+        (``"started"`` / ``"resumed"``), take it for ``lease_s``
+        seconds."""
+        ...
+
+    async def renew_run(self, key: str, *, owner: str, lease_s: float, now: float) -> bool:
+        """Extend the lease. False when ``owner`` no longer holds the key."""
+        ...
+
+    async def finish_run(self, key: str, *, owner: str, result: str, now: float) -> bool:
+        """Record the run's result. False when ``owner`` no longer
+        holds the key (nothing is written then)."""
+        ...
+
+    async def release_run(self, key: str, *, owner: str, now: float) -> None:
+        """Give the key up without a result (the run failed), so the
+        next claim resumes the run straight away."""
+        ...
+
+
+@dataclass
+class _RunKeyRow:
+    session_id: str
+    fingerprint: str
+    owner: str
+    lease_until: float
+    result: str | None
+    created_at: float
+
+
 @runtime_checkable
 class JournalStore(Protocol):
     """Storage surface for the durable runtime."""
@@ -236,6 +339,8 @@ class JournalStore(Protocol):
         datetimes are interpreted in local time, matching
         ``datetime.timestamp()``); ``session_id`` restricts the purge
         to one session. With no filters, the whole journal is purged.
+        Run keys (``idempotency_key`` records) are purged too, by
+        ``before`` only: a call with a ``session_id`` leaves them.
         """
         ...
 
@@ -266,6 +371,7 @@ class InMemoryJournalStore:
         self._streams: dict[tuple[str, str], list[Any]] = {}
         self._stream_times: dict[tuple[str, str], float] = {}
         self._checkpoints: dict[str, list[Checkpoint]] = {}
+        self._run_keys: dict[str, _RunKeyRow] = {}
         self._max_checkpoints = max_checkpoints_per_session
         self._lock = anyio.Lock()
 
@@ -378,6 +484,65 @@ class InMemoryJournalStore:
                     self._checkpoints[sid] = remaining
                 else:
                     del self._checkpoints[sid]
+            if session_id is None:
+                self._run_keys = {
+                    k: row
+                    for k, row in self._run_keys.items()
+                    if cutoff is not None and row.created_at >= cutoff
+                }
+
+    # ---- run keys (idempotency) ----------------------------------------------
+
+    async def claim_run(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        session_id: str,
+        owner: str,
+        lease_s: float,
+        now: float,
+    ) -> RunClaim:
+        async with self._lock:
+            row = self._run_keys.get(key)
+            if row is None:
+                self._run_keys[key] = _RunKeyRow(
+                    session_id=session_id,
+                    fingerprint=fingerprint,
+                    owner=owner,
+                    lease_until=now + lease_s,
+                    result=None,
+                    created_at=now,
+                )
+                return RunClaim("started", session_id)
+            outcome = _claim_outcome(row.fingerprint, row.lease_until, row.result, fingerprint, now)
+            if outcome == "resumed":
+                row.owner = owner
+                row.lease_until = now + lease_s
+            return RunClaim(outcome, row.session_id, row.result if outcome == "finished" else None)
+
+    async def renew_run(self, key: str, *, owner: str, lease_s: float, now: float) -> bool:
+        async with self._lock:
+            row = self._run_keys.get(key)
+            if row is None or row.owner != owner or row.result is not None:
+                return False
+            row.lease_until = now + lease_s
+            return True
+
+    async def finish_run(self, key: str, *, owner: str, result: str, now: float) -> bool:
+        async with self._lock:
+            row = self._run_keys.get(key)
+            if row is None or row.owner != owner or row.result is not None:
+                return False
+            row.result = result
+            row.lease_until = 0.0
+            return True
+
+    async def release_run(self, key: str, *, owner: str, now: float) -> None:
+        async with self._lock:
+            row = self._run_keys.get(key)
+            if row is not None and row.owner == owner and row.result is None:
+                row.lease_until = 0.0
 
     async def aclose(self) -> None:
         return None
@@ -431,6 +596,19 @@ CREATE INDEX IF NOT EXISTS checkpoints_session_created
     ON checkpoints (session_id, created_at DESC)
 """
 
+_RUN_KEY_DDL = """
+CREATE TABLE IF NOT EXISTS run_keys (
+    run_key     TEXT NOT NULL PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    lease_until REAL NOT NULL,
+    result      TEXT,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+)
+"""
+
 # Postgres-flavoured DDL for :class:`PostgresJournalStore` below.
 # ``BYTEA`` instead of ``BLOB``; ``DOUBLE PRECISION`` instead of ``REAL``.
 _PG_STEP_DDL = """
@@ -467,6 +645,23 @@ _PG_CHECKPOINT_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS checkpoints_session_created
     ON checkpoints (session_id, created_at DESC)
 """
+
+_PG_RUN_KEY_DDL = """
+CREATE TABLE IF NOT EXISTS run_keys (
+    run_key     TEXT NOT NULL PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    lease_until DOUBLE PRECISION NOT NULL,
+    result      TEXT,
+    created_at  DOUBLE PRECISION NOT NULL,
+    updated_at  DOUBLE PRECISION NOT NULL
+)
+"""
+
+# An UPDATE that only the key's current holder, before it has a
+# result, may apply. Shared by renew / finish / release.
+_RUN_KEY_HELD = "run_key = {k} AND owner = {o} AND result IS NULL"
 
 # Keep only the newest N checkpoints for a session. Placeholder style
 # differs per backend, so each store formats its own copy.
@@ -523,11 +718,103 @@ class SqliteJournalStore:
             self._conn.execute(_STREAM_DDL)
             self._conn.execute(_CHECKPOINT_DDL)
             self._conn.execute(_CHECKPOINT_INDEX_DDL)
+            self._conn.execute(_RUN_KEY_DDL)
             self._conn.commit()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    # ---- run keys (idempotency) ----------------------------------------------
+
+    async def claim_run(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        session_id: str,
+        owner: str,
+        lease_s: float,
+        now: float,
+    ) -> RunClaim:
+        return await anyio.to_thread.run_sync(
+            self._claim_run_sync, key, fingerprint, session_id, owner, lease_s, now
+        )
+
+    def _claim_run_sync(
+        self,
+        key: str,
+        fingerprint: str,
+        session_id: str,
+        owner: str,
+        lease_s: float,
+        now: float,
+    ) -> RunClaim:
+        with self._lock:
+            # BEGIN IMMEDIATE takes the database write lock up front, so
+            # a claim from another process on the same file waits
+            # (busy_timeout) instead of reading the same free row.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT session_id, fingerprint, lease_until, result "
+                    "FROM run_keys WHERE run_key = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO run_keys (run_key, session_id, fingerprint, owner, "
+                        "lease_until, result, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+                        (key, session_id, fingerprint, owner, now + lease_s, now, now),
+                    )
+                    claim = RunClaim("started", session_id)
+                else:
+                    outcome = _claim_outcome(row[1], row[2], row[3], fingerprint, now)
+                    if outcome == "resumed":
+                        self._conn.execute(
+                            "UPDATE run_keys SET owner = ?, lease_until = ?, updated_at = ? "
+                            "WHERE run_key = ?",
+                            (owner, now + lease_s, now, key),
+                        )
+                    claim = RunClaim(outcome, row[0], row[3] if outcome == "finished" else None)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return claim
+
+    def _update_held_sync(self, key: str, owner: str, set_sql: str, params: tuple[Any, ...]) -> bool:
+        where = _RUN_KEY_HELD.format(k="?", o="?")
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE run_keys SET {set_sql} WHERE {where}", (*params, key, owner)
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    async def renew_run(self, key: str, *, owner: str, lease_s: float, now: float) -> bool:
+        return await anyio.to_thread.run_sync(
+            self._update_held_sync,
+            key,
+            owner,
+            "lease_until = ?, updated_at = ?",
+            (now + lease_s, now),
+        )
+
+    async def finish_run(self, key: str, *, owner: str, result: str, now: float) -> bool:
+        return await anyio.to_thread.run_sync(
+            self._update_held_sync,
+            key,
+            owner,
+            "result = ?, lease_until = 0, updated_at = ?",
+            (result, now),
+        )
+
+    async def release_run(self, key: str, *, owner: str, now: float) -> None:
+        await anyio.to_thread.run_sync(
+            self._update_held_sync, key, owner, "lease_until = 0, updated_at = ?", (now,)
+        )
 
     # ---- step ops --------------------------------------------------------
 
@@ -739,6 +1026,8 @@ class SqliteJournalStore:
             self._conn.execute(f"DELETE FROM journal_steps{where}", params)
             self._conn.execute(f"DELETE FROM journal_streams{where}", params)
             self._conn.execute(f"DELETE FROM checkpoints{where}", params)
+            if session_id is None:
+                self._conn.execute(f"DELETE FROM run_keys{where}", params)
             self._conn.commit()
 
     # ---- lifecycle -------------------------------------------------------
@@ -835,12 +1124,94 @@ class PostgresJournalStore:
             _PG_STREAM_DDL.strip(),
             _PG_CHECKPOINT_DDL.strip(),
             _PG_CHECKPOINT_INDEX_DDL.strip(),
+            _PG_RUN_KEY_DDL.strip(),
         ]
 
     async def init_schema(self) -> None:
         async with self._pool.acquire() as conn:
             for stmt in self.schema_sql():
                 await conn.execute(stmt)
+
+    # ---- run keys (idempotency) ----------------------------------------------
+
+    async def claim_run(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        session_id: str,
+        owner: str,
+        lease_s: float,
+        now: float,
+    ) -> RunClaim:
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Two tries: a row deleted (pruned) between the conflicting
+            # INSERT and the SELECT is simply inserted on the second.
+            for _ in range(2):
+                inserted = await conn.fetchval(
+                    "INSERT INTO run_keys (run_key, session_id, fingerprint, owner, "
+                    "lease_until, result, created_at, updated_at) "
+                    "VALUES ($1, $2, $3, $4, $5, NULL, $6, $6) "
+                    "ON CONFLICT (run_key) DO NOTHING RETURNING run_key",
+                    key,
+                    session_id,
+                    fingerprint,
+                    owner,
+                    now + lease_s,
+                    now,
+                )
+                if inserted is not None:
+                    return RunClaim("started", session_id)
+                # FOR UPDATE: a concurrent claim on this key waits here
+                # until this transaction commits, then sees its result.
+                row = await conn.fetchrow(
+                    "SELECT session_id, fingerprint, lease_until, result "
+                    "FROM run_keys WHERE run_key = $1 FOR UPDATE",
+                    key,
+                )
+                if row is None:
+                    continue
+                outcome = _claim_outcome(
+                    row["fingerprint"], row["lease_until"], row["result"], fingerprint, now
+                )
+                if outcome == "resumed":
+                    await conn.execute(
+                        "UPDATE run_keys SET owner = $2, lease_until = $3, updated_at = $4 "
+                        "WHERE run_key = $1",
+                        key,
+                        owner,
+                        now + lease_s,
+                        now,
+                    )
+                return RunClaim(
+                    outcome,
+                    row["session_id"],
+                    row["result"] if outcome == "finished" else None,
+                )
+        raise RuntimeJournalError(f"could not claim run key {key!r}: it kept disappearing")
+
+    async def _update_held(self, key: str, owner: str, set_sql: str, *params: Any) -> bool:
+        n = len(params)
+        where = _RUN_KEY_HELD.format(k=f"${n + 1}", o=f"${n + 2}")
+        async with self._pool.acquire() as conn:
+            status = await conn.execute(
+                f"UPDATE run_keys SET {set_sql} WHERE {where}", *params, key, owner
+            )
+        # asyncpg returns the command tag, e.g. "UPDATE 1".
+        return str(status).rsplit(" ", 1)[-1] == "1"
+
+    async def renew_run(self, key: str, *, owner: str, lease_s: float, now: float) -> bool:
+        return await self._update_held(
+            key, owner, "lease_until = $1, updated_at = $2", now + lease_s, now
+        )
+
+    async def finish_run(self, key: str, *, owner: str, result: str, now: float) -> bool:
+        return await self._update_held(
+            key, owner, "result = $1, lease_until = 0, updated_at = $2", result, now
+        )
+
+    async def release_run(self, key: str, *, owner: str, now: float) -> None:
+        await self._update_held(key, owner, "lease_until = 0, updated_at = $1", now)
 
     # ---- step ops --------------------------------------------------------
 
@@ -1015,3 +1386,5 @@ class PostgresJournalStore:
                 f"DELETE FROM journal_streams{where}", *params
             )
             await conn.execute(f"DELETE FROM checkpoints{where}", *params)
+            if session_id is None:
+                await conn.execute(f"DELETE FROM run_keys{where}", *params)

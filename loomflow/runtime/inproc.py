@@ -14,6 +14,8 @@ runtime behaves like the durable ones within a single process:
 * **Checkpoints** — ``put_checkpoint`` / ``get_checkpoint`` /
   ``get_latest_checkpoint`` / ``list_checkpoints`` backed by an
   in-memory store, enabling resume-within-process. Lost on exit.
+* **Run keys** — ``Agent.run(idempotency_key=...)`` works within the
+  process (see :attr:`InProcRuntime.idempotency_store`).
 """
 
 from __future__ import annotations
@@ -60,11 +62,20 @@ class InProcRuntime:
             max_pending=max_pending_signal_sessions,
             pending_ttl_s=pending_signal_ttl_s,
         )
-        # Reuse the in-memory journal store purely for its checkpoint
-        # shelf — step journaling stays disabled (steps run directly).
+        # Reuse the in-memory journal store for its checkpoint shelf and
+        # its run keys — step journaling stays disabled (steps run
+        # directly).
         self._checkpoints = InMemoryJournalStore(
             max_checkpoints_per_session=max_checkpoints_per_session
         )
+
+    @property
+    def idempotency_store(self) -> InMemoryJournalStore:
+        """Run keys for ``Agent.run(idempotency_key=...)``, in this
+        process's memory: they don't reach other processes and are lost
+        on exit. Use ``SqliteRuntime`` (processes on one machine) or
+        ``PostgresRuntime`` (several machines) to share them."""
+        return self._checkpoints
 
     async def step(
         self,

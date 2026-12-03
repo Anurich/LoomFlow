@@ -7,6 +7,46 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **Idempotency keys: a run that is safe to repeat.**
+  `agent.run(prompt, idempotency_key="reminders-2026-12-03")` runs
+  once per key (per `user_id`). Meant for jobs started by cron, a
+  queue or a retrying client, where the same request can arrive more
+  than once:
+  - A repeat returns the first run's result without running again
+    (`result.replayed` is True).
+  - A repeat while that run is still going raises `RunInProgress`.
+  - The same key with a different prompt or `session_id` raises
+    `IdempotencyKeyMismatch`.
+  - If the run fails, or its process dies, the next call with the key
+    continues it under the same session. On `SqliteRuntime` or
+    `PostgresRuntime` the steps that finished replay from the journal,
+    so a tool that already ran (an email already sent) doesn't run
+    again.
+
+  The key's run holds it with a lease it renews while it runs
+  (`Tuning(idempotency_lease_s=60)`); another process takes over
+  only after the lease runs out, and a run that loses its key is
+  stopped. Keys are claimed atomically: in this process's memory on
+  the default `InProcRuntime`, across processes on one machine with
+  `SqliteRuntime`, and across machines with `PostgresRuntime` (a new
+  `run_keys` table; `init_schema()` creates it). `run_sync` takes the
+  key too.
+- **`POST /run` accepts an `Idempotency-Key` header** with the same
+  rules: a repeat gets the saved result and an
+  `Idempotent-Replayed: true` header, a repeat while the run goes gets
+  409 `run_in_progress`, a different body with the key gets 422
+  `idempotency_key_mismatch`. `/stream` and `/resume` reject the
+  header (400). Responses from `/run` and `/resume` gain a `replayed`
+  field.
+- `loomflow.runtime.IdempotencyStore` and `RunClaim`: the store
+  interface behind it, implemented by the in-memory, SQLite and
+  Postgres journal stores. `JournalStore.prune(before=...)` also
+  removes old run keys.
+
 ## [0.25.1] — 2026-12-02
 
 Fixes for bugs found while checking every docs page against the code.

@@ -15,10 +15,12 @@ from .inproc import InProcRuntime, InProcSession
 from .journal import (
     Checkpoint,
     CheckpointMeta,
+    IdempotencyStore,
     InMemoryJournalStore,
     JournalEntry,
     JournalStore,
     PostgresJournalStore,
+    RunClaim,
     SqliteJournalStore,
     journal_scope,
 )
@@ -30,6 +32,7 @@ from .sqlite import SqliteRuntime
 __all__ = [
     "Checkpoint",
     "CheckpointMeta",
+    "IdempotencyStore",
     "InMemoryJournalStore",
     "InProcRuntime",
     "InProcSession",
@@ -39,6 +42,7 @@ __all__ = [
     "JournaledSession",
     "PostgresJournalStore",
     "PostgresRuntime",
+    "RunClaim",
     "SqliteJournalStore",
     "SqliteRuntime",
     "journal_scope",

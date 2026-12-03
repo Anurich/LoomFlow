@@ -862,6 +862,12 @@ class RunResult(BaseModel):
     Empty when no workspace is wired, when nothing was read, or
     when ``living_plan`` / workspace tooling is disabled."""
 
+    replayed: bool = False
+    """True when ``Agent.run(idempotency_key=...)`` found that key's run
+    already finished and returned that run's saved result instead of
+    running again. Everything else on the result (``run_id``, usage,
+    timestamps) is from that earlier run."""
+
     @property
     def value(self) -> Any:
         """Smart accessor: ``parsed`` when set, else ``output``.
