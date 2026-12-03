@@ -67,6 +67,12 @@ class PostgresRuntime(JournaledRuntime):
         instance._pg_store = store
         return instance
 
+    @property
+    def pool(self) -> Any:
+        """The asyncpg pool, for other stores on the same database
+        (``loomflow.schedule.Scheduler`` keeps its jobs here)."""
+        return self._pg_store._pool
+
     async def init_schema(self) -> None:
         """Create the journal tables if they don't already exist."""
         await self._pg_store.init_schema()

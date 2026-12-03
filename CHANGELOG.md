@@ -46,6 +46,98 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   interface behind it, implemented by the in-memory, SQLite and
   Postgres journal stores. `JournalStore.prune(before=...)` also
   removes old run keys.
+- **A plain agent can wait for a person's approval, even across a
+  restart.** With `approval_handler=pause_for_approval` (now exported
+  from `loomflow`), a tool call the permissions want approved stops
+  the run instead of being denied: `agent.run()` returns
+  `result.paused` with `result.requests` (`ApprovalRequest`: id, tool,
+  args). Hours later, from this process or another,
+  `agent.resume(session_id=..., answer="allow")` continues it. Answers
+  are the same as a workflow's: `True` / `False`, `"allow"`,
+  `"deny"`, `"remember_allow"`, `"remember_deny"`, an edit
+  `{"action": "edit", "edited_args": {...}}`, or `{request.id: answer}`
+  when several are open. On `SqliteRuntime` / `PostgresRuntime` the
+  resumed run replays what it did before the pause: the model doesn't
+  plan again and finished tools don't run again, so the call runs as
+  the person saw it. An answer only applies to the same tool with the
+  same arguments; anything else pauses again. A sub-agent's request
+  pauses the outer run. `agent.stream()` ends with a `paused` event.
+  With an idempotency key, the key isn't finished while the run
+  waits; it is once the resumed run finishes. On the default
+  `InProcRuntime` the paused run lasts until the process exits, and
+  the model plans again on resume.
+- **Over HTTP:** `/run` and `/resume` responses gain `paused` and
+  `requests`, and `POST /resume` takes the person's `answer`
+  (`409 not_paused` when nothing is waiting for one).
+- `AgentPauseError`: `resume(answer=...)` for a session with nothing
+  waiting, or an answer that doesn't say which open request it's for.
+- **A scheduler: run agents on cron, at intervals, or once at a set
+  time** (`loomflow.schedule`).
+  `Scheduler({"assistant": agent}).add("assistant", prompt, cron="0 9 * * mon",
+  timezone="Europe/Berlin")`, then `await scheduler.run()`, or
+  `create_app(agent, scheduler=scheduler)` to run it inside the
+  server. Jobs live in your own database, where the agents' runtime
+  keeps its runs (Postgres, SQLite, or memory). Every server can run a
+  scheduler on it; each due run happens on one of them, and a job
+  never has two runs going at once. Each run uses an idempotency key,
+  so a run whose server died is taken over by another and, on a
+  durable runtime, continues where it stopped (finished tool calls
+  aren't repeated). A failed run is retried (30s, 2 min, 8 min, ...,
+  `max_attempts=3`) unless the next scheduled run comes first.
+  `catch_up=True` runs a job once, late, after downtime; `False` skips
+  a run more than a minute late. Cron is Vixie-cron syntax with names,
+  steps and `@daily`-style shortcuts, in any time zone, with clock
+  changes handled. `on_run` gets each result (to send it to the user);
+  a run that needs approval (`pause_for_approval`) reports `paused`.
+  `add()` with the same `id` updates the job, so jobs can be declared
+  at startup. `run_due()` does one pass, for a system cron or a
+  serverless timer.
+- **Agents can schedule their own follow-ups:** `scheduler.tools(agent=...)`
+  gives `schedule_task`, `list_scheduled_tasks` and
+  `cancel_scheduled_task`. A follow-up runs later in the same
+  conversation, for the same user. The agent only sees that user's
+  tasks and can only cancel the ones it set. Limits cap open tasks
+  per user, how often a repeat runs and how far ahead.
+- `PostgresRuntime.pool`: the runtime's asyncpg pool, for other stores
+  on the same database.
+
+### Fixed
+
+- **Postgres memory on a fresh database.** `PostgresMemory.connect()`
+  without `init_schema=True`, and `PostgresFactStore.connect()`
+  always, crashed with `unknown type: public.vector` on a database
+  that didn't have the pgvector extension yet. `connect()` now
+  installs the extension first when it's missing (it checks first, so
+  a database that has it runs no DDL). If the role isn't allowed to
+  install it, a `ConfigError` says what to run.
+- **Postgres memory on Supabase.** Supabase installs pgvector in an
+  `extensions` schema, and the stores only looked for
+  `public.vector`, so every connect crashed, `init_schema=True` and
+  `memory="postgres://..."` included. They now find the extension in
+  whatever schema it lives in. If that schema isn't on the
+  connection's `search_path`, a `ConfigError` says so instead of a
+  confusing error later.
+- **A workflow's agent node planned again on resume, even on a
+  durable runtime.** Each workflow run, a resume included, gave its
+  agent nodes a new journal, so a node paused by `pause_for_approval`
+  asked the model to plan the same step again (a paid call, and a real
+  model can plan a slightly different call, which then asked the
+  person again), and a node resumed after a failure ran its finished
+  tools again (an email sent twice). A continued run now keeps its
+  journal key (saved in the checkpoint), and each node visit keys its
+  journal by node and loop iteration, so the resumed node replays.
+  Checkpoints written by earlier versions still resume, as before.
+- **A workflow that failed in its first node couldn't be resumed.**
+  The first checkpoint was only written after a node finished, so
+  `resume()` said there was nothing to resume and a rerun started
+  over. A checkpointed run now saves once its first nodes start.
+
+### Changed
+
+- The `postgres`, `vectorstore-postgres` and `vectorstore` extras now
+  need `pgvector>=0.3.4` (was 0.2.5), the first version that can
+  register the type in a schema other than `public`.
+- CI runs the live Postgres tests against a fresh pgvector database.
 
 ## [0.25.1] — 2026-12-02
 

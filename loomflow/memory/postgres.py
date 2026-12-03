@@ -49,8 +49,11 @@ from ..core.types import (
 )
 from ..vectorstore._pgvector import (
     HNSW_MAX_DIMENSIONS,
+    ensure_vector_extension,
     hnsw_scan,
     index_reference,
+    register_vector_codec,
+    require_pgvector,
     table_reference,
     validate_schema,
     validate_table_prefix,
@@ -165,13 +168,20 @@ class PostgresMemory:
     ) -> PostgresMemory:
         """Open an asyncpg pool and register the pgvector codec.
 
+        The pool needs the ``vector`` extension, so ``connect()``
+        installs it first when the database doesn't have it (a quick
+        check runs no DDL when it does). It finds the extension in
+        whatever schema it lives in, e.g. ``extensions`` on Supabase.
+        If it can't be installed, :class:`ConfigError` says what to
+        run.
+
         When ``with_facts=True`` a :class:`PostgresFactStore` rooted at
         the same pool is attached as ``self.facts`` so the agent loop's
         memory.facts integration just works.
 
-        ``init_schema=True`` creates the ``vector`` extension and the
-        tables if they don't exist (idempotent): the default when the
-        store comes from a ``memory="postgres://..."`` URL.
+        ``init_schema=True`` also creates the tables if they don't
+        exist (idempotent): the default when the store comes from a
+        ``memory="postgres://..."`` URL.
 
         ``table_prefix`` / ``schema`` apply to the fact store too.
         """
@@ -185,31 +195,20 @@ class PostgresMemory:
                 "asyncpg is not installed. "
                 "Install with: pip install 'loomflow[postgres]'"
             ) from exc
+        require_pgvector()
+        # Every pooled connection registers the ``vector`` codec, so the
+        # extension must exist before the pool opens, whatever
+        # ``init_schema`` says: installed here when it's missing.
+        bootstrap = await asyncpg.connect(dsn=dsn)
         try:
-            from pgvector.asyncpg import (  # type: ignore[import-not-found, import-untyped]
-                register_vector,
-            )
-        except ImportError as exc:  # pragma: no cover
-            raise ImportError(
-                "pgvector is not installed. "
-                "Install with: pip install pgvector"
-            ) from exc
-
-        async def _setup(conn: Any) -> None:
-            await register_vector(conn)
-
-        if init_schema:
-            # The pool's codec setup needs the ``vector`` type to exist.
-            bootstrap = await asyncpg.connect(dsn=dsn)
-            try:
-                await bootstrap.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            finally:
-                await bootstrap.close()
+            await ensure_vector_extension(bootstrap)
+        finally:
+            await bootstrap.close()
         pool = await asyncpg.create_pool(
             dsn=dsn,
             min_size=min_size,
             max_size=max_size,
-            init=_setup,
+            init=register_vector_codec,
         )
         instance = cls(
             pool,

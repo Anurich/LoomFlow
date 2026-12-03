@@ -222,13 +222,21 @@ def pause(payload: Any = None, *, strict: bool = False) -> Any:
 
 
 async def pause_for_approval(call: Any, user_id: str | None = None) -> Any:
-    """An Agent ``approval_handler`` that asks through :func:`pause`.
+    """An Agent ``approval_handler`` that stops the run until a person
+    answers, instead of denying the call.
 
-    Give it to an agent that runs as a workflow node, and a tool call
-    its permissions want approved stops the workflow instead of being
-    denied::
+    On a plain agent, the run returns paused; continue it later, from
+    this process or another::
 
-        agent = Agent(..., permissions=..., approval_handler=pause_for_approval)
+        agent = Agent(..., permissions=..., approval_handler=pause_for_approval,
+                      runtime=SqliteRuntime("runs.db"))
+        result = await agent.run("clean up the old logs", session_id="s")
+        if result.paused:
+            print(result.requests)               # [ApprovalRequest(id=..., tool=..., args=...)]
+            result = await agent.resume(session_id="s", answer="allow")
+
+    In a workflow node it pauses the workflow::
+
         wf = Workflow.chain([agent], name="ops")
         result = await wf.run("clean up the old logs", session_id="s", checkpointer=store)
         request = result.requests[0].payload     # {"kind": "tool_approval", "tool": ..., "args": ...}
@@ -238,18 +246,25 @@ async def pause_for_approval(call: Any, user_id: str | None = None) -> Any:
     ``"deny"``, ``"remember_allow"``, ``"remember_deny"``), or a dict
     ``{"action": "edit", "edited_args": {...}, "reason": "..."}``.
 
-    On resume the agent node runs again from its top (unless the agent
-    has a durable runtime), so the model plans again. The answer is
-    only applied if the agent asks to approve the same tool with the
-    same arguments; otherwise the workflow pauses again with the new
-    call.
+    On resume the run starts again from its top. With a durable
+    runtime (``SqliteRuntime``, ``PostgresRuntime``) its journal
+    replays what it did before the pause, so the model doesn't plan
+    again and finished tools don't run again; without one the model
+    plans again. The answer is only applied if the agent asks to
+    approve the same tool with the same arguments; otherwise the run
+    pauses again with the new call.
     """
     from ..architecture.base import ApprovalDecision
 
-    answer = pause(
-        {"kind": "tool_approval", "tool": call.tool, "args": dict(call.args or {})},
-        strict=True,
-    )
+    if _frame_var.get() is None:
+        from ..agent._approvals import ask
+
+        answer = ask(call)
+    else:
+        answer = pause(
+            {"kind": "tool_approval", "tool": call.tool, "args": dict(call.args or {})},
+            strict=True,
+        )
     if isinstance(answer, Mapping):
         return ApprovalDecision(
             action=answer.get("action", "deny"),

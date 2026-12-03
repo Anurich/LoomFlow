@@ -373,7 +373,10 @@ async def test_resume_round_trip(agent: Agent) -> None:
         "interrupted",
         "interruption_reason",
         "replayed",
+        "paused",
+        "requests",
     }
+    assert data["paused"] is False and data["requests"] == []
 
 
 async def test_resume_missing_session_id(agent: Agent) -> None:

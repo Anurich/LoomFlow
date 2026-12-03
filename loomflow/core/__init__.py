@@ -8,6 +8,7 @@ from .context import (
     set_run_context,
 )
 from .errors import (
+    AgentPauseError,
     AuthenticationError,
     BudgetExceeded,
     CancelledByUser,
@@ -49,6 +50,7 @@ from .protocols import (
     ToolHost,
 )
 from .types import (
+    ApprovalRequest,
     AuditEntry,
     BudgetStatus,
     CertifiedValue,
@@ -139,6 +141,8 @@ __all__ = [
     "RateLimitExceeded",
     "IdempotencyKeyMismatch",
     "RunInProgress",
+    "AgentPauseError",
+    "ApprovalRequest",
     "RunTimeout",
     "RuntimeJournalError",
     "SandboxError",
