@@ -71,6 +71,35 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   (`409 not_paused` when nothing is waiting for one).
 - `AgentPauseError`: `resume(answer=...)` for a session with nothing
   waiting, or an answer that doesn't say which open request it's for.
+- **A scheduler: run agents on cron, at intervals, or once at a set
+  time** (`loomflow.schedule`).
+  `Scheduler({"assistant": agent}).add("assistant", prompt, cron="0 9 * * mon",
+  timezone="Europe/Berlin")`, then `await scheduler.run()`, or
+  `create_app(agent, scheduler=scheduler)` to run it inside the
+  server. Jobs live in your own database, where the agents' runtime
+  keeps its runs (Postgres, SQLite, or memory). Every server can run a
+  scheduler on it; each due run happens on one of them, and a job
+  never has two runs going at once. Each run uses an idempotency key,
+  so a run whose server died is taken over by another and, on a
+  durable runtime, continues where it stopped (finished tool calls
+  aren't repeated). A failed run is retried (30s, 2 min, 8 min, ...,
+  `max_attempts=3`) unless the next scheduled run comes first.
+  `catch_up=True` runs a job once, late, after downtime; `False` skips
+  a run more than a minute late. Cron is Vixie-cron syntax with names,
+  steps and `@daily`-style shortcuts, in any time zone, with clock
+  changes handled. `on_run` gets each result (to send it to the user);
+  a run that needs approval (`pause_for_approval`) reports `paused`.
+  `add()` with the same `id` updates the job, so jobs can be declared
+  at startup. `run_due()` does one pass, for a system cron or a
+  serverless timer.
+- **Agents can schedule their own follow-ups:** `scheduler.tools(agent=...)`
+  gives `schedule_task`, `list_scheduled_tasks` and
+  `cancel_scheduled_task`. A follow-up runs later in the same
+  conversation, for the same user. The agent only sees that user's
+  tasks and can only cancel the ones it set. Limits cap open tasks
+  per user, how often a repeat runs and how far ahead.
+- `PostgresRuntime.pool`: the runtime's asyncpg pool, for other stores
+  on the same database.
 
 ### Fixed
 

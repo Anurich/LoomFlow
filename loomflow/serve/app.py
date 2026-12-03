@@ -368,6 +368,7 @@ def create_app(
     require_user_id: bool = False,
     auth: AuthHook | None = None,
     debug: bool = False,
+    scheduler: Any = None,
 ) -> ASGIApp:
     """Wrap ``agent`` in a framework-free ASGI application.
 
@@ -388,6 +389,12 @@ def create_app(
     ``debug=True`` returns exception types and messages to the client
     (local development only); by default agent failures answer with a
     generic message and an ``error_id`` that is also in the log.
+
+    ``scheduler`` (a :class:`~loomflow.schedule.Scheduler`) runs from
+    the server's startup to its shutdown (ASGI lifespan; uvicorn and
+    hypercorn send it). Every worker and server may run one: each due
+    job still runs once. On shutdown its runs are handed back, and the
+    next server to poll continues them.
     """
     warned_open: list[bool] = []
 
@@ -624,13 +631,26 @@ def create_app(
     }
 
     async def _handle_lifespan(receive: Receive, send: Send) -> None:
-        while True:
-            message = await receive()
-            if message["type"] == "lifespan.startup":
-                await send({"type": "lifespan.startup.complete"})
-            elif message["type"] == "lifespan.shutdown":
-                await send({"type": "lifespan.shutdown.complete"})
-                return
+        if scheduler is None:
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        # The scheduler runs alongside the server, from startup until
+        # shutdown, in this (long-lived) lifespan call.
+        async with anyio.create_task_group() as tg:
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    tg.start_soon(scheduler.run)
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    tg.cancel_scope.cancel()
+                    break
+        await send({"type": "lifespan.shutdown.complete"})
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
