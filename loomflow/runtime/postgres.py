@@ -6,9 +6,11 @@ Usage::
     await runtime.init_schema()
     agent = Agent("...", model="claude-opus-4-7", runtime=runtime)
 
-The journal lives in three Postgres tables (``journal_steps``,
-``journal_streams`` and ``checkpoints``) which :meth:`init_schema`
-creates idempotently.
+The journal lives in four Postgres tables (``journal_steps``,
+``journal_streams``, ``checkpoints`` and ``run_keys`` for idempotency
+keys) which :meth:`init_schema` creates idempotently. A database set
+up by an older version needs :meth:`init_schema` again for
+``run_keys``.
 Same protocol as :class:`SqliteRuntime`; production-grade durability
 when paired with a managed Postgres instance.
 """

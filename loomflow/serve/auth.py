@@ -86,6 +86,8 @@ Identity = str | _TrustedCaller
 class AuthRequest:
     """What an ``auth`` hook sees of the incoming request.
 
+    ``path`` is the route path, below the app's mount point
+    (``/run``, also when the app is mounted at ``/agent``).
     ``headers`` maps lower-cased header names to their (latin-1
     decoded) values; when a header repeats, the last one wins.
     ``scope`` is the raw ASGI scope for anything else (client
@@ -168,13 +170,31 @@ def bearer_token_auth(
     return _auth
 
 
+def route_path(scope: Mapping[str, Any]) -> str:
+    """The request path below the app's mount point.
+
+    An app mounted inside Starlette or FastAPI gets the full path, with
+    the mount prefix in ``root_path`` (``path="/agent/run"``,
+    ``root_path="/agent"``); older versions stripped the prefix
+    themselves. Same rule as Starlette's ``get_route_path``: strip
+    ``root_path`` when the path starts with it at a ``/`` boundary.
+    """
+    path = str(scope.get("path", ""))
+    root = str(scope.get("root_path", ""))
+    if not root or not path.startswith(root):
+        return path
+    if path == root:
+        return ""
+    return path[len(root) :] if path[len(root)] == "/" else path
+
+
 def _auth_request(scope: MutableMapping[str, Any]) -> AuthRequest:
     headers: dict[str, str] = {}
     for key, value in scope.get("headers") or ():
         headers[bytes(key).decode("latin-1").lower()] = bytes(value).decode("latin-1")
     return AuthRequest(
         method=str(scope.get("method", "GET")).upper(),
-        path=str(scope.get("path", "")),
+        path=route_path(scope),
         headers=headers,
         scope=scope,
     )

@@ -96,7 +96,7 @@ from .. import __version__
 from ..core.errors import AgentPauseError, IdempotencyKeyMismatch, RunInProgress
 from ..core.ids import new_id
 from ..core.types import Event, EventKind, RunResult
-from .auth import AuthHook, Identity, authenticate, resolve_user_id, warn_if_open
+from .auth import AuthHook, Identity, authenticate, resolve_user_id, route_path, warn_if_open
 
 #: ``POST /resume`` had no ``answer`` (JSON ``null`` is an answer).
 _NO_ANSWER: Any = object()
@@ -658,7 +658,7 @@ def create_app(
             return
         if scope["type"] != "http":
             return  # websockets etc. are out of scope for v1
-        path = str(scope.get("path", ""))
+        path = route_path(scope)  # below the mount point, if mounted
         method = str(scope.get("method", "GET")).upper()
         by_method = routes.get(path)
         if by_method is None:

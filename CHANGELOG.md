@@ -7,6 +7,34 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **`create_app` mounted under a prefix answered 404 on every route.**
+  `api.mount("/agent", create_app(agent))` in FastAPI or Starlette
+  passes the full path (`/agent/run`) with the prefix in `root_path`
+  (current Starlette), and the app routed on the full path. It now
+  routes on the path below its mount point, as Starlette's own routing
+  does, and still works when the mounting app strips the prefix itself
+  (older Starlette). `AuthRequest.path` is that route path too. A
+  mounted app still gets no lifespan events, so start a scheduler from
+  the outer app's lifespan.
+- **The HashEmbedder fallback warning pointed at the wrong line**
+  for `resolve_embedder()` (one frame past the caller, `<sys>:0` at a
+  script's top level) and for `Agent(memory="sqlite")` (a line inside
+  loomflow). It now points at the first line outside loomflow,
+  however deep the call.
+
+### Changed
+
+- Two statements in the 0.26.0 entry below were corrected: which
+  vector stores raise `EmbedderMismatchError` (not Chroma), and that
+  idempotency keys on `InProcRuntime` are shared per runtime, not per
+  process.
+- The `PostgresRuntime` docstring lists its four tables, `run_keys`
+  included.
+
 ## [0.26.0] — 2026-12-03
 
 Agents that are safe to run unattended: idempotency keys, approvals
@@ -34,8 +62,10 @@ package, `loomflow.embeddings`; the old import paths keep working.
   The key's run holds it with a lease it renews while it runs
   (`Tuning(idempotency_lease_s=60)`); another process takes over
   only after the lease runs out, and a run that loses its key is
-  stopped. Keys are claimed atomically: in this process's memory on
-  the default `InProcRuntime`, across processes on one machine with
+  stopped. Keys are claimed atomically: in memory on `InProcRuntime`
+  (each `Agent` built without `runtime=` has its own, so agents that
+  should share keys need one `InProcRuntime` passed to each), across
+  processes on one machine with
   `SqliteRuntime`, and across machines with `PostgresRuntime` (a new
   `run_keys` table; `init_schema()` creates it). `run_sync` takes the
   key too.
@@ -172,7 +202,9 @@ package, `loomflow.embeddings`; the old import paths keep working.
   `ValueError`, which it subclasses) for vectors from another embedder:
   a query vector of the wrong size, an embedder whose output size
   changed, or a saved store loaded with a different embedder. Memory
-  already did.
+  already did. This is the in-memory, FAISS, Postgres and Neo4j
+  stores; `ChromaVectorStore` passes the vector to Chroma, which
+  raises its own error, as before.
 - Internal: one copy of each shared helper. BM25, rank fusion and MMR
   live in `loomflow.ranking` (memory's hybrid recall had its own BM25
   and fusion); cosine similarity and batching in `loomflow.embeddings`
