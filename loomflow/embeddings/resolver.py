@@ -16,6 +16,7 @@ Names: ``"hash"``, ``"openai"`` (``"openai-small"``), ``"openai-large"``,
 from __future__ import annotations
 
 import os
+import sys
 import warnings
 
 from ..core.errors import ConfigError
@@ -95,10 +96,7 @@ def _default_embedder(used_by: str | None = None) -> Embedder:
             return OpenAIEmbedder("text-embedding-3-small")
         except ImportError:
             pass
-    warn_hash_embedder_fallback(
-        f"{used_by or 'memory'} (no embedder configured, no OPENAI_API_KEY)",
-        stacklevel=5,
-    )
+    warn_hash_embedder_fallback(f"{used_by or 'memory'} (no embedder configured, no OPENAI_API_KEY)")
     return HashEmbedder()
 
 
@@ -108,7 +106,22 @@ def _default_embedder(used_by: str | None = None) -> Embedder:
 _HASH_FALLBACK_WARNED = False
 
 
-def warn_hash_embedder_fallback(backend: str, *, stacklevel: int = 3) -> None:
+def _outside_loomflow() -> int:
+    """``stacklevel`` for a warning raised by the caller of this
+    function, pointing at the first frame outside the loomflow package:
+    the user's line, however deep inside loomflow the warning fired."""
+    frame = sys._getframe(1)  # the function that calls warnings.warn: level 1
+    level = 1
+    while frame is not None:
+        name = frame.f_globals.get("__name__", "")
+        if name != "loomflow" and not name.startswith("loomflow."):
+            break
+        frame = frame.f_back  # type: ignore[assignment]
+        level += 1
+    return level
+
+
+def warn_hash_embedder_fallback(backend: str, *, stacklevel: int | None = None) -> None:
     """One-shot warning when a persistent / vector-capable memory
     backend silently falls back to :class:`HashEmbedder`.
 
@@ -119,6 +132,10 @@ def warn_hash_embedder_fallback(backend: str, *, stacklevel: int = 3) -> None:
     is constructed without an embedder and when the ``memory=``
     resolver picks the hash embedder because nothing else is
     configured.
+
+    The warning points at the first line outside loomflow (the user's
+    ``Agent(...)``, ``resolve_embedder()`` or backend constructor),
+    unless ``stacklevel`` is given.
     """
     global _HASH_FALLBACK_WARNED
     if _HASH_FALLBACK_WARNED:
@@ -135,6 +152,6 @@ def warn_hash_embedder_fallback(backend: str, *, stacklevel: int = 3) -> None:
         "purpose. Note that a store keeps the embedder it was first "
         "written with: switching later needs a fresh store.",
         UserWarning,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel if stacklevel is not None else _outside_loomflow(),
     )
 
