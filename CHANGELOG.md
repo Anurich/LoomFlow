@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **`loom studio --root-path PATH`**, for Studio behind a proxy that
+  serves it under a prefix and strips it (`--root-path /studio`): its
+  links, stylesheet, form actions and redirects point under the prefix.
+  Until now that needed uvicorn run by hand. The proxy must pass the
+  browser's Host header on as sent (in nginx,
+  `proxy_set_header Host $http_host`),
+  with that name given to `--allow-host`; otherwise pages work but forms
+  are refused, since their Origin doesn't match the Host. With
+  `--root-path`, `--open` doesn't open the local address, whose links
+  point under the prefix. Checked end to end with `loom studio` behind a
+  prefix-stripping proxy.
+
 ## [0.26.2] — 2026-12-04
 
 Fixes `serve_a2a` and the Studio web app mounted under a URL prefix or

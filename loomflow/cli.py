@@ -139,6 +139,9 @@ def _cmd_studio(args: argparse.Namespace) -> int:
             "uvicorn is not installed; the studio command needs an ASGI "
             "server.\n  pip install 'loomflow[studio]'"
         )
+    root_path = _root_path(args.root_path)
+    if root_path is None:
+        return _fail(f"--root-path expects a URL path like /studio, got {args.root_path!r}")
 
     from .studio.web import create_app  # deferred: keep `loom version` import-light
 
@@ -151,17 +154,34 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}"
     mode = ", read-only" if args.read_only else ""
     print(f"Loomflow Studio: {url}  (reading {args.db}{mode})", file=sys.stderr)
+    if root_path:
+        print(f"  Served under {root_path} for a proxy that strips it: open it through the proxy,"
+              f" since the links on its pages point under {root_path}.", file=sys.stderr)
     if specs and not args.read_only:
         print(f"  Evals can run on: {', '.join(specs)}", file=sys.stderr)
     if "*" in hosts:
         print("  Listening on every address: anyone who can reach this port can read your traces"
               + ("" if args.read_only else " and add scores and dataset cases") + ".", file=sys.stderr)
-    if args.open:
+    if args.open and root_path:
+        print("  --open: not opening the local address; open the proxy's.", file=sys.stderr)
+    elif args.open:
         import webbrowser  # noqa: PLC0415
 
         webbrowser.open(url)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", root_path=root_path)
     return 0
+
+
+def _root_path(value: str) -> str | None:
+    """``--root-path`` as uvicorn takes it: ``/studio`` for ``studio``,
+    ``/studio`` or ``/studio/``, and ``""`` for ``/``. None when it isn't
+    a plain URL path: uvicorn puts it in front of every request's path."""
+    path = value.strip("/")
+    if not path:
+        return ""
+    if not path.isascii() or any(c.isspace() or c in "?#%" for c in path):
+        return None
+    return "/" + path
 
 
 def _pyproject_studio_agents(path: str = "pyproject.toml") -> list[str]:
@@ -339,6 +359,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME",
         help="also answer to this host name, e.g. behind a proxy (repeatable)",
+    )
+    p_studio.add_argument(
+        "--root-path",
+        default="",
+        metavar="PATH",
+        help="the URL prefix a proxy serves Studio under and strips, e.g. /studio: links and redirects carry it",
     )
     p_studio.set_defaults(func=_cmd_studio)
 
