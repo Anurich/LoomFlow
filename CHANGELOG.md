@@ -7,7 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.27.0] — 2026-12-04
+
+Adds `loom studio --root-path`, for Studio behind a proxy that serves it
+under a URL prefix.
 
 ### Added
 
