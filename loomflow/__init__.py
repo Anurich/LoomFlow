@@ -135,7 +135,7 @@ from .workspace import (
     resolve_workspace,
 )
 
-__version__ = "0.26.2"
+__version__ = "0.27.0"
 
 __all__ = [
     "__version__",
