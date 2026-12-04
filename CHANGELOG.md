@@ -7,7 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.26.2] — 2026-12-04
+
+Fixes `serve_a2a` and the Studio web app mounted under a URL prefix or
+run behind a proxy.
 
 ### Fixed
 
