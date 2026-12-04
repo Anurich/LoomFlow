@@ -97,7 +97,7 @@ from ..serve.app import (
     _send_error,
     _send_json,
 )
-from ..serve.auth import AuthHook, Identity, authenticate, resolve_user_id, warn_if_open
+from ..serve.auth import AuthHook, Identity, authenticate, resolve_user_id, route_path, warn_if_open
 from .types import (
     EXTENDED_CARD_NOT_CONFIGURED,
     INVALID_PARAMS,
@@ -699,7 +699,7 @@ def serve_a2a(
             return
         if scope["type"] != "http":
             return
-        path = str(scope.get("path", ""))
+        path = route_path(scope) or "/"  # below the mount point, if mounted
         method = str(scope.get("method", "GET")).upper()
         try:
             if path in _CARD_PATHS:

@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import anyio
 
+from ..serve.auth import route_path
 from . import _evals
 from . import _pages as pages
 from ._assets import CSS
@@ -72,6 +73,9 @@ _HTML = "text/html; charset=utf-8"
 _TEXT = "text/plain; charset=utf-8"
 _ID = r"[A-Za-z0-9_-]{1,80}"
 _CSP = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'"
+# A root-relative URL in a link, stylesheet, image or form attribute. Text
+# from runs never matches: pages escape it, so its quotes are ``&quot;``.
+_ROOT_RELATIVE = re.compile(rb'(\s(?:href|src|action)=")/(?!/)')
 
 
 class _Response:
@@ -408,24 +412,28 @@ def create_app(
         if scope["type"] != "http":
             return
         method = scope.get("method", "GET")
+        path = route_path(scope) or "/"  # below the mount point, if mounted
+        root = str(scope.get("root_path") or "").rstrip("/")
         request = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         allowed = b"GET, HEAD" if read_only else b"GET, HEAD, POST"
         if not host_ok(request):
             response = _Response("Studio doesn't answer to this host name. Open it at http://127.0.0.1, or start "
                                  "it with the name you use.", status=421, content_type=_TEXT)
         elif method == "POST" and not read_only:
-            response = await _post(scope, receive, request, respond_post)
+            response = await _post(path, receive, request, respond_post)
         elif method not in ("GET", "HEAD"):
             response = _Response("Studio is read-only." if read_only else "Method not allowed.", status=405,
                                  content_type=_TEXT, headers=[(b"allow", allowed)])
         else:
             query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
             try:
-                response = await anyio.to_thread.run_sync(respond, scope.get("path", "/"), query)
+                response = await anyio.to_thread.run_sync(respond, path, query)
             except Exception:  # noqa: BLE001 — one bad page mustn't take the app down
-                _LOG.exception("Studio page failed: %s", scope.get("path"))
+                _LOG.exception("Studio page failed: %s", path)
                 response = _Response("Studio couldn't render this page; see the server log.", status=500,
                                      content_type=_TEXT)
+        if root:
+            response = _under(root, response)
         headers = [
             (b"content-type", response.content_type.encode("latin-1")),
             (b"content-length", str(len(response.body)).encode("latin-1")),
@@ -441,7 +449,7 @@ def create_app(
 
 
 async def _post(
-    scope: Scope,
+    path: str,
     receive: Receive,
     headers: dict[str, str],
     handle: Callable[[str, dict[str, list[str]]], _Response],
@@ -467,11 +475,28 @@ async def _post(
             return _Response("That's too much to save at once.", status=413, content_type=_TEXT)
     form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
     try:
-        response = await anyio.to_thread.run_sync(handle, scope.get("path", "/"), form)
+        response = await anyio.to_thread.run_sync(handle, path, form)
         return response.then() if response.then is not None else response
     except Exception:  # noqa: BLE001 — one bad form mustn't take the app down
-        _LOG.exception("Studio couldn't save: %s", scope.get("path"))
+        _LOG.exception("Studio couldn't save: %s", path)
         return _Response("Studio couldn't save that; see the server log.", status=500, content_type=_TEXT)
+
+
+def _under(root: str, response: _Response) -> _Response:
+    """``response`` from an app mounted at ``root`` (``/studio``, or the
+    prefix a proxy strips): its links, forms and redirects point under
+    ``root``, where the browser reaches them. Pages and handlers write
+    root-relative URLs (``/traces``); this is the one place that adds
+    the prefix, so a page can't miss it."""
+    prefix = quote(root, safe="/").encode("ascii")  # nothing in it to HTML-escape
+    if response.content_type.startswith("text/html"):
+        response.body = _ROOT_RELATIVE.sub(lambda m: m[1] + prefix + b"/", response.body)
+    response.headers = [
+        (key, prefix + value if key == b"location" and value.startswith(b"/") and not value.startswith(b"//")
+         else value)
+        for key, value in response.headers
+    ]
+    return response
 
 
 def _redirect(location: str) -> _Response:
