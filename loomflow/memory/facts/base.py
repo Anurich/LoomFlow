@@ -26,7 +26,7 @@ allergy. Two things make a new fact end the old one:
   :data:`SINGLE_VALUED_PREDICATES` (``lives_in``, ``works_at``,
   ``name_is``, ``age`` …), or of the set given to the store as
   ``single_valued_predicates=`` (``"all"`` makes every predicate
-  single-valued, which is how versions before 0.27.1 behaved);
+  single-valued, which is how versions before 0.28.0 behaved);
 * it is a :class:`ReplacingFact`: the claim itself says the earlier
   value no longer holds ("I switched from Slack to Teams"). The
   consolidator asks the model for this.

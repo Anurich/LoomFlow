@@ -39,8 +39,8 @@ What to include:
 
 | Version line | Supported with security fixes? |
 |---|---|
-| `0.27.x` (current) | ✅ Yes |
-| `0.26.x` and older | ❌ Please upgrade |
+| `0.28.x` (current) | ✅ Yes |
+| `0.27.x` and older | ❌ Please upgrade |
 
 The `0.x` series doesn't promise long-term backports; patches go
 to the latest minor only. Once `1.0` ships, we'll publish an

@@ -1,4 +1,4 @@
-"""0.27.1: MCP, A2A and HTTP serving fixes."""
+"""0.28.0: MCP, A2A and HTTP serving fixes."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""0.27.1: journaled results replay only for the same request, and
+"""0.28.0: journaled results replay only for the same request, and
 ``Agent.resume`` continues the interrupted task."""
 
 from __future__ import annotations

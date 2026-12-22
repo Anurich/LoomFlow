@@ -1,4 +1,4 @@
-"""0.27.1: untrusted text that skipped the guards, decider answers that
+"""0.28.0: untrusted text that skipped the guards, decider answers that
 aren't probabilities, redaction and the audit log."""
 
 from __future__ import annotations

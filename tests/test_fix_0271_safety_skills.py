@@ -1,4 +1,4 @@
-"""0.27.1: skill tools bound to the run that calls them, approval before
+"""0.28.0: skill tools bound to the run that calls them, approval before
 a skill's tools.py runs, and the environment its scripts see."""
 
 from __future__ import annotations

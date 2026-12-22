@@ -1,6 +1,6 @@
 """Reopening facts an earlier version ended by mistake.
 
-Before 0.27.1 every predicate held one value, so learning a nut allergy
+Before 0.28.0 every predicate held one value, so learning a nut allergy
 ended the penicillin allergy. :func:`reopen_superseded_facts` finds the
 facts that were ended that way and makes them current again.
 """

@@ -1,4 +1,4 @@
-"""0.27.1: facts an earlier version ended by mistake can be reopened,
+"""0.28.0: facts an earlier version ended by mistake can be reopened,
 and two processes writing one fact at the same time leave one current
 value."""
 

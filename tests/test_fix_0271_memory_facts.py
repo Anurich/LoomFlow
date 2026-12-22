@@ -1,4 +1,4 @@
-"""0.27.1: which facts a new fact ends, which ones the prompt shows,
+"""0.28.0: which facts a new fact ends, which ones the prompt shows,
 and keeping facts apart by namespace."""
 
 from __future__ import annotations

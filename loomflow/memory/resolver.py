@@ -27,7 +27,7 @@ Recognised dict keys:
   apart. ``sqlite`` and ``inmemory`` have no namespaces (give each
   application its own file); they warn about it.
 * ``shared_facts`` — ``True`` keeps the facts of every namespace in
-  one place, as versions before 0.27.1 did (default ``False``). Facts
+  one place, as versions before 0.28.0 did (default ``False``). Facts
   they wrote under a namespace other than the default stay in that
   shared place: they don't say which namespace they came from, so they
   can't be moved for you. Set this to keep using them.
@@ -340,7 +340,7 @@ def _warn_unclaimed_facts(memory: Any, facts_collection: str) -> None:
     if facts_collection not in names and "jeeves_facts" in names:
         _log.warning(
             "memory= chroma: facts of this namespace now go to the collection %r. "
-            "Before 0.27.1 every namespace wrote to 'jeeves_facts', which is not "
+            "Before 0.28.0 every namespace wrote to 'jeeves_facts', which is not "
             "read, nor erased by forget(), from here. Pass 'shared_facts': True to "
             "keep using it.",
             facts_collection,

@@ -1,4 +1,4 @@
-"""0.27.1 team fixes: budget gates, send_message, delegation cycles,
+"""0.28.0 team fixes: budget gates, send_message, delegation cycles,
 anonymous worker sessions, failing contributors, best-attempt results."""
 
 from __future__ import annotations

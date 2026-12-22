@@ -1,4 +1,4 @@
-"""0.27.1: scheduler, eval dataset, journal and Studio file fixes."""
+"""0.28.0: scheduler, eval dataset, journal and Studio file fixes."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""0.27.1 regressions: model adapters, pricing, token counting."""
+"""0.28.0 regressions: model adapters, pricing, token counting."""
 
 from __future__ import annotations
 

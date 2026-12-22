@@ -1,4 +1,4 @@
-"""0.27.1: every HTTP client loomflow builds works on more than one
+"""0.28.0: every HTTP client loomflow builds works on more than one
 event loop, which is what repeated ``run_sync`` calls need."""
 
 from __future__ import annotations

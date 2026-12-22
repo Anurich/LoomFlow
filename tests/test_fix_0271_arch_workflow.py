@@ -1,4 +1,4 @@
-"""0.27.1 workflow fixes: steps that return coroutines, route keys, START as
+"""0.28.0 workflow fixes: steps that return coroutines, route keys, START as
 a target, in-place reducers, write order, joins at a loop head, ambient
 settings of nested workflows, and what ``as_tool`` reports."""
 

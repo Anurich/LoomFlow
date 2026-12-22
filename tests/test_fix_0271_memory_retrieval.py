@@ -1,4 +1,4 @@
-"""0.27.1: vector-store filters, chunking and text the loaders lost."""
+"""0.28.0: vector-store filters, chunking and text the loaders lost."""
 
 from __future__ import annotations
 

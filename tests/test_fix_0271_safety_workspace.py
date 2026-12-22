@@ -1,4 +1,4 @@
-"""0.27.1: notes that overwrote or hid each other, workspaces sharing one
+"""0.28.0: notes that overwrote or hid each other, workspaces sharing one
 directory, and note fields that rewrote the file's frontmatter."""
 
 from __future__ import annotations

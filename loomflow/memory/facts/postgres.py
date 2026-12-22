@@ -61,7 +61,7 @@ class PostgresFactStore:
     supersedes and deletes only the facts of that namespace. It needs
     the ``namespace`` column :meth:`init_schema` adds; facts written
     before the column existed count as ``"default"``. Without it
-    (``None``) the store covers the whole table, as before 0.27.1.
+    (``None``) the store covers the whole table, as before 0.28.0.
     """
 
     def __init__(

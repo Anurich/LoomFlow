@@ -1,4 +1,4 @@
-"""0.27.1: architectures built from one-shot calls (Plan-and-Execute, ReWOO,
+"""0.28.0: architectures built from one-shot calls (Plan-and-Execute, ReWOO,
 Tree of Thoughts, Router) send the agent's own instructions, memory and
 conversation; and ReWOO's tool handling matches ReAct's."""
 

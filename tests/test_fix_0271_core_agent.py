@@ -1,4 +1,4 @@
-"""0.27.1 regressions: structured-output retries, run_sync, and which
+"""0.28.0 regressions: structured-output retries, run_sync, and which
 models count as network adapters."""
 
 from __future__ import annotations

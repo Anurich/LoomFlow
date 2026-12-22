@@ -1,4 +1,4 @@
-"""0.27.1: recall with the hash embedder, tenants, prompts, erasure."""
+"""0.28.0: recall with the hash embedder, tenants, prompts, erasure."""
 
 from __future__ import annotations
 

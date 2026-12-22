@@ -1,4 +1,4 @@
-"""0.27.1: the built-in tools under the sandboxes, timeouts that end
+"""0.28.0: the built-in tools under the sandboxes, timeouts that end
 everything a call started, and edits that keep a file's bytes."""
 
 from __future__ import annotations

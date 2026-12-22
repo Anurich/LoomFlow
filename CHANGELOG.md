@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [0.27.1] — Unreleased
+## [0.28.0] — 2026-12-22
 
 Fixes from an end-to-end audit of the library. Each has a regression
 test that fails on 0.27.0. Some change what you see after upgrading:
@@ -19,7 +19,7 @@ read the next section first.
   minimal environment as `bash_tool`. A script that needs a variable
   must be given it: `Skill(path, pass_env=["MY_TOKEN"])` or
   `SkillSource(..., pass_env=...)`; `"*"` passes everything.
-- **A run that crashed on 0.27.0 starts over** when retried on 0.27.1,
+- **A run that crashed on 0.27.0 starts over** when retried on 0.28.0,
   with an idempotency key too, so tools it had finished can run again:
   the old journal doesn't say which request its steps belong to. Runs
   paused for approval still resume.
