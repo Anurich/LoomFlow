@@ -61,7 +61,7 @@ previous one's vocabulary.
 
 | File | What it shows | Needs API key? |
 |---|---|---|
-| [`16_shared_workspace.py`](16_shared_workspace.py) | `Workspace` — a shared notebook for multi-agent teams. Four specialists run in parallel, each writing one findings note without seeing the others' transcripts; a synthesizer then reads the notes (`list_notes` / `read_note`) and writes the recommendation into the same notebook. Notes are attributed to each agent's role automatically, and `WORKSPACE.md` is regenerated on disk as they arrive. Uses `gpt-4.1-mini`. | OpenAI |
+| [`16_shared_workspace.py`](16_shared_workspace.py) | `Workspace` — a shared notebook for multi-agent teams. Four specialists run in parallel, each writing one findings note without seeing the others' transcripts; a synthesizer then reads the notes (`list_notes` / `read_note`) and writes the recommendation into the same notebook. Notes are attributed to each agent's role automatically, and `WORKSPACE.md` is regenerated on disk as they arrive. Uses `gpt-6-luna`. | OpenAI |
 
 ## Persistent subagents and sandbox
 
@@ -151,7 +151,7 @@ python examples/02_specialist_debate.py
     indexed collection 'general_docs_<backend>'
         │
         ▼  @tool search_docs(query): wraps store.search(query, k=4)
-    Agent(model="gpt-4.1-mini", tools=[search_docs])
+    Agent(model="gpt-6-luna", tools=[search_docs])
 
 02_specialist_debate.py
 ───────────────────────

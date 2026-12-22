@@ -50,11 +50,15 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     # ----- OpenAI ---------------------------------------------------------
     # Cached input from the official table; "pro" models have no
     # cached rate (cache hits bill at the input rate).
+    "gpt-6.3-astra":    (8.00,   40.00, 0.40),
+    "gpt-6.2-astra":    (8.00,   40.00, 0.40),
+    "gpt-6.2-sol":      (2.00,   10.00, 0.10),
+    "gpt-6.1-terra":    (1.00,    5.00, 0.05),
     "gpt-6-astra":      (10.00,  50.00, 1.00),
     "gpt-6.1-sol":      (2.00,   10.00, 0.10),
     "gpt-6-sol":        (2.00,   10.00, 0.20),
     "gpt-6-luna":       (0.10,    0.50, 0.01),
-    "gpt-5.6-sol":      (4.00,   20.00, 0.40),
+    "gpt-5.6-sol":      (5.00,   30.00, 0.50),
     "gpt-5.6-terra":    (2.00,   12.00, 0.20),
     "gpt-5.6-luna":     (0.20,    1.20, 0.02),
     "gpt-5.5":          (5.00,   30.00, 0.50),
@@ -164,11 +168,15 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
 # the tier's rates.
 LONG_CONTEXT_PER_MTOKEN: dict[str, tuple[int, tuple[float, float, float]]] = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05)),
+    "gpt-6.3-astra":    (272_000, (16.00, 60.00, 0.80)),
+    "gpt-6.2-astra":    (272_000, (16.00, 60.00, 0.80)),
+    "gpt-6.2-sol":      (272_000, (4.00, 15.00, 0.20)),
+    "gpt-6.1-terra":    (272_000, (2.00, 7.50, 0.10)),
     "gpt-6-astra":      (272_000, (20.00, 75.00, 2.00)),
     "gpt-6.1-sol":      (272_000, (4.00, 15.00, 0.20)),
     "gpt-6-sol":        (272_000, (4.00, 15.00, 0.40)),
     "gpt-6-luna":       (272_000, (0.20, 0.75, 0.02)),
-    "gpt-5.6-sol":      (272_000, (8.00, 30.00, 0.80)),
+    "gpt-5.6-sol":      (272_000, (10.00, 45.00, 1.00)),
     "gpt-5.6-terra":    (272_000, (4.00, 18.00, 0.40)),
     "gpt-5.6-luna":     (272_000, (0.40, 1.80, 0.04)),
     "gpt-5.5":          (272_000, (10.00, 45.00, 1.00)),

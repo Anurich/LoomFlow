@@ -48,11 +48,19 @@ class _OAIPartial:
 # it for everything else rather than switching unconditionally.
 _MAX_COMPLETION_TOKENS_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 
-# Chat Completions limits on tool calling (OpenAI reasoning guide and
-# model pages): none at all on these (tools need the Responses API) ...
-_NO_CHAT_COMPLETIONS_TOOLS = ("gpt-6-astra", "gpt-6.1-sol")
-# ... and only with ``reasoning_effort="none"`` on these.
-_CHAT_COMPLETIONS_TOOLS_NEED_NO_REASONING = ("gpt-6-sol", "gpt-6-luna")
+# Chat Completions limits on tool calling, as the API answered for each
+# model on 2026-12-22. None at all on these (tools need the Responses
+# API) ...
+_NO_CHAT_COMPLETIONS_TOOLS = (
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+)
+# ... only with ``reasoning_effort="none"`` on these, whose default is
+# higher ...
+_CHAT_COMPLETIONS_TOOLS_NEED_NO_REASONING = (
+    "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6",
+)
+# ... and on these the default works, but no requested effort does.
+_CHAT_COMPLETIONS_TOOLS_REJECT_EFFORT = ("gpt-5.5", "gpt-5.4")
 _WARNED_TOOL_EFFORT: set[str] = set()
 
 
@@ -68,10 +76,14 @@ def _apply_chat_tool_limits(model_name: str, kwargs: dict[str, Any]) -> None:
         raise PermanentModelError(
             f"{model_name} doesn't support tool calling through Chat "
             "Completions (OpenAI requires the Responses API for it). "
-            "Use it without tools, or pick a model that has them."
+            "Use it without tools, or pick a model that has them, such "
+            "as gpt-6-luna or gpt-6.1-terra."
         )
-    if name.startswith(_CHAT_COMPLETIONS_TOOLS_NEED_NO_REASONING):
-        requested = kwargs.get("reasoning_effort")
+    requested = kwargs.get("reasoning_effort")
+    if name.startswith(_CHAT_COMPLETIONS_TOOLS_NEED_NO_REASONING) or (
+        requested is not None
+        and name.startswith(_CHAT_COMPLETIONS_TOOLS_REJECT_EFFORT)
+    ):
         if requested not in (None, "none") and model_name not in _WARNED_TOOL_EFFORT:
             _WARNED_TOOL_EFFORT.add(model_name)
             import warnings
@@ -84,6 +96,43 @@ def _apply_chat_tool_limits(model_name: str, kwargs: dict[str, Any]) -> None:
                 stacklevel=3,
             )
         kwargs["reasoning_effort"] = "none"
+
+
+# From GPT-5.6 on, OpenAI reuses a cached prompt only up to a breakpoint,
+# and places one after the whole opening run of system messages.
+_CACHE_BREAKPOINT_MODELS = ("gpt-5.6", "gpt-6")
+
+
+def _mark_instructions_for_cache(
+    model_name: str, client: Any, oai_messages: list[dict[str, Any]]
+) -> None:
+    """Put a cache breakpoint after the instructions when more system
+    messages follow them. Those hold recalled memory, which changes from
+    run to run, so without it the instructions are never read from the
+    cache and are billed as a cache write every time.
+
+    Only for OpenAI's own endpoint: compatible servers may reject the
+    field, as OpenAI's older models do.
+    """
+    if [m["role"] for m in oai_messages[:2]] != ["system", "system"]:
+        return
+    host = getattr(getattr(client, "base_url", None), "host", None)
+    if not isinstance(host, str) or not (
+        host == "api.openai.com" or host.endswith(".api.openai.com")
+    ):
+        return
+    text = oai_messages[0]["content"]
+    if not text or not canonical_model_name(model_name).lower().startswith(
+        _CACHE_BREAKPOINT_MODELS
+    ):
+        return
+    oai_messages[0]["content"] = [
+        {
+            "type": "text",
+            "text": text,
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        }
+    ]
 
 
 def _max_tokens_param(model_name: str) -> str:
@@ -110,7 +159,7 @@ class OpenAIModel:
 
     def __init__(
         self,
-        model: str = "gpt-4o",
+        model: str = "gpt-6-luna",
         *,
         client: Any = None,
         api_key: str | None = None,
@@ -271,6 +320,7 @@ class OpenAIModel:
         loop's validation-retry round-trip on the happy path.
         """
         oai_messages = _to_openai_messages(messages)
+        _mark_instructions_for_cache(self.name, self._client, oai_messages)
         oai_tools = [_to_openai_tool(t) for t in (tools or [])]
 
         kwargs: dict[str, Any] = {
@@ -421,6 +471,7 @@ class OpenAIModel:
         prompt_caching: Any = None,
     ) -> AsyncIterator[ModelChunk]:
         oai_messages = _to_openai_messages(messages)
+        _mark_instructions_for_cache(self.name, self._client, oai_messages)
         oai_tools = [_to_openai_tool(t) for t in (tools or [])]
 
         kwargs: dict[str, Any] = {
@@ -680,8 +731,8 @@ def _build_response_format(output_schema: Any | None) -> dict[str, Any] | None:
     decode time. The model is constrained to emit valid JSON
     matching the schema, which means the agent loop's
     validation-with-retry path becomes a fallback that almost
-    never fires. Supported on ``gpt-4o``, ``gpt-4o-mini``,
-    ``gpt-4.1`` and newer; older models silently fall back to
+    never fires. Supported on ``gpt-4o``
+    and newer; older models silently fall back to
     prompt-augmentation behaviour at the OpenAI side.
 
     Pydantic's emitted schemas are *not* compatible with OpenAI's

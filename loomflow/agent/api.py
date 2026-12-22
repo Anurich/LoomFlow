@@ -138,7 +138,7 @@ class Tuning:
     complete, valid config. Pass it as ``Agent(..., tuning=Tuning(...))``
     to override a knob the 99% never touch::
 
-        Agent("be helpful", model="gpt-4o")                      # common
+        Agent("be helpful", model="gpt-6-luna")                  # common
         Agent("...", model="...", tuning=Tuning(retry_policy=p)) # rare
 
     Rule of thumb: if a knob adds a *capability* (a tool, a skill, an
@@ -347,7 +347,7 @@ class Agent:
             workspace and the living plan are appended to it when those
             features are on.
         :param model: Which LLM to call. A name string resolved by prefix
-            (``"gpt-4o"``, ``"claude-opus-4-7"``, ``"deepseek-chat"``,
+            (``"gpt-6-luna"``, ``"claude-opus-4-7"``, ``"deepseek-chat"``,
             ``"mistral-large"``, ``"litellm/<any>"``, or ``"echo"`` for a
             zero-key fake), a ``Model`` instance, or a dict
             ``{"name": ..., "effort": ..., "strict_effort": ...}``.
@@ -4408,7 +4408,7 @@ def _resolve_model(
             "Agent() requires a `model` argument. Pass one of:\n"
             "  model='claude-opus-4-7'   "
             "(Anthropic, needs ANTHROPIC_API_KEY)\n"
-            "  model='gpt-4o'            "
+            "  model='gpt-6-luna'        "
             "(OpenAI, needs OPENAI_API_KEY)\n"
             "  model='echo'              "
             "(zero-key fake — text echoes the prompt; for dev/tests)\n"
@@ -4420,7 +4420,7 @@ def _resolve_model(
     if not isinstance(spec, str):
         if not (hasattr(spec, "stream") or hasattr(spec, "complete")):
             raise ConfigError(
-                "model= must be a model name string (e.g. 'gpt-4o', "
+                "model= must be a model name string (e.g. 'gpt-6-luna', "
                 "'claude-opus-4-7', 'echo') or a Model instance (an object "
                 f"with a `stream` method); got {type(spec).__name__}: {spec!r}."
             )

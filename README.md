@@ -83,7 +83,7 @@ asyncio.run(main())
 ```
 
 Set `ANTHROPIC_API_KEY` before you run it, or use
-`model="gpt-4.1-mini"` with `OPENAI_API_KEY`.
+`model="gpt-6-luna"` with `OPENAI_API_KEY`.
 
 No key yet? `model="echo"` is a stand-in model that repeats your
 message back, so you can try everything else first. And if you'd

@@ -22,7 +22,7 @@ def test_agent_without_model_raises_config_error_with_suggestions() -> None:
     msg = str(excinfo.value)
     assert "model" in msg
     assert "claude-opus-4-7" in msg
-    assert "gpt-4o" in msg
+    assert "gpt-6-luna" in msg
     assert "echo" in msg
 
 

@@ -52,7 +52,7 @@ from loomflow import (  # noqa: E402
 )
 from loomflow.embeddings import OpenAIEmbedder  # noqa: E402
 
-MODEL = "gpt-4.1-mini"
+MODEL = "gpt-6-luna"
 
 
 def banner(title: str) -> None:

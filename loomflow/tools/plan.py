@@ -37,7 +37,7 @@ Lenient input coercion:
 
 The ``steps`` argument of :func:`plan_write` is coerced from
 whatever the model serialised — provider serializations vary
-wildly, and weaker models (gpt-4.1-mini, etc.) are especially
+wildly, and weaker models are especially
 loose. Accepted shapes:
 
 * native ``list[dict]`` — the ideal shape

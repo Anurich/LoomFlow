@@ -12,7 +12,7 @@ Skipped by default. Opt in with::
 
 The tests are intentionally **fast**, **cheap**, and **few** —
 they're a smoke suite, not an exhaustive matrix. Each one runs
-exactly one short prompt through ``gpt-4.1-mini`` so the whole
+exactly one short prompt through ``gpt-6-luna`` so the whole
 file finishes in well under a minute and costs a fraction of a
 cent. If you find yourself adding expensive scenarios here,
 they probably belong in a separate evaluation harness instead.
@@ -67,7 +67,7 @@ def _openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
     if _KEY:
         monkeypatch.setenv("OPENAI_API_KEY", _KEY)
 
-MODEL = "gpt-4.1-mini"
+MODEL = "gpt-6-luna"
 
 
 # Force the asyncio backend; trio isn't supported by openai's SDK and

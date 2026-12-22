@@ -45,7 +45,7 @@ if not os.environ.get("OPENAI_API_KEY"):
 
 from loomflow import Agent, InMemoryAuditLog, Workflow  # noqa: E402
 
-MODEL = "gpt-4.1-mini"
+MODEL = "gpt-6-luna"
 
 
 # Refund workflow — deterministic three-step process. Each step

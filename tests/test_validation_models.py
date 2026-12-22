@@ -359,6 +359,116 @@ def test_bare_o_series_ids_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
         assert isinstance(_resolve_model(spec), OpenAIModel)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol"],
+)
+def test_models_without_chat_tools_say_so(name: str) -> None:
+    from loomflow.core.errors import PermanentModelError
+    from loomflow.model.openai import _apply_chat_tool_limits
+
+    with pytest.raises(PermanentModelError, match="gpt-6-luna"):
+        _apply_chat_tool_limits(name, {"tools": [{}]})
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
+)
+def test_tools_turn_reasoning_off_where_the_api_needs_it(name: str) -> None:
+    from loomflow.model.openai import _apply_chat_tool_limits
+
+    kwargs: dict[str, object] = {"tools": [{}]}
+    _apply_chat_tool_limits(name, kwargs)
+    assert kwargs["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("name", ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"])
+def test_requested_effort_is_dropped_with_tools_where_the_api_rejects_it(name: str) -> None:
+    from loomflow.model.openai import _apply_chat_tool_limits
+
+    default: dict[str, object] = {"tools": [{}]}
+    _apply_chat_tool_limits(name, default)
+    assert "reasoning_effort" not in default
+    asked: dict[str, object] = {"tools": [{}], "reasoning_effort": "low"}
+    with pytest.warns(UserWarning, match="reasoning_effort='none'"):
+        _apply_chat_tool_limits(name, asked)
+    assert asked["reasoning_effort"] == "none"
+
+
+def test_older_models_keep_effort_with_tools() -> None:
+    from loomflow.model.openai import _apply_chat_tool_limits
+
+    for name in ("gpt-5.2", "gpt-5.1"):
+        kwargs: dict[str, object] = {"tools": [{}], "reasoning_effort": "low"}
+        _apply_chat_tool_limits(name, kwargs)
+        assert kwargs["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("gpt-6.3-astra", 48.0), ("gpt-6.2-astra", 48.0), ("gpt-6.2-sol", 12.0),
+     ("gpt-6.1-terra", 6.0), ("gpt-5.6-sol", 35.0)],
+)
+def test_current_openai_prices(name: str, expected: float) -> None:
+    """OpenAI's pricing page, 2026-12-22: 1M tokens in and 1M out, sent
+    as requests too short for the long-context rate."""
+    from loomflow.model._pricing import estimate_cost
+
+    assert estimate_cost(name, 100_000, 100_000) * 10 == pytest.approx(expected)
+
+
+class _At:
+    """A client whose ``base_url`` points at ``host``."""
+
+    def __init__(self, host: str) -> None:
+        self.base_url = type("URL", (), {"host": host})()
+
+
+def _sys(*texts: str) -> list[dict[str, object]]:
+    return [*({"role": "system", "content": t} for t in texts), {"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize("name", ["gpt-6-luna", "gpt-6.2-sol", "gpt-5.6-luna"])
+def test_instructions_stay_cached_when_recalled_memory_follows(name: str) -> None:
+    from loomflow.model.openai import _mark_instructions_for_cache
+
+    messages = _sys("instructions", "recalled notes")
+    _mark_instructions_for_cache(name, _At("api.openai.com"), messages)
+    assert messages == [
+        {
+            "role": "system",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "instructions",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            ],
+        },
+        *_sys("recalled notes"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "host", "texts"),
+    [
+        ("gpt-5.4-mini", "api.openai.com", ("a", "b")),  # the API rejects it
+        ("gpt-6-luna", "openrouter.ai", ("a", "b")),  # another server
+        ("gpt-6-luna", "api.openai.com.evil.test", ("a", "b")),
+        ("gpt-6-luna", "api.openai.com", ("a",)),  # OpenAI's own breakpoint does
+    ],
+)
+def test_no_cache_breakpoint_where_it_is_rejected_or_not_needed(
+    name: str, host: str, texts: tuple[str, ...]
+) -> None:
+    from loomflow.model.openai import _mark_instructions_for_cache
+
+    messages = _sys(*texts)
+    _mark_instructions_for_cache(name, _At(host), messages)
+    assert messages == _sys(*texts)
+
+
 def test_gpt_6_tool_limits_in_chat_completions() -> None:
     from loomflow.core.errors import PermanentModelError
     from loomflow.model.openai import _apply_chat_tool_limits

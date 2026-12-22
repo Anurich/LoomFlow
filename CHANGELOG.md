@@ -7,6 +7,36 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Tools work on more OpenAI models.** `gpt-5.6-sol`, `gpt-5.6-terra`,
+  `gpt-5.6-luna` and `gpt-6.1-terra` failed with a 400 error as soon as
+  an agent had a tool; reasoning is now turned off on those requests, as
+  OpenAI requires. `gpt-5.5` and `gpt-5.4` failed when you also set
+  `effort=`; it is now dropped, with a warning, on requests that offer
+  tools. `gpt-6.3-astra`, `gpt-6.2-astra` and `gpt-6.2-sol` can't call
+  tools through the API LoomFlow uses, and now say so clearly.
+- **Long instructions are cached again on GPT-5.6 and GPT-6 models.**
+  Once an agent recalled something about the user, OpenAI could no
+  longer reuse its instructions from the cache and billed them as a new
+  cache write on every run (1.25x the input price instead of 0.1x or
+  less). LoomFlow now marks where the instructions end. This affects
+  prompts of 1,024 tokens or more, sent to OpenAI's own API.
+- **Costs for current OpenAI models.** `gpt-5.6-sol` was priced too low
+  ($4 in, $20 out; it is $5 and $30). `gpt-6.3-astra`, `gpt-6.2-astra`,
+  `gpt-6.2-sol` and `gpt-6.1-terra` had no price and counted as free, so
+  a budget couldn't stop them.
+
+### Changed
+
+- **`OpenAIModel()` without a name uses `gpt-6-luna`**, not `gpt-4o`.
+  OpenAI shuts down `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and
+  `gpt-4.1-mini` on 14 January 2027 and names `gpt-6-luna` as the
+  replacement. If your code names one of them, change it before then.
+  The README and examples use `gpt-6-luna` too.
+
 ## [0.28.1] — 2026-12-22
 
 ### Fixed

@@ -166,14 +166,14 @@ async def demo_openai_caching() -> None:
     enables the cache-aware accounting + routing hint but doesn't
     change behaviour on the provider side."""
     print("=" * 60)
-    print("Demo 2 — OpenAI (gpt-4.1-mini) with caching ON + cache_key")
+    print("Demo 2 — OpenAI (gpt-6-luna) with caching ON + cache_key")
     print("=" * 60)
 
     # Dict form: enable + add a cache_key for better routing on
     # shared-prefix requests (OpenAI's prompt_cache_key parameter).
     agent = Agent(
         LARGE_SYSTEM_PROMPT,
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         prompt_caching={
             "enabled": True,
             "cache_key": "demo-session",
@@ -195,6 +195,8 @@ async def demo_openai_caching() -> None:
     )
     print(f"  cost:   ${r1.cost_usd:.4f}")
 
+    # A new cache entry takes a moment before it can be reused.
+    await asyncio.sleep(2)
     print("\nSecond run (cache warm)...")
     r2 = await agent.run(
         "Now describe a typical day in their work.",

@@ -123,7 +123,7 @@ async def main() -> None:
         "transcripts. Be faithful to the source — do not invent "
         "attendees, dates, or action items that are not in the "
         "transcript.",
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
     )
 
     print("\n  Example 4 — Structured outputs\n")

@@ -272,7 +272,7 @@ async def main(backend: str) -> None:
         "search_docs to ground your answer in the indexed knowledge "
         "base; quote the source filename for any factual claim. If "
         "the docs do not cover the question, say so.",
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         tools=[retriever],
     )
 
