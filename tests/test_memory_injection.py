@@ -21,7 +21,13 @@ from loomflow.architecture import Dependencies
 from loomflow.architecture.react import _build_seed_messages
 from loomflow.core.types import Episode, Fact, Message, Role, ToolResult
 from loomflow.governance.budget import NoBudget
-from loomflow.memory.injection import TRUNCATION_MARKER, budget_items, decay_factor, estimate_tokens
+from loomflow.memory.injection import (
+    TRUNCATION_MARKER,
+    budget_items,
+    decay_factor,
+    estimate_tokens,
+    wrap_recalled,
+)
 from loomflow.observability.tracing import NoTelemetry
 from loomflow.runtime.inproc import InProcRuntime
 from loomflow.security.hooks import HookRegistry
@@ -228,7 +234,9 @@ async def test_budget_truncates_oversized_episode_with_marker() -> None:
     ]
     assert TRUNCATION_MARKER in recall.content
     # Item content is capped at the budget (chars/4 heuristic).
-    assert len(recall.content) <= 200 * 4 + 200  # header + marker slack
+    # The fixed text around the items doesn't count against it.
+    frame = len(wrap_recalled("Recalled memory (most relevant first):\n"))
+    assert len(recall.content) - frame <= 200 * 4 + len(TRUNCATION_MARKER)
 
 
 async def test_decay_reorders_equally_relevant_episodes() -> None:
