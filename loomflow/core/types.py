@@ -774,9 +774,17 @@ class Event(BaseModel):
 
 # Provider ``finish_reason`` values that mean the reply is incomplete:
 # cut off by the output-token limit (OpenAI ``length``, Anthropic
-# ``max_tokens`` / ``model_context_window_exceeded``) ...
+# ``max_tokens`` / ``model_context_window_exceeded``), by a stream that
+# ended early (loomflow's ``incomplete``), or because the model couldn't
+# match a strict schema (Anthropic ``schema_enforcement_failed``) ...
 TRUNCATED_FINISH_REASONS: frozenset[str] = frozenset(
-    {"length", "max_tokens", "model_context_window_exceeded"}
+    {
+        "length",
+        "max_tokens",
+        "model_context_window_exceeded",
+        "incomplete",
+        "schema_enforcement_failed",
+    }
 )
 # ... or stopped for policy reasons (OpenAI ``content_filter``,
 # Anthropic ``refusal``).
@@ -850,7 +858,8 @@ class RunResult(BaseModel):
     when caching is disabled or the model doesn't support it. See
     :class:`Usage.cached_input_tokens` for the per-call equivalent."""
     cache_write_tokens: int = 0
-    """Prompt tokens written to cache on this run (Anthropic only)."""
+    """Prompt tokens written to cache on this run (Anthropic, and
+    OpenAI models that bill cache writes)."""
     tokens_out: int = 0
     cost_usd: float = 0.0
     started_at: datetime
@@ -912,9 +921,11 @@ class RunResult(BaseModel):
 
     @property
     def truncated(self) -> bool:
-        """True when the model's last reply was cut off by its output
-        token limit (``finish_reason`` ``length`` / ``max_tokens``):
-        ``output`` is an incomplete answer."""
+        """True when the model's last reply was cut off, usually by its
+        output token limit (``finish_reason`` ``length`` /
+        ``max_tokens``; also ``incomplete``, a stream that ended early,
+        and ``schema_enforcement_failed``): ``output`` is an incomplete
+        answer."""
         return self.finish_reason in TRUNCATED_FINISH_REASONS
 
     @property

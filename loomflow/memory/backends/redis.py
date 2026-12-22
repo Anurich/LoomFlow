@@ -40,8 +40,15 @@ from ...embeddings.hash import HashEmbedder
 from ...embeddings.resolver import warn_hash_embedder_fallback
 from .._user_key import decode_legacy_user_id, encode_user_id
 from ..extraction import _tracking as _extractions
-from ..facts.base import count_facts, delete_blocks, delete_facts
-from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, trim_block, validate_limit
+from ..facts.base import as_utc, count_facts, delete_blocks, delete_facts, is_keyword_only
+from ..hybrid import hybrid_rank_episodes, rank_episodes_by_words
+from ._bounds import (
+    DEFAULT_MAX_BLOCK_CHARS,
+    resolve_max_block_chars,
+    trim_block,
+    utc_range,
+    validate_limit,
+)
 from .inmemory import _DEFAULT_MAX_USERS, _DEFAULT_USER_TTL_SECONDS
 
 DEFAULT_KEY_PREFIX = "jeeves:episode:"
@@ -326,10 +333,14 @@ class RedisMemory:
         user_id: str | None = None,
     ) -> list[Episode]:
         validate_limit(limit)
+        time_range = utc_range(time_range)
         await self.ensure_index()
 
         if not query.strip():
             return await self._recall_recent(limit, time_range, user_id)
+        if is_keyword_only(self._embedder) and not self._use_vector_index:
+            episodes = await self._scan_user_episodes(user_id, time_range)
+            return rank_episodes_by_words(query, episodes, limit)
 
         pairs = await self._recall_pairs(query, limit, time_range, user_id)
         return [ep for ep, _ in pairs]
@@ -343,9 +354,9 @@ class RedisMemory:
     ) -> list[tuple[Episode, float | None]]:
         """Vector recall returning ``(episode, cosine_similarity)``
         pairs, best-first. The index path pushes the ``user_id``
-        partition into RediSearch as a hybrid TAG filter; the Python
-        post-filter below stays as a defensive backstop (and does the
-        real work on the brute-force path)."""
+        partition into RediSearch as a hybrid TAG filter (the Python
+        post-filter below stays as a defensive backstop); the
+        brute-force path only ranks the user's own episodes."""
         query_embedding = await self._embedder.embed(query)
 
         if self._use_vector_index:
@@ -364,7 +375,7 @@ class RedisMemory:
                 # pre-migration anonymous rows still surface.
                 seen_ids = {ep.id for ep, _ in pairs}
                 brute = await self._recall_brute_force(
-                    query_embedding, limit * 8
+                    query_embedding, limit, time_range, user_id
                 )
                 pairs = pairs + [
                     (e, s) for e, s in brute if e.id not in seen_ids
@@ -374,12 +385,8 @@ class RedisMemory:
                     reverse=True,
                 )
         else:
-            # Brute-force scan lacks a native filter; over-fetch so
-            # enough candidates survive the partition / time-range
-            # post-filters (the partition filter applies to the
-            # anonymous bucket too, so over-fetch unconditionally).
             pairs = await self._recall_brute_force(
-                query_embedding, limit * 8
+                query_embedding, limit, time_range, user_id
             )
 
         # Hard namespace partition by ``user_id``.
@@ -459,20 +466,15 @@ class RedisMemory:
         neutral ``1.0`` scores; a no-match query falls through to
         recency with ``0.0``.
         """
-        from ..hybrid import hybrid_rank_episodes
-
         validate_limit(limit)
+        time_range = utc_range(time_range)
         await self.ensure_index()
 
         if not query.strip():
             recent = await self._recall_recent(limit, time_range, user_id)
             return [EpisodeMatch(episode=e, score=1.0) for e in recent]
 
-        episodes = await self._scan_all_episodes()
-        episodes = [e for e in episodes if e.user_id == user_id]
-        if time_range is not None:
-            lo, hi = time_range
-            episodes = [e for e in episodes if lo <= e.occurred_at <= hi]
+        episodes = await self._scan_user_episodes(user_id, time_range)
         candidates = [e for e in episodes if e.embedding is not None]
         if not candidates:
             return []
@@ -484,12 +486,19 @@ class RedisMemory:
             query_embedding=query_embedding,
             alpha=alpha,
             limit=limit,
+            keyword_only=is_keyword_only(self._embedder),
         )
 
     async def _recall_brute_force(
-        self, query_embedding: list[float], limit: int
+        self,
+        query_embedding: list[float],
+        limit: int,
+        time_range: tuple[datetime, datetime] | None,
+        user_id: str | None,
     ) -> list[tuple[Episode, float | None]]:
-        episodes = await self._scan_all_episodes()
+        # Filter before ranking: a cut taken over every tenant's
+        # episodes could leave this user none of theirs.
+        episodes = await self._scan_user_episodes(user_id, time_range)
         scored: list[tuple[float, Episode]] = []
         for ep in episodes:
             if ep.embedding is None:
@@ -504,13 +513,18 @@ class RedisMemory:
         time_range: tuple[datetime, datetime] | None,
         user_id: str | None,
     ) -> list[Episode]:
-        episodes = await self._scan_all_episodes()
-        episodes = [e for e in episodes if e.user_id == user_id]
+        episodes = await self._scan_user_episodes(user_id, time_range)
+        episodes.sort(key=lambda e: e.occurred_at, reverse=True)
+        return episodes[:limit]
+
+    async def _scan_user_episodes(
+        self, user_id: str | None, time_range: tuple[datetime, datetime] | None
+    ) -> list[Episode]:
+        episodes = [e for e in await self._scan_all_episodes() if e.user_id == user_id]
         if time_range is not None:
             lo, hi = time_range
             episodes = [e for e in episodes if lo <= e.occurred_at <= hi]
-        episodes.sort(key=lambda e: e.occurred_at, reverse=True)
-        return episodes[:limit]
+        return episodes
 
     async def _scan_all_episodes(self) -> list[Episode]:
         cursor: int = 0
@@ -638,6 +652,8 @@ class RedisMemory:
         session_id: str | None = None,
         before: datetime | None = None,
     ) -> int:
+        if before is not None:
+            before = as_utc(before)
         # A background extraction of an erased episode would write
         # its facts back after this returns.
         await _extractions.stop_extractions(

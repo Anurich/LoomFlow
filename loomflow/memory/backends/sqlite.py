@@ -67,9 +67,16 @@ from ...embeddings.mismatch import (
 )
 from ...embeddings.resolver import warn_hash_embedder_fallback
 from ..extraction import _tracking as _extractions
-from ..facts.base import FactStore, count_facts, delete_facts
+from ..facts.base import FactStore, as_utc, count_facts, delete_facts, is_keyword_only
 from ..facts.sqlite import SqliteFactStore, open_target
-from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, trim_block, validate_limit
+from ..hybrid import hybrid_rank_episodes, rank_texts_by_words
+from ._bounds import (
+    DEFAULT_MAX_BLOCK_CHARS,
+    resolve_max_block_chars,
+    trim_block,
+    utc_range,
+    validate_limit,
+)
 
 __all__ = ["SqliteMemory"]
 
@@ -692,12 +699,15 @@ class SqliteMemory:
         user_id: str | None = None,
     ) -> list[Episode]:
         validate_limit(limit)
+        time_range = utc_range(time_range)
         # Footgun protection — see ``InMemoryMemory.recall``.
         if user_id is None:
             await self._maybe_warn_isolation()
 
         if not query.strip():
             return await self._recall_recent(limit, time_range, user_id)
+        if is_keyword_only(self._embedder):
+            return await self._recall_by_words(query, limit, time_range, user_id)
 
         pairs = await self._recall_pairs(query, limit, time_range, user_id)
         return [ep for ep, _ in pairs]
@@ -761,9 +771,8 @@ class SqliteMemory:
         with neutral ``1.0`` scores; a query that matches nothing falls
         through to recency with ``0.0``.
         """
-        from ..hybrid import hybrid_rank_episodes
-
         validate_limit(limit)
+        time_range = utc_range(time_range)
         # Footgun protection — mirror ``recall``.
         if user_id is None:
             await self._maybe_warn_isolation()
@@ -797,8 +806,43 @@ class SqliteMemory:
             query_embedding=query_vector,
             alpha=alpha,
             limit=limit,
+            keyword_only=is_keyword_only(self._embedder),
             embeddings=embeddings,
         )
+
+    async def _recall_by_words(
+        self,
+        query: str,
+        limit: int,
+        time_range: tuple[datetime, datetime] | None,
+        user_id: str | None,
+    ) -> list[Episode]:
+        """Recall for the hash embedder: episodes sharing words with
+        the query first, then the most recent."""
+        rows = await anyio.to_thread.run_sync(self._scan_texts_sync, user_id, time_range)
+        best = await anyio.to_thread.run_sync(
+            rank_texts_by_words, query, [f"{r[1]}\n{r[2]}" for r in rows], limit
+        )
+        ids = [rows[i][0] for i in best]
+        full = await anyio.to_thread.run_sync(self._fetch_episodes_sync, ids)
+        return [_row_to_episode(full[eid]) for eid in ids if eid in full]
+
+    def _scan_texts_sync(
+        self,
+        user_id: str | None,
+        time_range: tuple[datetime, datetime] | None,
+    ) -> list[tuple[str, str, str]]:
+        """``(id, input, output)`` for the user's partition, newest first."""
+        with self._connect() as conn:
+            sql = "SELECT id, input, output FROM episodes WHERE user_id IS ?"
+            params: list[Any] = [user_id]
+            if time_range is not None:
+                sql += " AND occurred_at >= ? AND occurred_at <= ?"
+                params.extend(
+                    [_to_epoch(time_range[0]), _to_epoch(time_range[1])]
+                )
+            sql += " ORDER BY occurred_at DESC, rowid DESC"
+            return conn.execute(sql, params).fetchall()
 
     async def _recall_recent(
         self,
@@ -964,22 +1008,24 @@ class SqliteMemory:
         appear in the result dict — the caller's ``.get(ep.id, [])``
         handles the missing-key case as "no transcript captured."
 
-        One query for N episodes (parameter-binding via the IN
-        clause) rather than N round-trips. SQLite has a default
-        max-parameter-count of 999; we don't expect ``limit=20``
-        runs to push anywhere close to that.
+        One query per 500 episodes (parameter-binding via the IN
+        clause) rather than N round-trips: SQLite has a default
+        max-parameter-count of 999.
         """
+        rows: list[tuple[str, int, str]] = []
         if not episode_ids:
             return {}
         with self._connect() as conn:
-            placeholders = ",".join("?" * len(episode_ids))
-            rows = conn.execute(
-                "SELECT episode_id, sequence, message_json "
-                "FROM episode_tool_transcripts "
-                f"WHERE episode_id IN ({placeholders}) "
-                "ORDER BY episode_id, sequence",
-                episode_ids,
-            ).fetchall()
+            for start in range(0, len(episode_ids), 500):
+                batch = episode_ids[start : start + 500]
+                placeholders = ",".join("?" * len(batch))
+                rows += conn.execute(
+                    "SELECT episode_id, sequence, message_json "
+                    "FROM episode_tool_transcripts "
+                    f"WHERE episode_id IN ({placeholders}) "
+                    "ORDER BY episode_id, sequence",
+                    batch,
+                ).fetchall()
         result: dict[str, list[Message]] = {}
         for ep_id, _seq, msg_json in rows:
             result.setdefault(ep_id, []).append(
@@ -1046,6 +1092,8 @@ class SqliteMemory:
         session_id: str | None = None,
         before: datetime | None = None,
     ) -> int:
+        if before is not None:
+            before = as_utc(before)
         # A background extraction of an erased episode would write
         # its facts back after this returns.
         await _extractions.stop_extractions(
@@ -1113,6 +1161,11 @@ class SqliteMemory:
             self._scan_episodes_sync, user_id, None
         )
         episodes = [_row_to_episode(r) for r in rows]
+        transcripts = await anyio.to_thread.run_sync(
+            self._fetch_transcripts_sync, [ep.id for ep in episodes]
+        )
+        for ep in episodes:
+            ep.tool_transcript = transcripts.get(ep.id)
         facts: list[Fact] = []
         if self.facts is not None:
             facts = list(

@@ -36,7 +36,7 @@ measure size in tokens instead of characters.
 chunk is ever longer. (The one exception: a piece of a split table
 or code block also carries the repeated header / fence lines, which
 are counted, so it exceeds the bound only when those plus a single
-row or line don't fit.) ``chunk_overlap`` is an upper bound too, and
+row don't fit.) ``chunk_overlap`` is an upper bound too, and
 overlap is made of *whole pieces* (words, sentences, paragraphs —
 whatever the text was split on), never a cut through the middle of
 one. Consecutive chunks therefore share up to ``chunk_overlap``
@@ -161,7 +161,10 @@ def _token_starts(tokenizer: Any, text: str) -> tuple[str, list[int]]:
     """Tokenize ``text``; return the text the offsets refer to and the
     character offset each token starts at."""
     if hasattr(tokenizer, "decode_with_offsets"):  # tiktoken
-        decoded, offsets = tokenizer.decode_with_offsets(tokenizer.encode(text))
+        # A document may mention "<|endoftext|>": that is text here, not
+        # a control token (tiktoken raises on it by default).
+        tokens = tokenizer.encode(text, disallowed_special=())
+        decoded, offsets = tokenizer.decode_with_offsets(tokens)
         return decoded, list(offsets)
     encoding = None
     encode = getattr(tokenizer, "encode", None)
@@ -478,7 +481,7 @@ class RecursiveChunker:
 # ---------------------------------------------------------------------------
 
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+_HEADING_RE = re.compile(r"^(#{1,6})[^\S\n]+(\S(?:.*\S)?)[^\S\n]*$", re.MULTILINE)
 # An underlined heading: one line of text, then a line of ``=`` (level
 # 1) or ``-`` (level 2), with a blank line (or the start) above it.
 _SETEXT_RULE_RE = re.compile(r"(=+|-{2,})[ \t]*\Z")
@@ -619,7 +622,8 @@ class MarkdownChunker:
 
     * **Prose** goes through :class:`RecursiveChunker`.
     * **A fenced code block** stays whole when it fits. A longer one
-      is split between lines, and every piece is wrapped in the
+      is split between lines (inside a line only when that line alone
+      is too long, as in minified files), and every piece is wrapped in the
       block's own fence (with its language), so each is valid
       markdown on its own.
     * **A table** stays whole when it fits. A longer one is split
@@ -880,6 +884,24 @@ class MarkdownChunker:
                 limit = budget
         return groups
 
+    def _pieces(self, text: str, start: int, end: int, budget: int, size: int) -> list[Span]:
+        """``text[start:end]`` whole when it measures at most
+        ``budget``, else cut into pieces of at most ``size``, at a word
+        where one ends in the second half of the piece."""
+        if self._len(text[start:end]) <= budget:
+            return [(start, end)]
+        cutter = RecursiveChunker(size, 0, length_function=self.length_function)
+        pieces: list[Span] = []
+        at = start
+        while at < end:
+            stop = cutter._fit(text, at, end, size)
+            if stop < end:
+                space = text.rfind(" ", at + (stop - at) // 2, stop)
+                stop = space + 1 if space != -1 else stop
+            pieces.append((at, stop))
+            at = stop
+        return pieces
+
     def _split_code(
         self, text: str, start: int, end: int, lead: _Unit | None = None
     ) -> list[_Unit]:
@@ -897,6 +919,8 @@ class MarkdownChunker:
         room = budget - self._len(prefix)
         if room < budget // 2:  # the heading leaves too little: keep it apart
             prefix, lead, room = "", None, budget
+        # A line over the budget is cut too: a minified file is one line.
+        body = [piece for a, b in body for piece in self._pieces(text, a, b, budget, room)]
         units = [
             _Unit(a, b, f"{opening}\n{text[a:b]}\n{closing}", "code")
             for a, b in self._groups(text, body, budget, room)

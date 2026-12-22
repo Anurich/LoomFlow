@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ..core._loop_clients import LoopClients, loop_bound_http
 from ._batching import (
     DEFAULT_MAX_CONCURRENCY,
     _resolve_batch_size,
@@ -61,6 +62,7 @@ class OpenAIEmbedder:
         self.max_concurrency: int = _resolve_concurrency(max_concurrency)
 
         if client is not None:
+            self._clients = LoopClients(None)
             self._client = client
         else:
             try:
@@ -70,15 +72,26 @@ class OpenAIEmbedder:
                     "OpenAI SDK not installed. "
                     "Install with: pip install 'loomflow[openai]'"
                 ) from exc
-            self._client = AsyncOpenAI(
-                api_key=api_key or os.environ.get("OPENAI_API_KEY"),
-            )
+            resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+
+            def build() -> Any:
+                kwargs: dict[str, Any] = {}
+                try:
+                    from openai import DefaultAsyncHttpxClient
+                except ImportError:  # an SDK too old to export it
+                    pass
+                else:
+                    kwargs["http_client"] = loop_bound_http(DefaultAsyncHttpxClient)
+                return AsyncOpenAI(api_key=resolved_key, **kwargs)
+
+            self._clients = LoopClients(build)
+            self._client = self._clients.first
 
     async def embed(self, text: str) -> list[float]:
         kwargs: dict[str, Any] = {"model": self.name, "input": text}
         if self._explicit_dimensions is not None:
             kwargs["dimensions"] = self._explicit_dimensions
-        result = await self._client.embeddings.create(**kwargs)
+        result = await self._clients.get(self._client).embeddings.create(**kwargs)
         embedding = result.data[0].embedding
         return list(embedding)
 
@@ -95,7 +108,7 @@ class OpenAIEmbedder:
         kwargs: dict[str, Any] = {"model": self.name, "input": texts}
         if self._explicit_dimensions is not None:
             kwargs["dimensions"] = self._explicit_dimensions
-        result = await self._client.embeddings.create(**kwargs)
+        result = await self._clients.get(self._client).embeddings.create(**kwargs)
         # OpenAI tags each embedding with the index of its input;
         # sort on it rather than trusting the response order.
         items = list(result.data)

@@ -71,7 +71,9 @@ class Dataset:
         """Load a dataset from a JSONL file (one Case object per line)."""
         cases: list[Case] = []
         text = Path(path).read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        # Not ``splitlines()``: it also breaks at U+2028, U+2029 and U+0085,
+        # which JSON strings may hold as they are.
+        for lineno, line in enumerate(text.split("\n"), start=1):
             stripped = line.strip()
             if not stripped:
                 continue

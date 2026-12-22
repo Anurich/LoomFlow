@@ -25,8 +25,14 @@ long as an ``http=`` object is injected (the pattern the tests use).
 from __future__ import annotations
 
 import inspect
+import logging
+import time
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
+import anyio
+
+from ..core._loop_clients import LoopClients
 from ..core.ids import new_id
 from ..tools.registry import Tool
 from .types import (
@@ -44,8 +50,12 @@ from .types import (
 
 __all__ = ["A2AClient"]
 
+_log = logging.getLogger("loomflow.a2a")
+
 _CARD_PATH = "/.well-known/agent-card.json"
 _LEGACY_CARD_PATH = "/.well-known/agent.json"
+_CONNECT_TIMEOUT_S = 10.0
+_MAX_POLL_S = 5.0
 
 
 def _accepts_headers(method: Any) -> bool:
@@ -84,6 +94,10 @@ class A2AClient:
     lazily on first use (``pip install httpx`` or
     ``pip install 'loomflow[a2a]'``); call :meth:`aclose` to release
     it, or use the client as an async context manager.
+
+    ``timeout`` is how long :meth:`send` waits for the remote agent, in
+    seconds (``None`` = no limit). An injected ``http`` keeps its own
+    request timeout.
     """
 
     def __init__(
@@ -92,12 +106,16 @@ class A2AClient:
         *,
         http: Any | None = None,
         protocol_version: Literal["auto", "1.0", "0.3"] = "auto",
+        timeout: float | None = 300.0,
     ) -> None:
         if protocol_version not in ("auto", "1.0", "0.3"):
             raise ValueError("protocol_version must be 'auto', '1.0' or '0.3'")
         self._base_url = base_url.rstrip("/")
         self._http = http
+        self._clients = LoopClients(None)
         self._owns_http = False
+        self._timeout = timeout
+        self._card: AgentCard | None = None
         self._pinned = protocol_version != "auto"
         self._version = "1.0" if protocol_version == "auto" else protocol_version
 
@@ -112,7 +130,7 @@ class A2AClient:
     async def aclose(self) -> None:
         """Close the lazily created httpx client (no-op for injected http)."""
         if self._owns_http and self._http is not None:
-            await _maybe_await(self._http.aclose())
+            await _maybe_await(self._clients.get(self._http).aclose())
             self._http = None
             self._owns_http = False
 
@@ -125,9 +143,12 @@ class A2AClient:
                     "A2AClient needs httpx for network calls — "
                     "pip install httpx (or: pip install 'loomflow[a2a]')"
                 ) from exc
-            self._http = httpx.AsyncClient()
+            # httpx's default (5 s to answer) is shorter than most runs.
+            timeout = httpx.Timeout(self._timeout, connect=_CONNECT_TIMEOUT_S)
+            self._clients = LoopClients(lambda: httpx.AsyncClient(timeout=timeout))
+            self._http = self._clients.first
             self._owns_http = True
-        return self._http
+        return self._clients.get(self._http)
 
     # -- protocol calls ------------------------------------------------------
 
@@ -135,7 +156,9 @@ class A2AClient:
         """GET the agent's discovery card.
 
         Tries the v1.0 well-known path first, falling back to the
-        legacy ``agent.json`` path on 404.
+        legacy ``agent.json`` path on 404. Later calls go to the
+        endpoint the card names for the protocol version, when it is on
+        this client's host.
         """
         http = self._ensure_http()
         response = await _maybe_await(http.get(self._base_url + _CARD_PATH))
@@ -143,7 +166,28 @@ class A2AClient:
             response = await _maybe_await(http.get(self._base_url + _LEGACY_CARD_PATH))
         if response.status_code != 200:
             raise A2AError(f"agent card fetch failed: HTTP {response.status_code}")
-        return AgentCard.model_validate(await _maybe_await(response.json()))
+        card = AgentCard.model_validate(await _maybe_await(response.json()))
+        self._card = card
+        return card
+
+    def _endpoint(self) -> str:
+        default = self._base_url + "/"
+        advertised = self._card.endpoint(self._version) if self._card is not None else None
+        if not advertised:
+            return default
+        ours, theirs = urlsplit(self._base_url), urlsplit(advertised)
+        if theirs.hostname != ours.hostname or theirs.scheme not in ("http", "https"):
+            # Requests can carry credentials meant for our host only.
+            _log.warning(
+                "the A2A card at %s names an endpoint on another host (%s); still using %s. "
+                "Pass that URL to A2AClient to use it.", self._base_url, advertised, default,
+            )
+            self._card = None
+            return default
+        if theirs.scheme != ours.scheme or theirs.netloc != ours.netloc:
+            # A server behind a proxy sees its inner scheme and port.
+            return theirs._replace(scheme=ours.scheme, netloc=ours.netloc).geturl()
+        return advertised
 
     @property
     def protocol_version(self) -> str:
@@ -155,12 +199,13 @@ class A2AClient:
         http = self._ensure_http()
         payload = {"jsonrpc": "2.0", "id": new_id("rpc"), "method": method, "params": params}
         post = http.post
+        endpoint = self._endpoint()
         if _accepts_headers(post):
             request = post(
-                self._base_url + "/", json=payload, headers={"A2A-Version": self._version}
+                endpoint, json=payload, headers={"A2A-Version": self._version}
             )
         else:  # a minimal injected http object: post(url, json=...)
-            request = post(self._base_url + "/", json=payload)
+            request = post(endpoint, json=payload)
         response = await _maybe_await(request)
         if response.status_code != 200:
             raise A2AError(f"{method} failed: HTTP {response.status_code}")
@@ -182,8 +227,12 @@ class A2AClient:
         Pass the same ``context_id`` across calls to hold one remote
         conversation (the server maps it to its session). Raises
         :class:`A2AError` on JSON-RPC errors, malformed results, and
-        tasks that come back ``failed``.
+        tasks that don't complete: ``failed``, ``rejected``,
+        ``canceled``, or waiting for someone (``input-required``,
+        ``auth-required``). A task the remote still works on is polled
+        until it ends or ``timeout`` runs out.
         """
+        started = time.monotonic()
         message = text_message("user", text, contextId=context_id).model_dump(exclude_none=True)
         try:
             result = await self._send(message)
@@ -205,16 +254,32 @@ class A2AClient:
             return message_text(Message.model_validate(result))
         raw_task = result.get("task", result)
         task = Task.model_validate(from_v1(raw_task, kind="task"))
-        if task.status.state == "failed":
-            detail = message_text(task.status.message) if task.status.message else ""
-            raise A2AError(f"remote task failed{': ' + detail if detail else ''}")
+        wait = 0.5
+        while task.status.state in ("submitted", "working"):
+            if self._timeout is not None and time.monotonic() - started + wait > self._timeout:
+                raise A2AError(
+                    f"remote task {task.id} is still {task.status.state} after {self._timeout}s"
+                )
+            await anyio.sleep(wait)
+            wait = min(wait * 2, _MAX_POLL_S)
+            polled = await self._call(
+                "GetTask" if self._version == "1.0" else "tasks/get", {"id": task.id}
+            )
+            if not isinstance(polled, dict):
+                raise A2AError("send: task is not an object")
+            task = Task.model_validate(from_v1(polled.get("task", polled), kind="task"))
+        note = message_text(task.status.message) if task.status.message else ""
+        if task.status.state != "completed":
+            what = "failed" if task.status.state == "failed" else f"is {task.status.state}"
+            raise A2AError(f"remote task {what}{': ' + note if note else ''}")
         texts = [
             part.text
             for artifact in task.artifacts
             for part in artifact.parts
             if part.kind == "text" and isinstance(part.text, str)
         ]
-        return "\n".join(texts)
+        # Some agents answer in the status message, with no artifact.
+        return "\n".join(texts) if texts else note
 
     async def _send(self, message: dict[str, Any]) -> Any:
         if self._version == "1.0":

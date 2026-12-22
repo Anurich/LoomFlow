@@ -33,8 +33,8 @@ Pattern
       output that addresses the critique. The new output replaces
       the old.
 
-3. **Max rounds reached without approval.** Return the current
-   output. Best we have.
+3. **Max rounds reached without approval.** Return the draft the
+   critic scored highest (the latest one on a tie).
 
 Replay correctness
 ------------------
@@ -194,8 +194,8 @@ class ActorCritic:
         # Persistent-subagent wiring — when Team.actor_critic built us
         # with ``persistent_subagents=True``, actor and critic each
         # run under their handle's stable session_id. All rounds within
-        # a single Agent.run() AND across multiple runs reuse the same
-        # session, so the critic remembers what it already flagged and
+        # a single Agent.run(), and the runs of one conversation, reuse
+        # the same session, so the critic remembers what it already flagged and
         # the actor remembers what it already refined.
         self._worker_registry = worker_registry
         self._role_to_worker_id = role_to_worker_id
@@ -319,6 +319,9 @@ class ActorCritic:
             phase="generate",
         )
 
+        best_score = -1.0
+        best_output = current_output
+
         # === Critique → refine loop ===
         for round_num in range(1, self._max_rounds + 1):
             blocked, gate_events = await budget_gate(deps, session)
@@ -384,6 +387,9 @@ class ActorCritic:
                 summary=critique.summary,
             )
 
+            if critique.score >= best_score:
+                best_score, best_output = critique.score, current_output
+
             if critique.score >= self._threshold:
                 yield Event.architecture_event(
                     session.id,
@@ -393,12 +399,17 @@ class ActorCritic:
                 )
                 return
 
+            # Not approved: from here on, any exit before another draft
+            # exists hands back the best one, not the latest.
+            session.output = best_output
+
             if round_num >= self._max_rounds:
                 yield Event.architecture_event(
                     session.id,
                     "actor_critic.max_rounds_reached",
                     rounds=round_num,
                     final_score=critique.score,
+                    best_score=best_score,
                 )
                 return
 

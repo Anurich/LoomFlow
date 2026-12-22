@@ -39,8 +39,9 @@ def _stringify(cell: Any) -> str:
         midnight = not (cell.hour or cell.minute or cell.second or cell.microsecond)
         s = cell.date().isoformat() if midnight else cell.isoformat(sep=" ")
     elif isinstance(cell, float):
-        # 0.1 + 0.2 is stored as 0.30000000000000004
-        s = str(int(cell)) if cell.is_integer() and abs(cell) < 1e15 else repr(round(cell, 10))
+        # 0.1 + 0.2 is stored as 0.30000000000000004: keep the 15
+        # digits Excel does, whatever the size of the number.
+        s = str(int(cell)) if cell.is_integer() and abs(cell) < 1e15 else repr(float(f"{cell:.15g}"))
     else:
         s = str(cell)
     return s.replace("|", "\\|").replace("\n", " ")

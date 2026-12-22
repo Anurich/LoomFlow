@@ -8,6 +8,7 @@ pool so we don't need a live database. Live integration is gated on
 
 from __future__ import annotations
 
+import contextlib
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -63,6 +64,9 @@ class _FakeConn:
     async def execute(self, sql: str, *args: Any) -> str:
         self._store.executed.append((sql, args))
         return "OK"
+
+    def transaction(self, **_: Any) -> Any:
+        return contextlib.nullcontext()
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         self._store.queried.append((sql, args))
@@ -292,14 +296,19 @@ async def test_postgres_memory_init_schema_runs_fact_store_schema_too() -> None:
 async def test_live_postgres_fact_store_roundtrip() -> None:  # pragma: no cover
     pytest.importorskip("asyncpg")
     dsn = os.environ["JEEVES_TEST_PG_DSN"]
-    store = await PostgresFactStore.connect(
+    # A predicate per run, so earlier runs' rows don't interfere.
+    predicate = f"lives_in_{uuid.uuid4().hex[:8]}"
+    connected = await PostgresFactStore.connect(
         dsn, embedder=HashEmbedder(dimensions=16)
+    )
+    store = PostgresFactStore(
+        connected._pool,
+        embedder=HashEmbedder(dimensions=16),
+        single_valued_predicates=[predicate],
     )
     try:
         await store.init_schema()
         base = datetime(2026, 1, 1, tzinfo=UTC)
-        # A predicate per run, so earlier runs' rows don't interfere.
-        predicate = f"lives_in_{uuid.uuid4().hex[:8]}"
         await store.append(_fact(predicate=predicate, object_="Tokyo", valid_from=base))
         await store.append(
             _fact(

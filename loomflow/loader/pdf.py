@@ -70,7 +70,8 @@ _MD_ESCAPE_RE = re.compile(r"\\([_*#<>\[\]()!`~|\\])")
 # the bullet of a symbol font).
 _BULLET_RE = re.compile(r"^\s*(?:[•‣◦▪▫●○■□·∙➢➤►▶–—]|\(cid:\d+\))\s+")
 _CID_RE = re.compile(r"\(cid:\d+\)")
-_DIGITS_RE = re.compile(r"\d+")
+# A whole number on its own, not part of a price, a date or a code.
+_PAGE_NUMBER_RE = re.compile(r"(?<![\w.,:/$€£#-])\d{1,5}(?![\w:%-]|[.,/]\d)")
 
 
 def _unescape_markdown(text: str) -> str:
@@ -202,11 +203,13 @@ def _assemble(
 def _strip_repeated(pages: list[list[str]]) -> list[list[str]]:
     """Remove blocks that repeat at the top or bottom of the pages:
     running headers, footers, page numbers ("Page 3 of 9" and
-    "Page 4 of 9" count as the same line).
+    "Page 4 of 9" count as the same line, because the number that
+    differs counts the pages).
 
     Cautious on purpose: it needs three pages to tell furniture from
     content, the line must sit at the edge of most of them, and a
-    heading, a table or a list is never removed.
+    heading, a table, a list or a line whose numbers differ in any
+    other way ("Total due: $120.50") is never removed.
     """
     if len(pages) < 3:
         return pages
@@ -214,15 +217,24 @@ def _strip_repeated(pages: list[list[str]]) -> list[list[str]]:
     def furniture(block: str) -> bool:
         return len(block) <= 100 and not block.lstrip().startswith(("#", "|", "- ", "<"))
 
-    def key(block: str) -> str:
-        return _DIGITS_RE.sub("#", " ".join(block.split())).lower()
+    def keys(block: str, page: int) -> set[str]:
+        """The line as it is, and with each number that could be the
+        page's own replaced by its distance from the page index."""
+        line = " ".join(block.split()).lower()
+        found = {line}
+        for number in list(_PAGE_NUMBER_RE.finditer(line))[:4]:
+            offset = int(number.group()) - page
+            found.add(f"{line[: number.start()]}#{offset}#{line[number.end() :]}")
+        return found
 
     def edges(blocks: list[str]) -> set[int]:
         return set(range(min(2, len(blocks)))) | set(range(max(0, len(blocks) - 2), len(blocks)))
 
     seen: Counter[str] = Counter()
-    for blocks in pages:
-        seen.update({key(blocks[i]) for i in edges(blocks) if furniture(blocks[i])})
+    for page, blocks in enumerate(pages):
+        seen.update(
+            {k for i in edges(blocks) if furniture(blocks[i]) for k in keys(blocks[i], page)}
+        )
     needed = max(2, -(-len(pages) * 3 // 5))  # at least 60% of the pages
     repeated = {k for k, n in seen.items() if n >= needed and k}
     if not repeated:
@@ -231,9 +243,9 @@ def _strip_repeated(pages: list[list[str]]) -> list[list[str]]:
         [
             b
             for i, b in enumerate(blocks)
-            if not (i in edges(blocks) and furniture(b) and key(b) in repeated)
+            if not (i in edges(blocks) and furniture(b) and keys(b, page) & repeated)
         ]
-        for blocks in pages
+        for page, blocks in enumerate(pages)
     ]
 
 

@@ -79,10 +79,13 @@ from ..core.types import Event, Message, Role, Usage
 from .base import AgentSession, Dependencies
 from .helpers import (
     budget_gate,
+    build_task_context,
     consume_usage,
     parse_score,
+    raise_from_task_group,
     resolve_role_model,
     text_only_model_call,
+    with_role_prompt,
 )
 
 if TYPE_CHECKING:
@@ -271,6 +274,7 @@ class TreeOfThoughts:
         frontier: list[ThoughtNode] = [root]
         # The deepest evaluated level: the winner comes from here.
         last_level: list[ThoughtNode] = []
+        context: list[Message] = []
 
         yield Event.architecture_event(
             session.id,
@@ -286,6 +290,10 @@ class TreeOfThoughts:
                 yield gate_event
             if blocked:
                 break
+            if not context:
+                # The agent's instructions, memory and conversation, for
+                # the proposer and the synthesizer.
+                context = await build_task_context(deps, session, prompt)
 
             yield Event.architecture_event(
                 session.id,
@@ -321,12 +329,13 @@ class TreeOfThoughts:
                 idx: int, parent: ThoughtNode
             ) -> None:
                 chain = _chain_to_root(all_nodes, parent)
-                msgs = _proposer_messages(
+                role, ask = _proposer_messages(
                     self._proposer_prompt,
                     prompt,
                     chain,
                     self._branch_factor,
                 )
+                msgs = with_role_prompt(context, role.content, ask.content)  # noqa: B023
                 text, usage = await text_only_model_call(
                     deps,
                     f"tot_propose_d{depth}_p{parent.id}",  # noqa: B023
@@ -336,9 +345,13 @@ class TreeOfThoughts:
                 propose_results[idx] = (text, usage)  # noqa: B023
 
             if self._parallel:
-                async with anyio.create_task_group() as tg:
-                    for idx, parent in enumerate(parents):
-                        tg.start_soon(_propose_for_parent, idx, parent)
+                try:
+                    async with anyio.create_task_group() as tg:
+                        for idx, parent in enumerate(parents):
+                            tg.start_soon(_propose_for_parent, idx, parent)
+                except BaseExceptionGroup as group:
+                    # A model error is raised as itself, not in a group.
+                    raise_from_task_group(group)
             else:
                 for idx, parent in enumerate(parents):
                     await _propose_for_parent(idx, parent)
@@ -417,9 +430,12 @@ class TreeOfThoughts:
                 eval_results[idx] = (parse_score(text), usage)  # noqa: B023
 
             if self._parallel:
-                async with anyio.create_task_group() as tg:
-                    for idx, cand in enumerate(candidates):
-                        tg.start_soon(_eval_one, idx, cand)
+                try:
+                    async with anyio.create_task_group() as tg:
+                        for idx, cand in enumerate(candidates):
+                            tg.start_soon(_eval_one, idx, cand)
+                except BaseExceptionGroup as group:
+                    raise_from_task_group(group)
             else:
                 for idx, cand in enumerate(candidates):
                     await _eval_one(idx, cand)
@@ -509,20 +525,14 @@ class TreeOfThoughts:
                 f"Step {i + 1}: {n.content}"
                 for i, n in enumerate(steps)
             )
-            synth_msgs = [
-                Message(
-                    role=Role.SYSTEM,
-                    content=self._synthesizer_prompt,
-                ),
-                Message(
-                    role=Role.USER,
-                    content=(
-                        f"Problem:\n{prompt}\n\n"
-                        f"Selected reasoning chain:\n{steps_text}\n\n"
-                        f"Produce the final answer."
-                    ),
-                ),
-            ]
+            synth_msgs = with_role_prompt(
+                context,
+                self._synthesizer_prompt,
+                f"Problem:\n{prompt}\n\n"
+                f"Selected reasoning chain:\n{steps_text}\n\n"
+                f"Produce the final answer.",
+                final=True,
+            )
             synth_text, synth_usage = await text_only_model_call(
                 deps,
                 "tot_synthesize",

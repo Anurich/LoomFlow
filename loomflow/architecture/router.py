@@ -48,18 +48,22 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.context import inherit_ambient_memory
-from ..core.types import Event, Message, Role
+from ..core.types import Event
 from .base import AgentSession, Dependencies
 from .helpers import (
     SubagentInvocation,
+    budget_gate,
+    build_task_context,
     consume_usage,
     consume_worker_usage,
+    fill_template,
     text_only_model_call,
     usage_from_result_dict,
+    with_role_prompt,
 )
 
 if TYPE_CHECKING:
@@ -195,6 +199,12 @@ class Router:
         deps: Dependencies,
         prompt: str,
     ) -> AsyncIterator[Event]:
+        blocked, gate_events = await budget_gate(deps, session)
+        for gate_event in gate_events:
+            yield gate_event
+        if blocked:
+            return
+
         # === 1. Classify ===
         if self._decider is not None:
             # System One path: one Choice over the route registry.
@@ -234,13 +244,15 @@ class Router:
                 f"  - {r.name}: {r.description or '(no description)'}"
                 for r in self._routes
             )
-            classifier_prompt = self._classifier_prompt.format(
-                route_descriptions=descriptions
+            classifier_prompt = fill_template(
+                self._classifier_prompt, route_descriptions=descriptions
             )
-            msgs = [
-                Message(role=Role.SYSTEM, content=classifier_prompt),
-                Message(role=Role.USER, content=prompt),
-            ]
+            # With the agent's instructions, memory and conversation, so
+            # "and the other one?" is routed by what it refers to.
+            msgs = with_role_prompt(
+                await build_task_context(deps, session, prompt),
+                classifier_prompt,
+            )
             classification_text, usage = await text_only_model_call(
                 deps, "router_classify", msgs
             )
@@ -293,6 +305,18 @@ class Router:
                 f"Parsed route: {parsed_route!r}, "
                 f"confidence: {confidence:.2f}."
             )
+            return
+
+        # The classification may have used up the budget: check again
+        # before a specialist (with a budget of its own) starts.
+        # (Budget only: the specialist's model calls are paced by its own
+        # rate limiter.)
+        blocked, gate_events = await budget_gate(
+            replace(deps, fast_rate_limit=True), session
+        )
+        for gate_event in gate_events:
+            yield gate_event
+        if blocked:
             return
 
         yield Event.architecture_event(

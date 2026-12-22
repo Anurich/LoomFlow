@@ -21,6 +21,7 @@ fact's ``valid_from``.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,7 +32,15 @@ from ...core.types import Fact, _normalize_predicate
 from ...embeddings.hash import HashEmbedder
 from ...vectorstore.chroma import get_or_create_cosine_collection
 from .._user_key import decode_legacy_user_id, encode_user_id, user_id_where_clause
-from .base import plan_supersession
+from .base import (
+    SingleValued,
+    as_utc,
+    fetch_unique,
+    is_keyword_only,
+    plan_supersession,
+    rank_facts_by_words,
+    resolve_single_valued,
+)
 
 DEFAULT_FACTS_COLLECTION = "jeeves_facts"
 
@@ -45,12 +54,14 @@ class ChromaFactStore:
         *,
         embedder: Embedder | None = None,
         collection_name: str = DEFAULT_FACTS_COLLECTION,
+        single_valued_predicates: SingleValued = None,
     ) -> None:
         self._client = client
         self._embedder: Embedder = (
             embedder if embedder is not None else HashEmbedder()
         )
         self._collection_name = collection_name
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._collection: Any | None = None
         self._lock = anyio.Lock()
 
@@ -135,7 +146,8 @@ class ChromaFactStore:
                 )
             }
             closes, until = plan_supersession(
-                fact, [_metadata_to_fact(eid, meta) for eid, meta in stored.items()]
+                fact, [_metadata_to_fact(eid, meta) for eid, meta in stored.items()],
+                self._single_valued,
             )
             fact = fact.model_copy(update={"valid_until": until})
             ids_to_close: list[str] = []
@@ -204,18 +216,26 @@ class ChromaFactStore:
         user_id: str | None = None,
     ) -> list[Fact]:
         coll = await self._get_collection()
-        query_embedding = await self._embedder.embed(query)
         where = _build_where(None, None, None, valid_at, user_id)
-
-        result = await anyio.to_thread.run_sync(
-            lambda: coll.query(
-                query_embeddings=[query_embedding],
-                n_results=limit,
-                where=where,
-                include=["metadatas"],
+        if is_keyword_only(self._embedder):
+            rows = await anyio.to_thread.run_sync(
+                lambda: coll.get(where=where, include=["metadatas"])
             )
-        )
-        return _decode_query(result)
+            return rank_facts_by_words(query, _decode_get(rows), limit)
+        query_embedding = await self._embedder.embed(query)
+
+        async def fetch(size: int) -> list[Fact]:
+            result = await anyio.to_thread.run_sync(
+                lambda: coll.query(
+                    query_embeddings=[query_embedding],
+                    n_results=size,
+                    where=where,
+                    include=["metadatas"],
+                )
+            )
+            return _decode_query(result)
+
+        return await fetch_unique(fetch, limit)
 
     async def all_facts(self) -> list[Fact]:
         coll = await self._get_collection()
@@ -223,6 +243,22 @@ class ChromaFactStore:
             lambda: coll.get(include=["metadatas"])
         )
         return _decode_get(result)
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        coll = await self._get_collection()
+        async with self._lock:
+            found = await anyio.to_thread.run_sync(
+                lambda: coll.get(ids=list(fact_ids), include=["metadatas"])
+            )
+            ids = list(found.get("ids") or [])
+            metas = [
+                {**(meta or {}), "currently_valid": True, "valid_until_ts": 0.0}
+                for meta in found.get("metadatas") or []
+            ]
+            if ids:
+                await anyio.to_thread.run_sync(lambda: coll.update(ids=ids, metadatas=metas))
 
     # ---- GDPR surface ------------------------------------------------------
 
@@ -243,7 +279,7 @@ class ChromaFactStore:
         ids = [str(i) for i in (result.get("ids") or [])]
         if before is not None:
             metas = list(result.get("metadatas") or [])
-            before_ts = before.timestamp()
+            before_ts = as_utc(before).timestamp()
             kept: list[str] = []
             for i, fid in enumerate(ids):
                 meta = metas[i] if i < len(metas) and metas[i] else {}
@@ -324,7 +360,7 @@ def _metadata_to_fact(eid: str, meta: dict[str, Any]) -> Fact:
             sources = []
     valid_until: datetime | None = None
     until_ts = meta.get("valid_until_ts", 0.0) or 0.0
-    if not meta.get("currently_valid", True) and until_ts > 0:
+    if not meta.get("currently_valid", True):
         valid_until = datetime.fromtimestamp(float(until_ts), tz=UTC)
     user_id_val = decode_legacy_user_id(str(meta.get("user_id", "")))
     return Fact(
@@ -388,7 +424,7 @@ def _build_where(
     if object_ is not None:
         clauses.append({"object": object_})
     if valid_at is not None:
-        ts = valid_at.timestamp()
+        ts = as_utc(valid_at).timestamp()
         clauses.append({"valid_from_ts": {"$lte": ts}})
         clauses.append(
             {

@@ -41,6 +41,14 @@ _DEFAULT_RISK_QUESTION = Noul(
 )
 
 
+def _probability(answer: NoulDecision) -> float:
+    """``answer``'s P(yes). Raises when it isn't a probability: every
+    comparison with NaN is false, so a threshold would pass it."""
+    if not 0.0 <= answer.noul <= 1.0:
+        raise ValueError(f"the decider answered P(yes)={answer.noul}, not a number in [0, 1]")
+    return answer.noul
+
+
 class DecisionApprovalPolicy:
     """Confidence-gated tool approval: allow / escalate / deny.
 
@@ -49,7 +57,7 @@ class DecisionApprovalPolicy:
 
         agent = Agent(
             ...,
-            permissions=StandardPermissions(Mode.APPROVAL),
+            permissions=StandardPermissions(mode=Mode.DEFAULT),
             approval_handler=DecisionApprovalPolicy(
                 decider="jev",
                 escalate_to=slack_approval,          # existing handler
@@ -65,8 +73,9 @@ class DecisionApprovalPolicy:
     * otherwise → ``escalate_to`` (your human/Slack/ticket handler),
       or **deny fail-closed** when none is configured
 
-    A decider exception is fail-closed too: the call is denied with
-    the error as the reason, never allowed by accident.
+    A decider exception, or an answer that isn't a probability (NaN,
+    or outside 0-1), is fail-closed too: the call is denied with the
+    error as the reason, never allowed by accident.
     """
 
     def __init__(
@@ -120,7 +129,7 @@ class DecisionApprovalPolicy:
                 raise TypeError(
                     "risk question must yield a NoulDecision"
                 )
-            p_risky = answer.noul
+            p_risky = _probability(answer)
         except Exception as exc:  # fail-closed, never fail-open
             return ApprovalDecision(
                 action="deny",
@@ -216,11 +225,12 @@ class DecisionGuard:
         answer = decisions.answers["flag"]
         if not isinstance(answer, NoulDecision):
             raise TypeError("guard question must yield a NoulDecision")
-        if answer.noul >= self._threshold:
+        p_yes = _probability(answer)
+        if p_yes >= self._threshold:
             return GuardVerdict(
                 action="block",
                 reason=(
-                    f"{self.name}: P(yes)={answer.noul:.3f} >= "
+                    f"{self.name}: P(yes)={p_yes:.3f} >= "
                     f"{self._threshold} at stage {stage!r}"
                 ),
             )

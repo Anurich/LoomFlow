@@ -45,8 +45,11 @@ aren't what the provider bills).
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import TYPE_CHECKING
 
+import anyio
 import anyio.to_thread
 
 from ..core.types import Message
@@ -72,6 +75,67 @@ IMAGE_TOKEN_ESTIMATE = 1_600
 
 # OpenAI models tokenised with o200k_base (tiktoken's model map).
 _O200K_PREFIXES = ("gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "gpt-6", "o1", "o3", "o4", "chat-latest")
+
+
+# Longest a count may wait for tiktoken. Its first use of an encoding
+# downloads a file (no timeout of its own); past this bound the
+# char-based estimate answers instead.
+TIKTOKEN_TIMEOUT_S = 2.0
+
+# How long a failed encoding load is remembered before the next try.
+_LOAD_RETRY_S = 60.0
+
+
+class _EncodingLoad:
+    """One background load of a tiktoken encoding, shared by every
+    count that needs it."""
+
+    def __init__(self, name: str) -> None:
+        self.done = threading.Event()
+        self.ok = False
+        self.waited_out = False  # someone already waited the full bound
+        self.failed_at = 0.0
+        # A daemon thread: a stuck download must not hold up a cancelled
+        # run, use up anyio's worker threads, or block interpreter exit.
+        threading.Thread(
+            target=self._run, args=(name,), name="loomflow-tiktoken", daemon=True
+        ).start()
+
+    def _run(self, name: str) -> None:
+        try:
+            import tiktoken
+
+            tiktoken.get_encoding(name)
+            self.ok = True
+        except Exception:  # noqa: BLE001 — absent, offline: estimate instead
+            self.failed_at = time.monotonic()
+        finally:
+            self.done.set()
+
+
+_LOADS: dict[str, _EncodingLoad] = {}
+_LOADS_LOCK = threading.Lock()
+
+
+async def _encoding_ready(name: str) -> bool:
+    """Is tiktoken's ``name`` encoding loaded? Starts the load if need
+    be and waits for it, up to :data:`TIKTOKEN_TIMEOUT_S`; while a load
+    that already took longer is still going, answers at once."""
+    with _LOADS_LOCK:
+        load = _LOADS.get(name)
+        if load is None or (
+            load.done.is_set()
+            and not load.ok
+            and time.monotonic() - load.failed_at > _LOAD_RETRY_S
+        ):
+            load = _LOADS[name] = _EncodingLoad(name)
+    if not load.done.is_set() and not load.waited_out:
+        await anyio.to_thread.run_sync(
+            load.done.wait, TIKTOKEN_TIMEOUT_S, abandon_on_cancel=True
+        )
+        if not load.done.is_set():
+            load.waited_out = True
+    return load.done.is_set() and load.ok
 
 
 def _encoding_name(model_name: str) -> str:
@@ -129,11 +193,16 @@ async def count_tokens(
     # token conversations it takes long enough to stall every other
     # run sharing the event loop, so it's offloaded to a worker
     # thread. The cheap char-based tier below stays inline.
+    # Both the load and the encoding are cancellable and bounded, so a
+    # count can't hold a run past its deadline.
+    name = str(getattr(model, "name", "") or "")
     try:
-        estimate = await anyio.to_thread.run_sync(
-            _tiktoken_estimate, messages, tools, str(getattr(model, "name", "") or "")
-        )
-        return max(1, estimate)
+        if await _encoding_ready(_encoding_name(name)):
+            with anyio.move_on_after(TIKTOKEN_TIMEOUT_S):
+                estimate = await anyio.to_thread.run_sync(
+                    _tiktoken_estimate, messages, tools, name, abandon_on_cancel=True
+                )
+                return max(1, estimate)
     except Exception:  # noqa: BLE001 — tiktoken absent or borked
         pass
 

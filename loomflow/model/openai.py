@@ -17,16 +17,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
 import anyio
 
+from ..core._loop_clients import LoopClients, loop_bound_http
 from ..core.ids import new_id
 from ..core.types import Message, ModelChunk, Role, ToolCall, ToolDef, Usage
 from ._names import canonical_model_name
-from ._pricing import estimate_cost
+from ._pricing import estimate_cost, openai_bills_cache_writes
 from ._timeout import deadline_from, iter_with_deadline, timeout_error
 from ._toolargs import parse_tool_args
 
@@ -132,6 +134,7 @@ class OpenAIModel:
         # (negotiated rates, or models the table doesn't know).
         self._cost_per_mtoken = cost_per_mtoken
         if client is not None:
+            self._clients = LoopClients(None)
             self._client = client
         else:
             try:
@@ -152,13 +155,66 @@ class OpenAIModel:
                 resolved_key = secrets.lookup_sync("OPENAI_API_KEY")
             if resolved_key is None:
                 resolved_key = os.environ.get("OPENAI_API_KEY")
-            self._client = AsyncOpenAI(
-                api_key=resolved_key,
-                base_url=base_url,
+
+            def build() -> Any:
+                kwargs: dict[str, Any] = {}
+                try:
+                    from openai import DefaultAsyncHttpxClient
+                except ImportError:  # an SDK too old to export it
+                    pass
+                else:
+                    kwargs["http_client"] = loop_bound_http(DefaultAsyncHttpxClient)
                 # Retries happen once, in loomflow's RetryingModel; the
                 # SDK's own (2 by default) would multiply them.
-                max_retries=0,
-            )
+                return AsyncOpenAI(
+                    api_key=resolved_key, base_url=base_url, max_retries=0, **kwargs
+                )
+
+            self._clients = LoopClients(build)
+            self._client = self._clients.first
+
+    def _client_for_loop(self) -> Any:
+        """The client to use on the running event loop (see
+        :class:`~loomflow.core._loop_clients.LoopClients`)."""
+        return self._clients.get(self._client)
+
+    def _usage(self, u: Any) -> Usage:
+        """OpenAI's usage as loomflow's separate buckets.
+
+        OpenAI uses subset semantics: ``prompt_tokens`` is the TOTAL
+        prompt, of which ``prompt_tokens_details.cached_tokens`` were
+        cache hits and ``cache_write_tokens`` were written to the cache.
+        """
+        total_in = getattr(u, "prompt_tokens", 0) or 0
+        out_tok = getattr(u, "completion_tokens", 0) or 0
+        details = getattr(u, "prompt_tokens_details", None)
+        cache_read = getattr(details, "cached_tokens", 0) or 0
+        if not cache_read:
+            # DeepSeek's OpenAI-compatible API reports cache hits as
+            # a top-level ``prompt_cache_hit_tokens`` field (same
+            # subset-of-prompt_tokens semantics). Fall back to it so
+            # direct-to-DeepSeek callers get honest cache accounting.
+            cache_read = getattr(u, "prompt_cache_hit_tokens", 0) or 0
+        # Written tokens are their own bucket only where the model bills
+        # them at a different rate; elsewhere they're ordinary input.
+        cache_write = 0
+        if openai_bills_cache_writes(self.name):
+            cache_write = getattr(details, "cache_write_tokens", 0) or 0
+        in_tok = max(0, total_in - cache_read - cache_write)
+        return Usage(
+            input_tokens=in_tok,
+            cached_input_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            output_tokens=out_tok,
+            cost_usd=estimate_cost(
+                self.name,
+                in_tok,
+                out_tok,
+                cached_input_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                override=self._cost_per_mtoken,
+            ),
+        )
 
     def _effort_kwargs(
         self, effort: str | None, strict_effort: bool
@@ -264,14 +320,15 @@ class OpenAIModel:
         if timeout_s is not None:
             kwargs["timeout"] = timeout_s
 
+        client = self._client_for_loop()
         try:
             if timeout_s is not None:
                 with anyio.fail_after(timeout_s):
-                    response = await self._client.chat.completions.create(
+                    response = await client.chat.completions.create(
                         **kwargs
                     )
             else:
-                response = await self._client.chat.completions.create(**kwargs)
+                response = await client.chat.completions.create(**kwargs)
         except TimeoutError as exc:
             raise timeout_error(self.name, timeout_s, exc) from exc
         except (AttributeError, TypeError):
@@ -340,38 +397,15 @@ class OpenAIModel:
                 )
             )
 
-        u = getattr(response, "usage", None)
-        total_in = getattr(u, "prompt_tokens", 0) or 0
-        out_tok = getattr(u, "completion_tokens", 0) or 0
-        # OpenAI uses ``subset`` semantics: ``prompt_tokens`` is the
-        # TOTAL prompt size (cache hits + misses), with
-        # ``prompt_tokens_details.cached_tokens`` as the cached
-        # portion. Normalise to loomflow's ``separate buckets``
-        # convention so downstream Usage math doesn't double-count.
-        details = getattr(u, "prompt_tokens_details", None)
-        cache_read = getattr(details, "cached_tokens", 0) or 0
-        if not cache_read:
-            # DeepSeek's OpenAI-compatible API reports cache hits as
-            # a top-level ``prompt_cache_hit_tokens`` field (same
-            # subset-of-prompt_tokens semantics). Fall back to it so
-            # direct-to-DeepSeek callers get honest cache accounting.
-            cache_read = getattr(u, "prompt_cache_hit_tokens", 0) or 0
-        in_tok = max(0, total_in - cache_read)  # uncached portion
-        usage = Usage(
-            input_tokens=in_tok,
-            cached_input_tokens=cache_read,
-            # OpenAI doesn't surface cache_write_tokens — writes are
-            # free and not billed separately. Always 0 for OpenAI.
-            output_tokens=out_tok,
-            cost_usd=estimate_cost(
-                self.name,
-                in_tok,
-                out_tok,
-                cached_input_tokens=cache_read,
-                override=self._cost_per_mtoken,
-            ),
-        )
+        usage = self._usage(getattr(response, "usage", None))
         finish_reason = getattr(choice, "finish_reason", None) or "stop"
+        # A structured-output refusal arrives in its own field, with no
+        # content and ``finish_reason="stop"``.
+        refusal = getattr(message, "refusal", None) if message else None
+        if refusal and isinstance(refusal, str):
+            text = text or refusal
+            if finish_reason == "stop":
+                finish_reason = "refusal"
         return text, tool_calls, usage, str(finish_reason)
 
     async def stream(
@@ -430,17 +464,20 @@ class OpenAIModel:
         partials: dict[int, _OAIPartial] = {}
         usage = Usage()
         finish_reason: str | None = None
+        refused = False
+        saw_usage = False
 
+        client = self._client_for_loop()
         try:
             if deadline is not None:
                 with anyio.fail_after(
                     max(0.0, deadline - anyio.current_time())
                 ):
-                    stream = await self._client.chat.completions.create(
+                    stream = await client.chat.completions.create(
                         **kwargs
                     )
             else:
-                stream = await self._client.chat.completions.create(**kwargs)
+                stream = await client.chat.completions.create(**kwargs)
         except TimeoutError as exc:
             raise timeout_error(self.name, timeout_s, exc) from exc
         async for chunk in iter_with_deadline(
@@ -448,37 +485,16 @@ class OpenAIModel:
         ):
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
-                total_in = getattr(chunk_usage, "prompt_tokens", 0) or 0
-                out_tok = getattr(chunk_usage, "completion_tokens", 0) or 0
-                # Same cache-aware normalisation as ``complete()``:
-                # cached_tokens is a subset of prompt_tokens; surface
-                # them as separate buckets.
-                details = getattr(chunk_usage, "prompt_tokens_details", None)
-                cache_read = getattr(details, "cached_tokens", 0) or 0
-                if not cache_read:
-                    # DeepSeek-native field name; see ``complete()``.
-                    cache_read = (
-                        getattr(chunk_usage, "prompt_cache_hit_tokens", 0)
-                        or 0
-                    )
-                in_tok = max(0, total_in - cache_read)
-                usage = Usage(
-                    input_tokens=in_tok,
-                    cached_input_tokens=cache_read,
-                    output_tokens=out_tok,
-                    cost_usd=estimate_cost(
-                        self.name,
-                        in_tok,
-                        out_tok,
-                        cached_input_tokens=cache_read,
-                        override=self._cost_per_mtoken,
-                    ),
-                )
+                usage = self._usage(chunk_usage)
+                saw_usage = True
 
             choices = getattr(chunk, "choices", None)
             if not choices:
                 continue
             choice = choices[0]
+            fr = getattr(choice, "finish_reason", None)
+            if fr:
+                finish_reason = fr
             delta = getattr(choice, "delta", None)
             if delta is None:
                 continue
@@ -486,6 +502,10 @@ class OpenAIModel:
             content = getattr(delta, "content", None)
             if content:
                 yield ModelChunk(kind="text", text=content)
+            refusal = getattr(delta, "refusal", None)
+            if refusal and isinstance(refusal, str):
+                refused = True
+                yield ModelChunk(kind="text", text=refusal)
 
             tool_call_deltas = getattr(delta, "tool_calls", None)
             if tool_call_deltas:
@@ -504,9 +524,13 @@ class OpenAIModel:
                         if fn_args:
                             p.args_json += fn_args
 
-            fr = getattr(choice, "finish_reason", None)
-            if fr:
-                finish_reason = fr
+        if finish_reason is None:
+            # Usage comes in the last chunk of a full reply, so with it
+            # the server merely left the reason out. Without it the
+            # connection ended early: don't call that a normal stop.
+            finish_reason = "stop" if saw_usage else "incomplete"
+        if refused and finish_reason == "stop":
+            finish_reason = "refusal"
 
         # OpenAI emits each tool call across many deltas keyed by index;
         # only after the stream ends do we have a complete picture.
@@ -515,6 +539,11 @@ class OpenAIModel:
             # See ``complete()``: unusable arguments are flagged, not
             # replaced by ``{}``.
             args, args_error = parse_tool_args(p.args_json)
+            if not p.args_json.strip() and finish_reason in ("incomplete", "length"):
+                # Cut off before the first argument: not a call with none.
+                args_error = (
+                    "this tool call was cut off before its arguments were complete"
+                )
             yield ModelChunk(
                 kind="tool_call",
                 tool_call=ToolCall(
@@ -527,7 +556,7 @@ class OpenAIModel:
 
         yield ModelChunk(
             kind="finish",
-            finish_reason=finish_reason or "stop",
+            finish_reason=finish_reason,
             usage=usage,
         )
 
@@ -601,8 +630,9 @@ def _to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
                 out.append({"role": "user", "content": m.content})
         elif m.role == Role.ASSISTANT:
             msg: dict[str, Any] = {"role": "assistant"}
-            if m.content:
-                msg["content"] = m.content
+            # ``content`` is required unless there are tool calls.
+            if m.content or not m.tool_calls:
+                msg["content"] = m.content or ""
             if m.tool_calls:
                 msg["tool_calls"] = [
                     {
@@ -673,7 +703,7 @@ def _build_response_format(output_schema: Any | None) -> dict[str, Any] | None:
     schema_method = getattr(output_schema, "model_json_schema", None)
     if not callable(schema_method):
         return None
-    name = getattr(output_schema, "__name__", "Output")
+    name = _schema_name(output_schema)
     raw = schema_method()
     if _has_free_form_object(raw):
         # A ``dict[str, X]`` (or untyped ``dict``) field can't be
@@ -693,6 +723,14 @@ def _build_response_format(output_schema: Any | None) -> dict[str, Any] | None:
             "strict": True,
         },
     }
+
+
+def _schema_name(output_schema: Any) -> str:
+    """The model's name in the characters OpenAI allows (letters,
+    digits, ``_``, ``-``; at most 64): a generic model is called
+    ``Page[int]``."""
+    name = re.sub(r"[^a-zA-Z0-9_-]+", "_", getattr(output_schema, "__name__", ""))
+    return name.strip("_")[:64] or "Output"
 
 
 def _has_free_form_object(schema: Any) -> bool:

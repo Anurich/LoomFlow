@@ -4,7 +4,8 @@ next contributor each round.
 Classical AI: Erman et al. 1980 (Hearsay-II). Han & Zhang 2025
 revived for LLM agents (arXiv:2507.01701). Salemi et al. 2026
 (arXiv:2510.01285) reports +13-57% relative improvement on
-data-discovery tasks.
+data-discovery tasks, but for a different design: there agents read
+the board and volunteer, with no coordinator picking who goes next.
 
 Pattern
 -------
@@ -68,6 +69,7 @@ from .helpers import (
     SubagentInvocation,
     budget_gate,
     consume_worker_usage,
+    fill_template,
     parse_fenced_json,
     usage_from_result_dict,
 )
@@ -262,6 +264,8 @@ class BlackboardArchitecture:
             has_decider=self._decider is not None,
         )
 
+        contributed = False
+        last_failure: Exception | None = None
         for round_num in range(1, self._max_rounds + 1):
             # Shared budget gate — restores the ``status.warn``
             # branch this copy had silently dropped, and forwards
@@ -355,6 +359,7 @@ class BlackboardArchitecture:
                 session_id=sub_session_id,
                 rollup_into=session,
             )
+            failure: Exception | None = None
             if handle is not None:
                 # Cross-user check + lock + touch, held for the
                 # contribution so concurrent invocations of the
@@ -380,9 +385,33 @@ class BlackboardArchitecture:
                         error=str(exc),
                     )
                     continue
+                except Exception as exc:  # noqa: BLE001 — see below
+                    failure = exc
             else:
-                async for ev in invocation.events():
-                    yield ev
+                try:
+                    async for ev in invocation.events():
+                        yield ev
+                except Exception as exc:  # noqa: BLE001 — see below
+                    failure = exc
+            if failure is not None:
+                # One contributor's failure isn't the board's: post it,
+                # so the coordinator can pick someone else.
+                await consume_worker_usage(deps, picked, invocation.usage)
+                error = f"{type(failure).__name__}: {failure}"
+                bb.post(
+                    "system",
+                    f"Contributor {decision.next_agent!r} failed: {error}",
+                    kind="error",
+                )
+                yield Event.architecture_event(
+                    session.id,
+                    "blackboard.contributor_failed",
+                    round=round_num,
+                    agent=decision.next_agent,
+                    error=error,
+                )
+                last_failure = failure
+                continue
             picked_result = invocation.result
             session.turns += int(picked_result.get("turns", 0) or 0)
             # Charge the contributor's spend against the parent
@@ -392,6 +421,11 @@ class BlackboardArchitecture:
                 deps, picked, usage_from_result_dict(picked_result)
             )
             output = str(picked_result.get("output", ""))
+            if picked_result.get("interrupted"):
+                # Cut short: the board must not read as if it finished.
+                reason = picked_result.get("interruption_reason") or "unknown"
+                output = f"[interrupted: {reason}]\n{output}"
+            contributed = True
             bb.post(
                 decision.next_agent,
                 output,
@@ -404,6 +438,10 @@ class BlackboardArchitecture:
                 agent=decision.next_agent,
                 content=output[:300],
             )
+
+        if last_failure is not None and not contributed:
+            # Nobody contributed anything: a real error, not an answer.
+            raise last_failure
 
         # === Synthesize ===
         final_holder: list[str] = []
@@ -447,7 +485,8 @@ class BlackboardArchitecture:
             )
             return
 
-        coord_prompt = self._coordinator_instructions.format(
+        coord_prompt = fill_template(
+            self._coordinator_instructions,
             agents="\n".join(
                 f"  - {n}: {(a.instructions or '(no description)')[:120]}"
                 for n, a in self._agents.items()
@@ -577,7 +616,14 @@ class BlackboardArchitecture:
             self._decider,
             usage_from_result_dict(decider_result),
         )
-        final_holder.append(str(decider_result.get("output", "")))
+        final = str(decider_result.get("output", ""))
+        if decider_result.get("interrupted"):
+            session.interrupted = True
+            session.interruption_reason = (
+                f"decider:{decider_result.get('interruption_reason') or 'unknown'}"
+            )
+            final = final if final.strip() else _fallback_final(bb)
+        final_holder.append(final)
 
 
 def _truthy(value: object) -> bool:

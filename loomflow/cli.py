@@ -247,6 +247,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         studio.flush()
 
     print(json.dumps({"passed": report.passed, "metrics": report.summary()}, indent=2))
+    if not report.results:
+        return _fail(f"{args.dataset} has no cases")
+    if not report.summary() and report.passed:
+        return _fail(
+            f"no case in {args.dataset} could be scored: --metric {args.metric} needs 'expected'"
+        )
     if thresholds:
         try:
             report.assert_thresholds(thresholds)

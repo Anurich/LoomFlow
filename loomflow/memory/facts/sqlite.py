@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,7 +32,15 @@ from ...core.protocols import Embedder
 from ...core.types import Fact, _normalize_predicate
 from ...embeddings._vectors import cosine as _cosine
 from ...embeddings._vectors import pack_float32, unpack_float32
-from .base import _tokenize, plan_supersession
+from .base import (
+    SingleValued,
+    _tokenize,
+    is_keyword_only,
+    plan_supersession,
+    rank_facts_by_words,
+    resolve_single_valued,
+    unique_facts,
+)
 
 _FACTS_DDL = """
 CREATE TABLE IF NOT EXISTS facts (
@@ -98,12 +106,14 @@ class SqliteFactStore:
         path: str | Path,
         *,
         embedder: Embedder | None = None,
+        single_valued_predicates: SingleValued = None,
     ) -> None:
         self._path = Path(path)
         self._db, self._uri, self._keepalive = open_target(path)
         if not self._uri:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         self._embedder = embedder
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._init_schema()
 
     @property
@@ -159,10 +169,8 @@ class SqliteFactStore:
     async def append(self, fact: Fact) -> str:
         """Append a fact, invalidating any superseded predecessors.
 
-        Same supersession rule as :class:`InMemoryFactStore`: if there's
-        an existing currently-valid fact with matching subject +
-        predicate but different object, set its ``valid_until`` to the
-        new fact's ``valid_from``.
+        Same supersession rule as :class:`InMemoryFactStore` (see
+        :func:`plan_supersession`).
         """
         embedding_blob: bytes | None = None
         if self._embedder is not None:
@@ -181,6 +189,10 @@ class SqliteFactStore:
         embedding_blob: bytes | None,
     ) -> None:
         with self._connect() as conn:
+            # Take the write lock before reading: two appends that both
+            # read first would each miss the other's fact and leave two
+            # current values.
+            conn.execute("BEGIN IMMEDIATE")
             # Valid-time supersession (``plan_supersession``) over the
             # contradicting facts in this user's namespace. SQLite
             # uses ``IS`` to compare against NULL (since ``=`` returns
@@ -190,7 +202,9 @@ class SqliteFactStore:
                 "AND subject = ? AND predicate = ? AND object != ?",
                 (fact.user_id, fact.subject, fact.predicate, fact.object),
             ).fetchall()
-            closes, until = plan_supersession(fact, [_row_to_fact(r) for r in rows])
+            closes, until = plan_supersession(
+                fact, [_row_to_fact(r) for r in rows], self._single_valued
+            )
             for existing_id, valid_until in closes.items():
                 conn.execute(
                     "UPDATE facts SET valid_until = ? WHERE id = ?",
@@ -286,6 +300,11 @@ class SqliteFactStore:
         valid_at: datetime | None = None,
         user_id: str | None = None,
     ) -> list[Fact]:
+        if is_keyword_only(self._embedder):
+            rows = await anyio.to_thread.run_sync(
+                self._scan_for_recall, valid_at, user_id
+            )
+            return rank_facts_by_words(query, map(_row_to_fact, rows), limit)
         if self._embedder is not None:
             return await self._recall_embedding(query, limit, valid_at, user_id)
         return await self._recall_tokens(query, limit, valid_at, user_id)
@@ -310,7 +329,7 @@ class SqliteFactStore:
             stored = unpack_float32(bytes(blob))
             scored.append((_cosine(query_embedding, stored), row))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [_row_to_fact(r) for _, r in scored[:limit]]
+        return unique_facts((_row_to_fact(r) for _, r in scored), limit)
 
     async def _recall_tokens(
         self,
@@ -325,7 +344,7 @@ class SqliteFactStore:
         query_tokens = _tokenize(query)
         if not query_tokens:
             # Recency fallback when query has no useful tokens.
-            return [_row_to_fact(r) for r in rows[:limit]]
+            return unique_facts(map(_row_to_fact, rows), limit)
 
         scored: list[tuple[int, int, tuple[Any, ...]]] = []
         for row in rows:
@@ -337,7 +356,7 @@ class SqliteFactStore:
             if overlap > 0:
                 scored.append((-overlap, len(haystack), row))
         scored.sort()
-        return [_row_to_fact(r) for _, _, r in scored[:limit]]
+        return unique_facts((_row_to_fact(r) for _, _, r in scored), limit)
 
     def _scan_for_recall(
         self, valid_at: datetime | None, user_id: str | None
@@ -370,6 +389,18 @@ class SqliteFactStore:
             return conn.execute(
                 "SELECT " + _COLUMNS + " FROM facts ORDER BY recorded_at DESC"
             ).fetchall()
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        await anyio.to_thread.run_sync(self._reopen_sync, list(fact_ids))
+
+    def _reopen_sync(self, fact_ids: list[str]) -> None:
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE facts SET valid_until = NULL WHERE id = ?", [(i,) for i in fact_ids]
+            )
+            conn.commit()
 
     # ---- GDPR surface ------------------------------------------------------
 

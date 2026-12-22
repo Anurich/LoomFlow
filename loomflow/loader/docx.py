@@ -12,7 +12,9 @@ and emits markdown:
   words are kept as plain text, so a phrase reads (and matches a
   search) the same whether or not part of it was emphasised.
 * Tables → markdown tables. A merged cell's text appears once, in
-  its first cell.
+  its first cell; a table inside a cell is read into that cell.
+* Tracked changes read as if accepted: insertions are kept, deletions
+  are not. Content controls and fields read as the text they show.
 
 Headers, footers, footnotes, comments, text boxes and images are not
 read.
@@ -21,12 +23,17 @@ read.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from .base import Document
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+# Wrappers around runs or blocks whose content is part of the text.
+_WRAPPERS = frozenset(
+    _W + name for name in ("ins", "moveTo", "sdt", "sdtContent", "smartTag", "customXml", "fldSimple")
+)
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 
@@ -117,10 +124,20 @@ def _run_text(run: Any) -> str:
     return "".join(parts)
 
 
+def _unwrapped(parent: Any) -> Iterator[Any]:
+    """The children of ``parent``, those in content controls, tracked
+    insertions and fields included."""
+    for child in parent:
+        if child.tag in _WRAPPERS:
+            yield from _unwrapped(child)
+        else:
+            yield child
+
+
 def _paragraph_markdown(paragraph: Any) -> str:
     """A paragraph's text, with hyperlinks as ``[text](url)``."""
     out: list[str] = []
-    for child in paragraph._p:  # noqa: SLF001
+    for child in _unwrapped(paragraph._p):  # noqa: SLF001
         if child.tag == f"{_W}r":
             out.append(_run_text(child))
         elif child.tag == f"{_W}hyperlink":
@@ -140,6 +157,38 @@ def _paragraph_markdown(paragraph: Any) -> str:
     return "".join(out).strip()
 
 
+def _cell_text(cell: Any) -> str:
+    """A table cell on one line: its paragraphs and, in place, the
+    cells of any table inside it."""
+    element = getattr(cell, "_tc", None)
+    if element is None:
+        return (getattr(cell, "text", "") or "").replace("\n", " ").strip()
+    from docx.text.paragraph import Paragraph  # type: ignore[import-not-found, import-untyped]
+
+    parts: list[str] = []
+
+    def read(parent: Any) -> None:
+        for child in _unwrapped(parent):
+            if child.tag == f"{_W}p":
+                parts.append(_plain_text(Paragraph(child, cell)))
+            elif child.tag in (f"{_W}tbl", f"{_W}tr", f"{_W}tc"):
+                read(child)
+
+    read(element)
+    return " ".join(part for part in parts if part)
+
+
+def _plain_text(paragraph: Any) -> str:
+    """A paragraph's text without link targets."""
+    out: list[str] = []
+    for child in _unwrapped(paragraph._p):  # noqa: SLF001
+        runs = [child] if child.tag == f"{_W}r" else []
+        if child.tag == f"{_W}hyperlink":
+            runs = list(child.iter(f"{_W}r"))
+        out += [_run_text(run) for run in runs]
+    return "".join(out).strip()
+
+
 def _table_to_markdown(table: Any) -> str:
     """Convert a ``docx.table.Table`` to a markdown table. A merged
     cell is reported once per cell it covers; its text is kept in the
@@ -155,8 +204,7 @@ def _table_to_markdown(table: Any) -> str:
                 cells.append("")
                 continue
             seen[id(element)] = element
-            text = (getattr(cell, "text", "") or "").replace("\n", " ").strip()
-            cells.append(text.replace("|", "\\|"))
+            cells.append(_cell_text(cell).replace("|", "\\|"))
         rows.append(cells)
     if not rows:
         return ""
@@ -189,9 +237,14 @@ def load_docx(path: str | Path) -> Document:
     p = Path(path)
     document = docx.Document(str(p))
 
-    # Walk the body in order, interleaving paragraphs and tables.
-    paragraphs = {id(para._element): para for para in document.paragraphs}  # noqa: SLF001
-    tables = {id(table._element): table for table in document.tables}  # noqa: SLF001
+    # Walk the body in order, interleaving paragraphs and tables, those
+    # inside content controls included.
+    from docx.table import Table  # type: ignore[import-not-found, import-untyped]
+    from docx.text.paragraph import Paragraph  # type: ignore[import-not-found, import-untyped]
+
+    body = list(_unwrapped(document.element.body))
+    paragraphs = {id(el): Paragraph(el, document._body) for el in body if el.tag == f"{_W}p"}  # noqa: SLF001
+    tables = {id(el): Table(el, document._body) for el in body if el.tag == f"{_W}tbl"}  # noqa: SLF001
 
     core_props = document.core_properties
     title = (core_props.title or "").strip() if core_props else ""
@@ -199,7 +252,7 @@ def load_docx(path: str | Path) -> Document:
         title = p.stem
     has_title_paragraph = any(
         _heading_level(_style_name(para)) == 0 and (para.text or "").strip()
-        for para in document.paragraphs
+        for para in paragraphs.values()
     )
 
     blocks: list[str] = []  # blank-line separated
@@ -212,7 +265,7 @@ def load_docx(path: str | Path) -> Document:
             items.clear()
         counters.clear()
 
-    for child in document.element.body.iterchildren():
+    for child in body:
         tag = child.tag.split("}", 1)[-1]
         if tag == "p":
             para = paragraphs.get(id(child))
@@ -261,7 +314,7 @@ def load_docx(path: str | Path) -> Document:
             "source": str(p),
             "format": "docx",
             "title": title,
-            "paragraph_count": len(document.paragraphs),
-            "table_count": len(document.tables),
+            "paragraph_count": len(paragraphs),
+            "table_count": len(tables),
         },
     )

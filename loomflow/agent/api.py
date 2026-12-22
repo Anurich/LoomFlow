@@ -79,9 +79,11 @@ from ..core.types import (
     Event,
     EventKind,
     Message,
+    ModelChunk,
     PromptCacheConfig,
     Role,
     RunResult,
+    ToolCall,
     ToolDef,
     Usage,
 )
@@ -94,7 +96,13 @@ from ..model.echo import EchoModel
 from ..observability.tracing import NoTelemetry
 from ..runtime.inproc import InProcRuntime
 from ..runtime.journal import Checkpoint, CheckpointMeta, journal_scope
-from ..runtime.journaled import resuming_last_run
+from ..runtime.journaled import (
+    NothingToResumeError,
+    agent_session,
+    last_prompt,
+    request_key,
+    resuming_last_run,
+)
 from ..security.audit import AuditLog
 from ..security.hooks import HookRegistry, PostToolHook, PreToolHook
 from ..security.permissions import AllowAll
@@ -178,7 +186,10 @@ class Tuning:
     ``InProcRuntime`` and ``JournaledRuntime`` + its Sqlite/Postgres
     subclasses), the agent loop persists a transcript snapshot
     (messages + turns + cumulative usage) after every architecture
-    pass — the first pass and each stop-hook (Ralph) iteration.
+    pass — the first pass and each stop-hook (Ralph) iteration. On a
+    durable runtime it also does so before every model call of a ReAct
+    loop: from the user's message on, and after each turn. (The newest
+    ``max_checkpoints_per_session`` are kept, 20 by default.)
     ``Agent.resume(session_id=...)`` restores the latest (or a chosen)
     checkpoint and continues without re-billing prior turns. Default
     False — zero behaviour change. Note: ``InProcRuntime`` checkpoints
@@ -1203,13 +1214,18 @@ class Agent:
         *,
         kind: str = "episodic",
         limit: int = 5,
+        user_id: str | None = None,
     ) -> list[Any]:
         """Convenience wrapper around ``self.memory.recall(query, ...)``.
 
-        Returns episodes matching ``query``. For semantic / fact-store
-        recall, use ``self.memory.facts.recall_text(...)`` directly.
+        Returns episodes matching ``query``, from ``user_id``'s runs
+        only (``None``: the runs made without one). For semantic /
+        fact-store recall, use ``self.memory.facts.recall_text(...)``
+        directly.
         """
-        return await self._memory.recall(query, kind=kind, limit=limit)
+        if user_id is None:
+            return await self._memory.recall(query, kind=kind, limit=limit)
+        return await self._memory.recall(query, kind=kind, limit=limit, user_id=user_id)
 
     # ---- plugin API ----------------------------------------------------
 
@@ -1473,7 +1489,8 @@ class Agent:
         retries: int,
         deps: Dependencies,
         emit: Emit | None = None,
-    ) -> BaseModel:
+        guard_output: Callable[[], Awaitable[bool]] | None = None,
+    ) -> BaseModel | None:
         """Validate ``session.output`` against ``schema``; on failure,
         give the model up to ``retries`` follow-up turns to fix it.
 
@@ -1494,7 +1511,14 @@ class Agent:
         A retry is a model call like any other: it passes the same
         gate (rate limiter + budget) first, its usage is charged to
         the budget, and it carries the run's ``output_schema`` /
-        prompt-caching config. A blocked budget ends the retries.
+        prompt-caching config. A blocked budget ends the retries, and
+        a run that already stopped at a limit (``max_turns``, budget)
+        gets none.
+
+        ``guard_output`` runs the output guardrails on
+        ``session.output`` (returning True when one blocked it): every
+        retry's text passes them before anything else sees it. Returns
+        ``None`` when a guard blocked a retry.
 
         Raises :class:`OutputValidationError` when the retry budget
         is exhausted (or the budget ran out before the output
@@ -1515,6 +1539,11 @@ class Agent:
         last_error: ValidationError | None = None
         retries_made = 0
         budget_stop: str | None = None
+        limit_stop: str | None = None
+        if session.interrupted and (session.interruption_reason or "").startswith(
+            ("max_turns", "budget")
+        ):
+            limit_stop = session.interruption_reason
         for attempt in range(retries + 1):
             text = _strip_json_fences(session.output)
             parsed, last_error = _try_validate_union(text, types)
@@ -1523,7 +1552,7 @@ class Agent:
                 # has parseable JSON, not the fenced version.
                 session.output = text
                 return parsed
-            if attempt >= retries:
+            if attempt >= retries or limit_stop is not None:
                 break
 
             # Re-prompt: tell the model what was wrong and ask
@@ -1560,23 +1589,36 @@ class Agent:
             # ``complete`` when available (falls back to ``stream``),
             # journals the step on a durable runtime, and forwards
             # ``output_schema`` + prompt caching like the main loop.
+            model = _FinishReasonTap(deps.model)
             new_text, usage = await text_only_model_call(
                 deps,
                 f"output_validation_retry_{session.turns + 1}",
                 session.messages,
+                model,
                 output_schema=deps.output_schema,
             )
-
-            session.messages.append(
-                Message(role=Role.ASSISTANT, content=new_text)
-            )
             session.output = new_text
+            session.finish_reason = model.finish_reason
             # Budget + cumulative usage + turn count, in one place.
             await consume_usage(deps, session, usage)
             retries_made += 1
+            blocked = guard_output is not None and await guard_output()
+            session.messages.append(
+                Message(role=Role.ASSISTANT, content=session.output)
+            )
+            if blocked:
+                return None
 
         assert last_error is not None  # we only break above on a failure
         type_names = " | ".join(t.__name__ for t in types)
+        if limit_stop is not None:
+            raise OutputValidationError(
+                f"Model output did not validate against {type_names}: the "
+                f"run stopped early ({limit_stop}), so it wasn't retried.",
+                raw=session.output,
+                schema=schema,
+                cause=last_error,
+            ) from last_error
         if budget_stop is not None:
             raise OutputValidationError(
                 f"Model output did not validate against {type_names}, "
@@ -2073,20 +2115,47 @@ class Agent:
                 ),
                 output_schema=schema,
                 lease_s=self._idempotency_lease_s,
-                run=_run,
+                run=_run_keyed,
             )
 
+        async def _run_keyed(run_session_id: str) -> RunResult:
+            with request_key(idempotency_key):
+                return await _run(run_session_id)
+
+        return await self._run_or_pause(
+            _go,
+            prompt=prompt,
+            user_id=run_user_id,
+            used_session=used_session,
+            explicit_session_id=session_id,
+            idempotency_key=idempotency_key,
+        )
+
+    async def _run_or_pause(
+        self,
+        go: Callable[[], Awaitable[RunResult]],
+        *,
+        prompt: str,
+        user_id: str | None,
+        used_session: list[str],
+        explicit_session_id: str | None,
+        idempotency_key: str | None = None,
+        restore: Checkpoint | None = None,
+    ) -> RunResult:
+        """``go()``, or the paused result when one of its tool calls
+        waits for a person. ``used_session`` ends with the session the
+        run used, once it has one."""
         from ._approvals import AnswerBook, as_pause, book_var, resume_answers_var
 
         if book_var.get() is not None:
             # A run inside another agent's run (a sub-agent, an agent
             # used as a tool): a pause travels up to the outer run.
-            return await _go()
+            return await go()
         book = AnswerBook(answers=list(resume_answers_var.get() or []))
         book_token = book_var.set(book)
         started = datetime.now(UTC)
         try:
-            return await _go()
+            return await go()
         except BaseException as exc:
             pause = as_pause(exc)
             if pause is None or not used_session:
@@ -2098,11 +2167,12 @@ class Agent:
                 pause.requests,
                 book=book,
                 prompt=prompt,
-                user_id=run_user_id,
+                user_id=user_id,
                 session_id=used_session[-1],
-                explicit_session_id=session_id,
+                explicit_session_id=explicit_session_id,
                 idempotency_key=idempotency_key,
                 started=started,
+                restore=restore,
             )
         finally:
             book_var.reset(book_token)
@@ -2118,6 +2188,7 @@ class Agent:
         explicit_session_id: str | None,
         idempotency_key: str | None,
         started: datetime,
+        restore: Checkpoint | None = None,
     ) -> RunResult:
         """Save a paused run for :meth:`resume` and report it."""
         from ._approvals import save_pause
@@ -2132,6 +2203,7 @@ class Agent:
                 idempotency_key=idempotency_key,
                 requests=requests,
                 answers=book.answers,
+                restore=restore,
             )
         return RunResult(
             session_id=session_id,
@@ -2160,6 +2232,7 @@ class Agent:
             load_pause,
             match_answers,
             requests_of,
+            restore_of,
             resume_answers_var,
         )
 
@@ -2190,22 +2263,72 @@ class Agent:
             if r.id in given
         ]
         key = record.get("idempotency_key")
+        restore = restore_of(record)
         token = resume_answers_var.set(answers)
         try:
-            result = await self.run(
-                record["prompt"],
-                user_id=user_id,
-                # With a key, the same session argument as the first
-                # call: the key's claim knows the session it ran under.
-                session_id=record.get("explicit_session_id") if key else session_id,
-                idempotency_key=key,
-                **kwargs,
-            )
+            if restore is not None:
+                result = await self._run_restored(
+                    record["prompt"], restore, user_id=user_id, session_id=session_id, **kwargs
+                )
+            else:
+                with resuming_last_run("paused"):
+                    result = await self.run(
+                        record["prompt"],
+                        user_id=user_id,
+                        # With a key, the same session argument as the
+                        # first call: the key's claim knows the session
+                        # it ran under.
+                        session_id=record.get("explicit_session_id") if key else session_id,
+                        idempotency_key=key,
+                        **kwargs,
+                    )
         finally:
             resume_answers_var.reset(token)
         if not result.paused:
             await clear_pause(self._runtime, user_id=user_id, session_id=session_id)
         return result
+
+    async def _run_restored(
+        self,
+        prompt: str,
+        restore: Checkpoint,
+        *,
+        user_id: str | None,
+        session_id: str,
+        emit: Emit | None = None,
+        output_schema: type[BaseModel] | Any | None = None,
+        effort: str | None = None,
+        **kwargs: Any,
+    ) -> RunResult:
+        """A run that continues from the checkpoint ``restore``."""
+
+        async def _go() -> RunResult:
+            # Steps the interrupted run finished after the checkpoint
+            # replay; a finished run's never do.
+            with resuming_last_run("unfinished"):
+                return await self._loop_guarded(
+                    prompt,
+                    emit=emit if emit is not None else _noop_emit,
+                    user_id=user_id,
+                    session_id=session_id,
+                    output_schema=(
+                        output_schema
+                        if output_schema is not None
+                        else self._default_output_schema
+                    ),
+                    effort=effort if effort is not None else self._default_effort,
+                    restore=restore,
+                    **kwargs,
+                )
+
+        return await self._run_or_pause(
+            _go,
+            prompt=prompt,
+            user_id=user_id,
+            used_session=[session_id],
+            explicit_session_id=session_id,
+            restore=restore,
+        )
 
     def run_sync(
         self,
@@ -2231,7 +2354,9 @@ class Agent:
             print(result.output)
 
         Each call starts its own event loop and closes it when the run
-        finishes. Inside code that is already async (an ``async def``,
+        finishes, after waiting (up to 30 seconds) for the fact
+        extraction it started (``auto_extract``), which would otherwise
+        be lost with the loop. Inside code that is already async (an ``async def``,
         a Jupyter cell, a web handler) it raises ``RuntimeError`` —
         use ``await agent.run(...)`` there. Prefer :meth:`run` as well
         when the agent holds a connection-pooled backend (Postgres,
@@ -2251,20 +2376,26 @@ class Agent:
             )
 
         async def _run() -> RunResult:
-            return await self.run(
-                prompt,
-                user_id=user_id,
-                session_id=session_id,
-                metadata=metadata,
-                context=context,
-                extra_tools=extra_tools,
-                emit=emit,
-                output_schema=output_schema,
-                output_validation_retries=output_validation_retries,
-                response_tone=response_tone,
-                effort=effort,
-                idempotency_key=idempotency_key,
-            )
+            try:
+                result = await self.run(
+                    prompt,
+                    user_id=user_id,
+                    session_id=session_id,
+                    metadata=metadata,
+                    context=context,
+                    extra_tools=extra_tools,
+                    emit=emit,
+                    output_schema=output_schema,
+                    output_validation_retries=output_validation_retries,
+                    response_tone=response_tone,
+                    effort=effort,
+                    idempotency_key=idempotency_key,
+                )
+            except Exception:  # not a cancellation (Ctrl-C): that stops now
+                await _finish_extractions()
+                raise
+            await _finish_extractions()
+            return result
 
         return anyio.run(_run)
 
@@ -2321,13 +2452,17 @@ class Agent:
         Passing the id of the latest checkpoint continues in place,
         same as ``"latest"``.
 
-        **Fallback.** When the runtime has no checkpoint support, or no
-        matching checkpoint exists (e.g. the run predates
-        ``Tuning(checkpoint=True)``), this degrades to the legacy
-        behaviour: ``run(prompt, session_id=session_id, ...)`` — memory
-        rehydration reconstructs the conversation and, with a durable
-        runtime, already-journaled steps replay instead of
-        re-executing.
+        **Without a checkpoint** (no ``Tuning(checkpoint=True)``, or a
+        runtime that can't keep them) a durable runtime runs the
+        session's last prompt again, and the steps it finished replay
+        instead of running again. A ``prompt`` that differs from the
+        last one also continues the last run if that was interrupted;
+        after a finished run it is a new request on the session. With
+        neither a checkpoint nor a recorded run (nothing ran, another
+        ``user_id``, a journal written by loomflow 0.27.0 or earlier)
+        a call without a ``prompt`` raises
+        :class:`~loomflow.runtime.NothingToResumeError`: there is no
+        task to continue.
 
         ``**kwargs`` passes through to :meth:`run` / the internal loop
         with full parity — ``metadata``, ``context``, ``extra_tools``,
@@ -2338,15 +2473,14 @@ class Agent:
         constructed with ``tuning=Tuning(checkpoint=True)``; with
         ``InProcRuntime`` they are process-local (lost on exit).
         """
+        context: RunContext | None = kwargs.get("context")
+        if user_id is None and context is not None:
+            user_id = context.user_id
         paused = await self._resume_paused(
             prompt, session_id=session_id, user_id=user_id, answer=answer, kwargs=kwargs
         )
         if paused is not None:
             return paused
-
-        effective_prompt = (
-            prompt if prompt is not None else _RESUME_CONTINUATION_PROMPT
-        )
 
         cp: Checkpoint | None = None
         run_session_id = session_id
@@ -2384,31 +2518,42 @@ class Agent:
                 run_session_id = session_id
 
         if cp is None:
-            # Legacy resume: journal replay (of the session's last run,
-            # even a finished one) + memory rehydration.
-            with resuming_last_run():
+            # Journal replay + memory rehydration.
+            last = await last_prompt(self._runtime, scope)
+            if prompt is None and last is None:
+                raise NothingToResumeError(
+                    f"nothing to resume for session {session_id!r}"
+                    + (f" and user {user_id!r}" if user_id is not None else "")
+                    + ": no checkpoint and no recorded run. Check session_id and "
+                    "user_id, or pass a prompt to start a run. To resume later runs, "
+                    "use SqliteRuntime or PostgresRuntime (and Tuning(checkpoint=True) "
+                    "to continue from the last turn)."
+                )
+            same = prompt is None or prompt == last
+            with resuming_last_run("last" if same else "unfinished"):
                 return await self.run(
-                    effective_prompt,
+                    prompt if prompt is not None else str(last),
                     user_id=user_id,
                     session_id=session_id,
                     **kwargs,
                 )
 
-        emit = kwargs.pop("emit", None)
-        output_schema = kwargs.pop("output_schema", None)
-        effort = kwargs.pop("effort", None)
-        return await self._loop_guarded(
-            effective_prompt,
-            emit=emit if emit is not None else _noop_emit,
+        if prompt is None:
+            # A resume that was interrupted itself left its nudge in
+            # the checkpoint; one is enough.
+            messages = list(cp.messages)
+            while (
+                messages
+                and messages[-1].role == Role.USER
+                and messages[-1].content == _RESUME_CONTINUATION_PROMPT
+            ):
+                messages.pop()
+            cp = cp.model_copy(update={"messages": messages})
+        return await self._run_restored(
+            prompt if prompt is not None else _RESUME_CONTINUATION_PROMPT,
+            cp,
             user_id=user_id,
             session_id=run_session_id,
-            output_schema=(
-                output_schema
-                if output_schema is not None
-                else self._default_output_schema
-            ),
-            effort=effort if effort is not None else self._default_effort,
-            restore=cp,
             **kwargs,
         )
 
@@ -2992,7 +3137,7 @@ class Agent:
             # The run context first: the runtime scopes the session's
             # journal by the run's user.
             set_run_context(run_ctx),
-            self._runtime.session(session_id),
+            agent_session(self._runtime, session_id, prompt),
             run_trace,
             _NULL_CTX if fast_budget else run_clock(self._budget, user_id=run_ctx.user_id),
         ):
@@ -3222,6 +3367,30 @@ class Agent:
             # through to nested agents that left ``memory=`` blank.
             # See :func:`_resolve_run_memory` below for full rules.
             effective_memory = self._resolve_run_memory()
+            # Runs before every model call of a ReAct loop.
+            before_model_call: Callable[[AgentSession], Awaitable[Event | None]] | None = (
+                self._compact
+                if self._auto_compact_at_tokens is not None
+                and self._auto_compact_summariser is not None
+                else None
+            )
+            if self._checkpoint_enabled and not fast_runtime:
+                # On a runtime that outlives the process, a checkpoint
+                # goes in before each model call too: the first holds
+                # the user's message, the next ones each finished turn.
+                run_session = session
+
+                async def _compact_and_checkpoint(
+                    current: AgentSession,
+                ) -> Event | None:
+                    compacted = await self._compact(current)
+                    if current is run_session and current.turns != run_state.get("saved_turn"):
+                        run_state["saved_turn"] = current.turns
+                        await self._maybe_checkpoint(current)
+                    return compacted
+
+                before_model_call = _compact_and_checkpoint
+
             deps = Dependencies(
                 # ``_wrapped_model`` is the retry-decorated view —
                 # falls through to ``_model`` when the policy is
@@ -3291,12 +3460,7 @@ class Agent:
                 fast_tool_summary=fast_tool_summary,
                 tool_result_summarizer=self._tool_result_summarizer,
                 goal_checker=self._goal_checker,
-                compact_context=(
-                    self._compact
-                    if self._auto_compact_at_tokens is not None
-                    and self._auto_compact_summariser is not None
-                    else None
-                ),
+                compact_context=before_model_call,
                 tool_timeout_s=self._tool_timeout,
                 parallel_tool_calls=self._parallel_tool_calls,
                 goal_decider=self._goal_decider,
@@ -3333,6 +3497,7 @@ class Agent:
             # state). No-op unless ``Tuning(checkpoint=True)`` and the
             # runtime supports checkpoints; failures warn, never kill.
             await self._maybe_checkpoint(session)
+            run_state["saved_turn"] = session.turns
 
             # Framework Ralph loop — when stop hooks are registered,
             # run them after the architecture exits. Any hook
@@ -3399,6 +3564,7 @@ class Agent:
 
                     # G4 — checkpoint after each Ralph iteration too.
                     await self._maybe_checkpoint(session)
+                    run_state["saved_turn"] = session.turns
                 else:
                     # Loop exhausted via the cap — record the
                     # interruption on the session so RunResult
@@ -3423,8 +3589,10 @@ class Agent:
             # marks the run interrupted (schema validation is then
             # skipped — a refusal can't and shouldn't validate); an
             # annotate replaces the output with the transform.
-            output_blocked_by_guardrail = False
-            if not fast_guardrails:
+            async def guard_output() -> bool:
+                """Run the output guardrails on ``session.output``."""
+                if fast_guardrails:
+                    return False
                 outbound = await apply_guardrails(
                     self._guardrails,
                     session.output,
@@ -3434,30 +3602,30 @@ class Agent:
                 await _emit_guardrail_triggers(
                     emit, session_id, outbound.triggered
                 )
-                if outbound.blocked:
-                    session.output = (
-                        f"Blocked by {outbound.guard}: "
-                        f"{outbound.reason or 'no reason given'}"
-                    )
-                    session.interrupted = True
-                    session.interruption_reason = (
-                        f"guardrail:{outbound.guard}"
-                    )
-                    output_blocked_by_guardrail = True
-                    if not fast_audit:
-                        await self._audit(
-                            session_id=session_id,
-                            user_id=run_ctx.user_id,
-                            actor="system",
-                            action="guardrail_blocked",
-                            payload={
-                                "stage": "output",
-                                "guard": outbound.guard,
-                                "reason": outbound.reason,
-                            },
-                        )
-                elif outbound.text != session.output:
+                if not outbound.blocked:
                     session.output = outbound.text
+                    return False
+                session.output = (
+                    f"Blocked by {outbound.guard}: "
+                    f"{outbound.reason or 'no reason given'}"
+                )
+                session.interrupted = True
+                session.interruption_reason = f"guardrail:{outbound.guard}"
+                if not fast_audit:
+                    await self._audit(
+                        session_id=session_id,
+                        user_id=run_ctx.user_id,
+                        actor="system",
+                        action="guardrail_blocked",
+                        payload={
+                            "stage": "output",
+                            "guard": outbound.guard,
+                            "reason": outbound.reason,
+                        },
+                    )
+                return True
+
+            output_blocked_by_guardrail = await guard_output()
 
             # Structured output validation + retry. Only kicks in
             # when the caller requested a schema; happens AFTER the
@@ -3479,6 +3647,7 @@ class Agent:
                     retries=output_validation_retries,
                     deps=deps,
                     emit=emit,
+                    guard_output=guard_output,
                 )
 
             # Tool-transcript: when opted in, capture the
@@ -3555,7 +3724,7 @@ class Agent:
                     "(finish_reason=%s); RunResult.output is incomplete",
                     run_id,
                     session_id,
-                    "cut off by its output token limit"
+                    "cut off"
                     if session.finish_reason in TRUNCATED_FINISH_REASONS
                     else "stopped by the provider's content filter",
                     session.finish_reason,
@@ -3676,9 +3845,69 @@ async def _emit_guardrail_triggers(
         )
 
 
+async def _finish_extractions(timeout: float = 30.0) -> None:  # noqa: ASYNC109
+    """Wait for the fact extractions running on this event loop, this
+    agent's and any sub-agent's, before the loop closes and cancels
+    them. ``Agent.aclose`` isn't used: an agent shared with another
+    loop has extractions there that this one can't wait for."""
+    import asyncio
+
+    from ..memory.extraction._tracking import _WRAPPERS
+
+    loop = asyncio.get_running_loop()
+    pending = [
+        task
+        for wrapper in list(_WRAPPERS)
+        for task in list(getattr(wrapper, "_pending", ()))
+        if task.get_loop() is loop
+    ]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
+
+
+class _FinishReasonTap:
+    """``deps.model`` for one ``text_only_model_call``, which returns
+    only text and usage: remembers why the model stopped."""
+
+    def __init__(self, model: Model) -> None:
+        self._model = model
+        self.name = model.name
+        self.finish_reason: str | None = None
+        if hasattr(model, "complete"):
+            self.complete = self._complete
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._model, attr)
+
+    async def _complete(
+        self, messages: list[Message], **kwargs: Any
+    ) -> tuple[str, list[ToolCall], Usage, str]:
+        result: tuple[str, list[ToolCall], Usage, str] = await cast(
+            Any, self._model
+        ).complete(messages, **kwargs)
+        self.finish_reason = result[3]
+        return result
+
+    async def stream(
+        self, messages: list[Message], **kwargs: Any
+    ) -> AsyncIterator[ModelChunk]:
+        async for chunk in self._model.stream(messages, **kwargs):
+            if chunk.kind == "finish":
+                self.finish_reason = chunk.finish_reason
+            yield chunk
+
+
 _NETWORK_MODEL_CLASS_NAMES = frozenset(
     {"OpenAIModel", "AnthropicModel", "LiteLLMModel"}
 )
+
+
+def _is_network_model(model: Model) -> bool:
+    """One of the in-tree network adapters, or a subclass of one. By
+    name, so the adapters (and their SDKs) needn't be imported."""
+    return any(
+        cls.__name__ in _NETWORK_MODEL_CLASS_NAMES for cls in type(model).__mro__
+    )
 
 
 def _default_auto_extract_for(model: Model) -> bool:
@@ -3691,7 +3920,7 @@ def _default_auto_extract_for(model: Model) -> bool:
     and would make tests non-deterministic. Custom-model users opt
     in by passing ``auto_extract=True`` explicitly.
     """
-    return type(model).__name__ in _NETWORK_MODEL_CLASS_NAMES
+    return _is_network_model(model)
 
 
 def _default_retry_policy_for(model: Model) -> RetryPolicy:
@@ -3709,7 +3938,7 @@ def _default_retry_policy_for(model: Model) -> RetryPolicy:
     ``retry_policy=RetryPolicy()`` (or any enabled policy)
     explicitly to opt in.
     """
-    if type(model).__name__ in _NETWORK_MODEL_CLASS_NAMES:
+    if _is_network_model(model):
         return RetryPolicy()
     return RetryPolicy.disabled()
 

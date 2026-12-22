@@ -11,7 +11,8 @@ back, runs the output-stage guards over the text so far each time
 that's more, which keeps the total work linear in the length), and
 releases the guarded text except for the last ``holdback_chars`` — a
 match still being written (half an email address) is redacted before
-any of it is sent. Any other event (a tool call, the end of the model
+any of it is sent. The model's streamed thinking goes through the same
+way, as text of its own. Any other event (a tool call, the end of the model
 turn, the run finishing) releases the rest first, so event order is
 kept. When a guard blocks, the rest
 of that text is withheld; the run's own output-stage check then
@@ -60,11 +61,16 @@ class GuardedStream:
         self._released = 0  # guarded chars already sent
         self._blocked = False
         self._last: Event | None = None  # template for released chunks
+        self._kind: str | None = None  # of the held chunks: text / thinking
 
     async def __call__(self, event: Event) -> None:
         if event.kind == EventKind.MODEL_CHUNK:
             chunk = event.payload.get("chunk") or {}
-            if chunk.get("kind") == "text":
+            kind = chunk.get("kind")
+            if kind in ("text", "thinking"):
+                if kind != self._kind:
+                    await self.flush()
+                    self._kind = kind
                 text = chunk.get("text") or ""
                 self._parts.append(text)
                 self._unchecked += len(text)

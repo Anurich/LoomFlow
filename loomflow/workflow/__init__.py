@@ -86,6 +86,7 @@ import math
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -118,6 +119,7 @@ from ._runtime import (
     WorkflowRoutingError,
     WorkflowState,
     _as_pause,
+    _copied,
     _current_state,
     _Frame,
     _frame_var,
@@ -281,6 +283,13 @@ class _Interrupted:
 
 _USAGE_KEY = "_workflow_usage"
 
+# While a workflow runs as an agent's tool (``Workflow.as_tool``): what
+# each of its Agent nodes spent, with the budget it was charged to, for
+# the agent that called the tool.
+_tool_spend_var: ContextVar[list[tuple[Any, Usage]] | None] = ContextVar(
+    "loomflow_workflow_tool_spend", default=None
+)
+
 _NO_ANSWER = _Sentinel("NO_ANSWER")
 """``Workflow.resume()`` without an answer (``None`` is a valid one)."""
 
@@ -302,13 +311,7 @@ def _isolated(state: Mapping[str, Any]) -> dict[str, Any]:
     """A node's own copy of the shared state, so changing a value in
     place can't leak into the run (a value that can't be copied — a
     client, a lock — is shared as it is)."""
-    out: dict[str, Any] = {}
-    for key, value in state.items():
-        try:
-            out[key] = copy.deepcopy(value)
-        except Exception:  # noqa: BLE001
-            out[key] = value
-    return out
+    return {key: _copied(value) for key, value in state.items()}
 
 
 def _match_answers(
@@ -541,15 +544,17 @@ def _coerce_step(s: StepLike) -> _StepFn:
             forward = _forwarder()
             extra: dict[str, Any] = {} if forward is None else {"emit": forward}
             res = await s.run(_as_prompt(inp), **_node_kwargs(), **extra)
-            _record_usage(
-                Usage(
-                    input_tokens=res.tokens_in,
-                    cached_input_tokens=res.cached_tokens_in,
-                    cache_write_tokens=res.cache_write_tokens,
-                    output_tokens=res.tokens_out,
-                    cost_usd=res.cost_usd,
-                )
+            usage = Usage(
+                input_tokens=res.tokens_in,
+                cached_input_tokens=res.cached_tokens_in,
+                cache_write_tokens=res.cache_write_tokens,
+                output_tokens=res.tokens_out,
+                cost_usd=res.cost_usd,
             )
+            _record_usage(usage)
+            spend = _tool_spend_var.get()
+            if spend is not None:
+                spend.append((s.budget, usage))
             if res.interrupted:
                 return _Interrupted(res.output, res.interruption_reason or "interrupted")
             return res.output
@@ -557,11 +562,14 @@ def _coerce_step(s: StepLike) -> _StepFn:
 
     wants_state = _wants_state(s)
 
-    if inspect.iscoroutinefunction(s):
+    if inspect.iscoroutinefunction(s) or (
+        # An object with ``async def __call__``.
+        callable(s) and inspect.iscoroutinefunction(getattr(s, "__call__", None))  # noqa: B004
+    ):
         async def _run_async(inp: Any) -> Any:
             if wants_state:
-                return await s(inp, state=_current_state())
-            return await s(inp)
+                return await _settle(s(inp, state=_current_state()))
+            return await _settle(s(inp))
         return _run_async
 
     if callable(s):
@@ -574,12 +582,53 @@ def _coerce_step(s: StepLike) -> _StepFn:
             def _call() -> Any:
                 return s(inp, state=handle) if wants_state else s(inp)
 
-            return await anyio.to_thread.run_sync(_call, abandon_on_cancel=True)
+            # A lambda around an async function returns its coroutine.
+            return await _settle(
+                await anyio.to_thread.run_sync(_call, abandon_on_cancel=True)
+            )
         return _run_sync
 
     raise TypeError(
         f"step must be a callable, Agent, or Workflow; got {type(s).__name__}"
     )
+
+
+def _route_for(routes: Mapping[str, str], key: Any) -> str | None:
+    """The target a router's ``key`` picks: a string as it is (a
+    ``str`` enum member equals its value), anything else by its text."""
+    if isinstance(key, str) and key in routes:
+        return routes[key]
+    return routes.get(str(key))
+
+
+async def _settle(value: Any) -> Any:
+    """``value``, awaited first if it is still a coroutine (what a sync
+    callable that wraps an async one returns)."""
+    return await value if inspect.iscoroutine(value) else value
+
+
+def _loop_distance(
+    nodes: Mapping[str, Any],
+    edges: Mapping[tuple[str, str], int],
+    back: set[tuple[str, str]],
+) -> dict[str, dict[str, int]]:
+    """Per node, the nodes it can reach and the fewest loop back edges
+    on the way: how many waves later its output can arrive there."""
+    succ: dict[str, list[tuple[str, int]]] = {}
+    for src, dst in edges:
+        succ.setdefault(src, []).append((dst, 1 if (src, dst) in back else 0))
+    out: dict[str, dict[str, int]] = {}
+    for node in nodes:
+        best: dict[str, int] = {}
+        todo = [(node, 0)]
+        while todo:
+            at, cost = todo.pop()
+            for dst, step in succ.get(at, ()):
+                if cost + step < best.get(dst, len(nodes) + 1):
+                    best[dst] = cost + step
+                    todo.append((dst, cost + step))
+        out[node] = best
+    return out
 
 
 def _as_prompt(inp: Any) -> str:
@@ -1236,6 +1285,12 @@ class Workflow:
                     "registered node name, not a sentinel."
                 )
             return self.set_start(target)
+        if target is START:
+            raise ValueError(
+                f"add_edge({source!r}, START): START is only where a run "
+                "enters the graph. To loop, point the edge at the first "
+                "node; to finish, use END."
+            )
         self._validate_source(source)
         existing = self._edges.get(source)
         if existing is None or any(
@@ -1253,7 +1308,7 @@ class Workflow:
         self,
         source: str | _Sentinel,
         fn: Callable[[Any], Any],
-        routes: Mapping[str, str | _Sentinel],
+        routes: Mapping[Any, str | _Sentinel],
         *,
         default: str | _Sentinel | None = None,
         timeout: float | None = None,
@@ -1288,7 +1343,19 @@ class Workflow:
             self._router_timeouts[timeout_key] = timeout
         # Normalize routes once for both code paths.
         normalized: dict[str, str] = {}
+        if default is START or any(v is START for v in routes.values()):
+            raise ValueError(
+                f"add_router({source!r}, ...): a route can't lead to START, "
+                "which is only where a run enters the graph. To loop, route "
+                "to the first node; to finish, route to END."
+            )
         for k, v in routes.items():
+            # ``True`` / ``1`` as route keys: looked up by their text,
+            # like the key the router returns (see ``_route_for``).
+            if not isinstance(k, str):
+                k = str(k)
+                if k in routes:
+                    continue
             if isinstance(v, _Sentinel):
                 normalized[k] = "__END__"
             else:
@@ -1781,14 +1848,26 @@ class Workflow:
         # didn't get their own ``memory=`` at construction read
         # this contextvar and use it instead of their default.
         # Explicit-on-Agent always wins; we only fill the gap.
-        memory_token = _ambient_memory_var.set(self._memory)
+        # A workflow without one of its own passes on what it runs
+        # inside (an outer workflow's, or a coordinator's memory).
+        memory_token = _ambient_memory_var.set(
+            self._memory if self._memory is not None else _ambient_memory_var.get()
+        )
         # Same pattern for ``response_tone``: nested agents that
         # didn't set their own pick up the workflow-level tone.
-        tone_token = _ambient_response_tone_var.set(self._response_tone)
+        tone_token = _ambient_response_tone_var.set(
+            self._response_tone
+            if self._response_tone is not None
+            else _ambient_response_tone_var.get()
+        )
         # Workspace ambient — nested ``Agent`` steps that didn't set
         # their own ``workspace=`` see the workflow's notebook here
         # and auto-wire the five notebook tools at run start.
-        workspace_token = _ambient_workspace_var.set(self._workspace)
+        workspace_token = _ambient_workspace_var.set(
+            self._workspace
+            if self._workspace is not None
+            else _ambient_workspace_var.get()
+        )
         # One run per checkpoint at a time (in this process).
         busy: tuple[int, str] | None = None
 
@@ -1933,7 +2012,7 @@ class Workflow:
                 first = None
             elif self._entry_router is not None:
                 key = await self._router_key(self._entry_router, input, wf_state, None, tel)
-                target = self._entry_router.routes.get(str(key))
+                target = _route_for(self._entry_router.routes, key)
                 if target is None:
                     if self._entry_router.default is None:
                         raise WorkflowRoutingError(
@@ -1968,6 +2047,7 @@ class Workflow:
             last_value: Any = input
 
             decl_order, reach, rank, back_edges = self._edge_topology()
+            loops = _loop_distance(self._nodes, decl_order, back_edges)
             node_order = {n: i for i, n in enumerate(self._nodes)}
             # Every node execution belongs to a WAVE — a loop
             # iteration. The entry is wave 0; a value that travels a
@@ -2025,7 +2105,10 @@ class Workflow:
                 buffered input **in the same wave** can still reach it
                 through the static forward edges — the
                 AND-join-by-quiescence rule. (Work in another wave can
-                only ever deliver into that other wave's buffer.) If
+                only ever deliver into that other wave's buffer — or,
+                through a loop's back edge, into a later one: a loop
+                head with several back edges waits for every branch
+                that can still loop back to it.) If
                 nothing is running or paused and joins would starve
                 each other, the first pending one fires as a
                 documented tie-break.
@@ -2049,8 +2132,11 @@ class Workflow:
                     # waits while an earlier one can still be fed
                     # (else a slow or paused branch would let them
                     # swap, and the result would depend on timing).
+                    # Likewise while work in an earlier wave can still
+                    # loop back into this one.
                     if any(
-                        w < wave and (o == d or d in reach.get(o, set()))
+                        w < wave
+                        and (o == d or loops[o].get(d, math.inf) <= wave - w)
                         for o, w in live
                     ):
                         continue
@@ -2188,12 +2274,15 @@ class Workflow:
                     write_log.sort(key=lambda entry: entry[0])
                 live = [w for (_, w), count in running.items() if count > 0]
                 live += [w for (_, w), buf in pending.items() if buf]
-                floor = min(live) if live else None
-                settled = [e for e in write_log if floor is None or e[0][0] < floor]
+                # This node's own wave too: what it leads to is not
+                # delivered yet (``_route`` runs after this).
+                live.append(wave)
+                floor = min(live)
+                settled = [e for e in write_log if e[0][0] < floor]
                 if settled:
                     for _, key, value in settled:
                         _reduce(base_state, self._reducers, key, value)
-                    write_log[:] = [e for e in write_log if not (floor is None or e[0][0] < floor)]
+                    write_log[:] = [e for e in write_log if e[0][0] >= floor]
                 if writes or settled:
                     _fold()
 
@@ -2834,14 +2923,37 @@ class Workflow:
         tool invocation. ``input_arg`` names the single string
         parameter the tool accepts (default ``"input"``); the
         framework forwards that value to :meth:`run` and returns
-        ``result.output``.
+        ``result.output``, prefixed with ``[interrupted: <reason>]``
+        when the workflow was cut short. What the workflow's Agent
+        nodes spend counts towards the calling agent's usage and
+        budget.
         """
         tool_name = name or self.name
         tool_desc = description or f"Run the {self.name!r} workflow."
 
         async def _call(**kwargs: Any) -> Any:
             value = kwargs.get(input_arg, "")
-            res = await self.run(value, **_node_kwargs())
+            from ..architecture.base import tool_spend_sink_var
+            from ..architecture.helpers import render_tool_output
+
+            spend: list[tuple[Any, Usage]] = []
+            token = _tool_spend_var.set(spend)
+            try:
+                res = await self.run(value, **_node_kwargs())
+            finally:
+                _tool_spend_var.reset(token)
+                report = tool_spend_sink_var.get()
+                if report is not None and spend:
+                    with anyio.CancelScope(shield=True):
+                        for budget, usage in spend:
+                            await report(budget, usage)
+            if res.interrupted:
+                # As ``delegate`` marks a worker's: the model must not
+                # take a partial answer for a finished one.
+                return (
+                    f"[interrupted: {res.interruption_reason or 'unknown'}]\n"
+                    f"{'' if res.output is None else render_tool_output(res.output)}"
+                )
             return res.output
 
         return Tool(
@@ -3143,7 +3255,7 @@ class Workflow:
             )
             if isinstance(results, _Interrupted):
                 return results
-            return merge_fn(results)
+            return await _settle(merge_fn(results))
 
         wf = cls(
             name,
@@ -3301,7 +3413,7 @@ class Workflow:
                 continue
             if isinstance(edge, _Router):
                 key = await self._router_key(edge, value, state, current, tel)
-                target = edge.routes.get(str(key))
+                target = _route_for(edge.routes, key)
                 if target is None:
                     if edge.default is None:
                         raise WorkflowRoutingError(

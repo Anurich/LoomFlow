@@ -36,7 +36,7 @@ from typing import Any
 
 from ..core.errors import AgentPauseError, ConfigError
 from ..core.types import ApprovalRequest, ToolCall
-from ..runtime.journal import journal_scope
+from ..runtime.journal import Checkpoint, journal_scope
 from ..runtime.journaled import EPOCH_KEY
 
 
@@ -160,6 +160,7 @@ async def save_pause(
     idempotency_key: str | None,
     requests: list[ApprovalRequest],
     answers: list[tuple[dict[str, Any], Any]],
+    restore: Checkpoint | None = None,
 ) -> None:
     """Save what ``Agent.resume`` needs to continue this paused run."""
     store = _store(runtime)
@@ -182,6 +183,9 @@ async def save_pause(
             "idempotency_key": idempotency_key,
             "requests": [r.model_dump() for r in requests],
             "answers": [[asked, answer] for asked, answer in answers],
+            # The checkpoint the run was resumed from, when it was: the
+            # next resume starts from it again.
+            "restore": restore.model_dump(mode="json") if restore is not None else None,
         },
     )
 
@@ -212,6 +216,11 @@ async def clear_pause(runtime: Any, *, user_id: str | None, session_id: str) -> 
 
 def requests_of(record: Mapping[str, Any]) -> list[ApprovalRequest]:
     return [ApprovalRequest.model_validate(r) for r in record.get("requests", [])]
+
+
+def restore_of(record: Mapping[str, Any]) -> Checkpoint | None:
+    saved = record.get("restore")
+    return Checkpoint.model_validate(saved) if saved is not None else None
 
 
 def answers_of(record: Mapping[str, Any]) -> list[tuple[dict[str, Any], Any]]:

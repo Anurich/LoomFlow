@@ -17,8 +17,9 @@ mirror the pattern in :mod:`loomflow.memory.backends.postgres`.
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -35,7 +36,14 @@ from ...vectorstore.pgvector import (
     validate_schema,
     validate_table_prefix,
 )
-from .base import plan_supersession
+from .base import (
+    SingleValued,
+    as_utc,
+    can_supersede,
+    fetch_unique,
+    plan_supersession,
+    resolve_single_valued,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +55,13 @@ class PostgresFactStore:
     ``"myapp_"`` → ``myapp_facts``) and ``schema`` move it out of the
     way of an application's own tables; both must be plain
     identifiers.
+
+    ``namespace`` keeps applications sharing the table apart, like
+    :class:`~loomflow.memory.PostgresMemory`'s: the store then reads,
+    supersedes and deletes only the facts of that namespace. It needs
+    the ``namespace`` column :meth:`init_schema` adds; facts written
+    before the column existed count as ``"default"``. Without it
+    (``None``) the store covers the whole table, as before 0.27.1.
     """
 
     def __init__(
@@ -56,9 +71,13 @@ class PostgresFactStore:
         embedder: Embedder | None = None,
         table_prefix: str = "",
         schema: str | None = None,
+        namespace: str | None = None,
+        single_valued_predicates: SingleValued = None,
     ) -> None:
         self._pool = pool
         self._embedder = embedder
+        self._namespace = namespace
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._table_prefix = validate_table_prefix(table_prefix)
         self._schema = validate_schema(schema)
         self._table = table_reference(self._schema, self._table_prefix, "facts")
@@ -149,6 +168,10 @@ class PostgresFactStore:
                 f");"
             ),
             f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS user_id TEXT;",
+            # Rows from before the column existed belong to the default
+            # namespace. A constant default rewrites nothing.
+            f"ALTER TABLE {self._table} "
+            "ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT 'default';",
             (
                 f"CREATE INDEX IF NOT EXISTS {self._index('facts_subject_idx')} "
                 f"ON {self._table} (subject);"
@@ -192,6 +215,19 @@ class PostgresFactStore:
             for stmt in self.schema_sql():
                 await conn.execute(stmt)
 
+    # ---- partition -------------------------------------------------------
+
+    def _partition(self, user_id: str | None) -> tuple[list[str], list[Any]]:
+        """The WHERE clauses, and their parameters, every statement
+        starts from: the user and, when set, the namespace. ``IS NOT
+        DISTINCT FROM`` makes the anonymous (NULL) bucket match itself."""
+        clauses = ["user_id IS NOT DISTINCT FROM $1"]
+        params: list[Any] = [user_id]
+        if self._namespace is not None:
+            clauses.append("namespace = $2")
+            params.append(self._namespace)
+        return clauses, params
+
     # ---- mutation --------------------------------------------------------
 
     async def append(self, fact: Fact) -> str:
@@ -201,8 +237,25 @@ class PostgresFactStore:
             embedding = await self._embedder.embed(triple)
 
         async with self._pool.acquire() as conn:
-            await self._append_on_conn(conn, fact, embedding)
+            async with conn.transaction(isolation="read_committed"):
+                await self._lock_topics(conn, [fact])
+                await self._append_on_conn(conn, fact, embedding)
         return fact.id
+
+    async def _lock_topics(self, conn: Any, facts: Iterable[Fact]) -> None:
+        """Hold off other transactions writing about the same user,
+        subject and predicate until this one ends: two that both read
+        first would each miss the other's fact and leave two current
+        values. Needs ``read_committed``, so that what is read after
+        the wait includes what the other one wrote. Locks are taken in
+        one order, so two batches can't wait for each other."""
+        topics = {
+            json.dumps([self._table, self._namespace, f.user_id, f.subject, f.predicate])
+            for f in facts
+            if can_supersede(f, self._single_valued)
+        }
+        for topic in sorted(topics):
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", topic)
 
     async def append_many(self, facts: Iterable[Fact]) -> list[str]:
         """Batched append: ONE ``embed_batch`` call for all triples
@@ -231,7 +284,8 @@ class PostgresFactStore:
             embeddings = [None] * len(materialised)
 
         async with self._pool.acquire() as conn:
-            async with conn.transaction():
+            async with conn.transaction(isolation="read_committed"):
+                await self._lock_topics(conn, materialised)
                 for fact, embedding in zip(
                     materialised, embeddings, strict=True
                 ):
@@ -249,20 +303,22 @@ class PostgresFactStore:
         """
         # Valid-time supersession (``plan_supersession``) over the
         # contradicting facts in this user's namespace — a fact from
-        # user A never invalidates user B's claim. ``IS NOT DISTINCT
-        # FROM`` makes the ``NULL = NULL`` case (anonymous bucket)
-        # work correctly.
+        # user A never invalidates user B's claim.
+        clauses, params = self._partition(fact.user_id)
+        n = len(params)
         rows = await conn.fetch(
             "SELECT id, user_id, subject, predicate, object, confidence, "
             "valid_from, valid_until, recorded_at, sources, embedding "
-            f"FROM {self._table} WHERE user_id IS NOT DISTINCT FROM $1 "
-            "AND subject = $2 AND predicate = $3 AND object != $4",
-            fact.user_id,
+            f"FROM {self._table} WHERE {' AND '.join(clauses)} "
+            f"AND subject = ${n + 1} AND predicate = ${n + 2} AND object != ${n + 3}",
+            *params,
             fact.subject,
             fact.predicate,
             fact.object,
         )
-        closes, until = plan_supersession(fact, [_row_to_fact(r) for r in rows])
+        closes, until = plan_supersession(
+            fact, [_row_to_fact(r) for r in rows], self._single_valued
+        )
         for existing_id, valid_until in closes.items():
             await conn.execute(
                 f"UPDATE {self._table} SET valid_until = $1 WHERE id = $2",
@@ -270,11 +326,14 @@ class PostgresFactStore:
                 existing_id,
             )
         fact = fact.model_copy(update={"valid_until": until})
+        named = self._namespace is not None
         await conn.execute(
             f"INSERT INTO {self._table} "
             "(id, user_id, subject, predicate, object, confidence, "
-            " valid_from, valid_until, recorded_at, sources, embedding) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) "
+            " valid_from, valid_until, recorded_at, sources, embedding"
+            f"{', namespace' if named else ''}) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11"
+            f"{', $12' if named else ''}) "
             "ON CONFLICT (id) DO NOTHING;",
             fact.id,
             fact.user_id,
@@ -287,6 +346,7 @@ class PostgresFactStore:
             fact.recorded_at,
             list(fact.sources),
             embedding,
+            *([self._namespace] if named else []),
         )
 
     # ---- queries ---------------------------------------------------------
@@ -301,12 +361,8 @@ class PostgresFactStore:
         limit: int = 10,
         user_id: str | None = None,
     ) -> list[Fact]:
-        # Hard namespace partition by ``user_id``. Always present in
-        # the WHERE clause; uses ``IS NOT DISTINCT FROM`` so the
-        # anonymous (NULL) bucket matches itself.
-        clauses: list[str] = ["user_id IS NOT DISTINCT FROM $1"]
-        params: list[Any] = [user_id]
-        idx = 2
+        clauses, params = self._partition(user_id)
+        idx = len(params) + 1
         if subject is not None:
             clauses.append(f"subject = ${idx}")
             params.append(subject)
@@ -324,7 +380,7 @@ class PostgresFactStore:
                 f"valid_from <= ${idx} "
                 f"AND (valid_until IS NULL OR ${idx} < valid_until)"
             )
-            params.append(valid_at)
+            params.append(as_utc(valid_at))
             idx += 1
 
         sql = (
@@ -365,20 +421,19 @@ class PostgresFactStore:
         # Cosine distance via pgvector's ``<=>`` operator. Hard
         # ``user_id`` partition + NULL-embedding exclusion + optional
         # bi-temporal window.
-        clauses = ["embedding IS NOT NULL", "user_id IS NOT DISTINCT FROM $1"]
-        params: list[Any] = [user_id]
-        idx = 2
+        clauses, params = self._partition(user_id)
+        clauses.insert(0, "embedding IS NOT NULL")
+        idx = len(params) + 1
         if valid_at is not None:
             clauses.append(
                 f"valid_from <= ${idx} "
                 f"AND (valid_until IS NULL OR ${idx} < valid_until)"
             )
-            params.append(valid_at)
+            params.append(as_utc(valid_at))
             idx += 1
         params.append(query_embedding)
         embed_idx = idx
         idx += 1
-        params.append(limit)
 
         sql = (
             "SELECT id, user_id, subject, predicate, object, confidence, "
@@ -389,9 +444,12 @@ class PostgresFactStore:
             f"LIMIT ${idx}"
         )
 
-        async with self._pool.acquire() as conn, hnsw_scan(conn, fetch=limit, filtered=True):
-            rows = await conn.fetch(sql, *params)
-        return [_row_to_fact(r) for r in rows]
+        async def fetch(size: int) -> list[Fact]:
+            async with self._pool.acquire() as conn, hnsw_scan(conn, fetch=size, filtered=True):
+                rows = await conn.fetch(sql, *params, size)
+            return [_row_to_fact(r) for r in rows]
+
+        return await fetch_unique(fetch, limit)
 
     async def _recall_ilike(
         self,
@@ -400,15 +458,14 @@ class PostgresFactStore:
         valid_at: datetime | None,
         user_id: str | None,
     ) -> list[Fact]:
-        clauses = ["user_id IS NOT DISTINCT FROM $1"]
-        params: list[Any] = [user_id]
-        idx = 2
+        clauses, params = self._partition(user_id)
+        idx = len(params) + 1
         if valid_at is not None:
             clauses.append(
                 f"valid_from <= ${idx} "
                 f"AND (valid_until IS NULL OR ${idx} < valid_until)"
             )
-            params.append(valid_at)
+            params.append(as_utc(valid_at))
             idx += 1
 
         terms = [t for t in query.split() if t.strip()]
@@ -424,7 +481,6 @@ class PostgresFactStore:
                 idx += 1
             clauses.append("(" + " OR ".join(term_clauses) + ")")
 
-        params.append(limit)
         sql = (
             "SELECT id, user_id, subject, predicate, object, confidence, "
             "valid_from, valid_until, recorded_at, sources, embedding "
@@ -433,18 +489,35 @@ class PostgresFactStore:
             f"ORDER BY recorded_at DESC LIMIT ${idx}"
         )
 
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(sql, *params)
-        return [_row_to_fact(r) for r in rows]
+        async def fetch(size: int) -> list[Fact]:
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(sql, *params, size)
+            return [_row_to_fact(r) for r in rows]
+
+        return await fetch_unique(fetch, limit)
 
     async def all_facts(self) -> list[Fact]:
+        named = self._namespace is not None
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT id, user_id, subject, predicate, object, confidence, "
                 "valid_from, valid_until, recorded_at, sources, embedding "
-                f"FROM {self._table} ORDER BY recorded_at DESC"
+                f"FROM {self._table} {'WHERE namespace = $1 ' if named else ''}"
+                "ORDER BY recorded_at DESC",
+                *([self._namespace] if named else []),
             )
         return [_row_to_fact(r) for r in rows]
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        sql = f"UPDATE {self._table} SET valid_until = NULL WHERE id = ANY($1::text[])"
+        params: list[Any] = [list(fact_ids)]
+        if self._namespace is not None:
+            sql += " AND namespace = $2"
+            params.append(self._namespace)
+        async with self._pool.acquire() as conn:
+            await conn.execute(sql, *params)
 
     # ---- GDPR surface ------------------------------------------------------
 
@@ -457,11 +530,10 @@ class PostgresFactStore:
         """Delete every fact in the ``user_id`` partition (optionally
         only those recorded before ``before``). Returns the number of
         rows removed."""
-        clauses = ["user_id IS NOT DISTINCT FROM $1"]
-        params: list[Any] = [user_id]
+        clauses, params = self._partition(user_id)
         if before is not None:
-            clauses.append("recorded_at < $2")
-            params.append(before)
+            params.append(as_utc(before))
+            clauses.append(f"recorded_at < ${len(params)}")
         sql = f"DELETE FROM {self._table} WHERE " + " AND ".join(clauses)
         async with self._pool.acquire() as conn:
             result = await conn.execute(sql, *params)
@@ -469,11 +541,11 @@ class PostgresFactStore:
 
     async def count(self, *, user_id: str | None = None) -> int:
         """``SELECT COUNT(*)`` over the ``user_id`` partition."""
+        clauses, params = self._partition(user_id)
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT COUNT(*) AS c FROM {self._table} "
-                "WHERE user_id IS NOT DISTINCT FROM $1",
-                user_id,
+                f"SELECT COUNT(*) AS c FROM {self._table} WHERE {' AND '.join(clauses)}",
+                *params,
             )
         return int(row["c"]) if row else 0
 

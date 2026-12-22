@@ -339,12 +339,12 @@ def render_note_file(note: Note) -> str:
     are emitted ONLY when set, keeping legacy notes' frontmatter
     minimal and the diff against the v0.9.x file shape small.
     """
-    tags_inline = ", ".join(note.tags) if note.tags else ""
+    tags_inline = ", ".join(_yaml_quote_item(t) for t in note.tags)
     fm_lines = [
         "---",
         f"slug: {note.slug}",
         f"title: {_yaml_quote(note.title)}",
-        f"author: {note.author}",
+        f"author: {_yaml_quote(note.author)}",
         f"kind: {note.kind}",
         f"tags: [{tags_inline}]",
         f"created_at: {note.created_at.isoformat()}",
@@ -393,7 +393,7 @@ def parse_note_file(text: str) -> tuple[dict[str, Any], str]:
     body = text[match.end():]
     fm_text = match.group(1)
     fm: dict[str, Any] = {}
-    for raw_line in fm_text.splitlines():
+    for raw_line in fm_text.split("\n"):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -410,10 +410,59 @@ def _yaml_quote(s: str) -> str:
     characters."""
     if not s:
         return '""'
-    if re.fullmatch(r"[\w\- ./]+", s) and ":" not in s:
+    if (
+        re.fullmatch(r"[\w\- ./]+", s)
+        and s == s.strip()
+        and s.lower() != "null"
+    ):
         return s
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return _double_quote(s)
+
+
+def _yaml_quote_item(s: str) -> str:
+    """Quote one item of an inline list, only where it would otherwise
+    end the item, the list or the line."""
+    if s and s == s.strip() and not re.search(r"[,\[\]\"'\\]", s) and s.isprintable():
+        return s
+    return _double_quote(s)
+
+
+def _double_quote(s: str) -> str:
+    # A line break left as it is would start a new field: a title or a
+    # tag could then name another author.
+    escaped = "".join(
+        "\\" + ch if ch in '"\\'
+        else ch if ch.isprintable()
+        else _ESCAPES.get(ch) or (
+            f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}"
+        )
+        for ch in s
+    )
     return f'"{escaped}"'
+
+
+_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+_UNESCAPES = {"n": "\n", "r": "\r", "t": "\t"}
+_ESCAPE_SEQUENCE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))")
+
+
+def _unescape(text: str) -> str:
+    def one(m: re.Match[str]) -> str:
+        code = m.group(1) or m.group(2)
+        if code:
+            return chr(min(int(code, 16), 0x10FFFF))
+        return _UNESCAPES.get(m.group(3), m.group(3))
+
+    return _ESCAPE_SEQUENCE.sub(one, text)
+
+
+_LIST_ITEM = re.compile(r'\s*("(?:[^"\\]|\\.)*"|[^,]*)\s*(?:,|$)')
+
+
+def one_line(text: str) -> str:
+    """``text`` with each line break (and the space around it) made one
+    space: titles and tags are one line in listings and the index."""
+    return " ".join(part for line in text.splitlines() if (part := line.strip()))
 
 
 def _parse_yaml_scalar(text: str) -> Any:
@@ -423,11 +472,17 @@ def _parse_yaml_scalar(text: str) -> Any:
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [item.strip() for item in inner.split(",") if item.strip()]
-    if (text.startswith('"') and text.endswith('"')) or (
-        text.startswith("'") and text.endswith("'")
-    ):
-        return text[1:-1]
+        items = (item.strip() for item in _LIST_ITEM.findall(inner))
+        return [_unquote(item) for item in items if item]
+    return _unquote(text)
+
+
+def _unquote(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1]:
+        if text[0] == '"':
+            return _unescape(text[1:-1])
+        if text[0] == "'":
+            return text[1:-1]
     return text
 
 

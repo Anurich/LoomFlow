@@ -28,6 +28,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from ..core._loop_clients import LoopClients
 from ..core.types import Image, Usage, sniff_image_type
 from ..model._pricing import estimate_cost
 from .base import DecisionError, DecisionState
@@ -115,6 +116,7 @@ class JevModel:
                     f"{', '.join(ignored)} configure the client JevModel "
                     "creates; with client= set them on that client instead"
                 )
+            self._clients = LoopClients(None)
             self._client = client
             return
         try:
@@ -146,7 +148,8 @@ class JevModel:
             kwargs["headers"] = dict(headers)
         if max_retries is not None:
             kwargs["retry"] = RetryPolicy(max_retries=max_retries)
-        self._client = AsyncTypeSafeClient(**kwargs)
+        self._clients = LoopClients(lambda: AsyncTypeSafeClient(**kwargs))
+        self._client = self._clients.first
 
     async def __aenter__(self) -> JevModel:
         return self
@@ -158,13 +161,13 @@ class JevModel:
         """Close the HTTP client this model created (an injected
         ``client=`` belongs to the caller and is left open)."""
         if self._owns_client and hasattr(self._client, "aclose"):
-            await self._client.aclose()
+            await self._clients.get(self._client).aclose()
 
     async def list_models(self) -> list[str]:
         """Model names this account can use (aliases; pinned
         versions like ``jev-1.14.0`` are accepted even if unlisted)."""
         try:
-            response = await self._client.models.list()
+            response = await self._clients.get(self._client).models.list()
         except Exception as exc:
             if _is_sdk_error(exc):
                 raise DecisionError(f"Jev model listing failed: {exc}") from exc
@@ -212,7 +215,7 @@ class JevModel:
         if headers:
             call_kwargs["extra_headers"] = headers
         try:
-            response = await self._client.system_one(**call_kwargs)
+            response = await self._clients.get(self._client).system_one(**call_kwargs)
         except Exception as exc:
             if _is_sdk_error(exc):
                 raise DecisionError(
@@ -451,7 +454,13 @@ def _parse_answer(
                 f"Jev answer for Noul question {name!r} has no "
                 "'noul' probability"
             )
-        return NoulDecision(noul=float(noul))
+        p = float(noul)
+        if not 0.0 <= p <= 1.0:  # NaN fails this too
+            raise DecisionError(
+                f"Jev answer for Noul question {name!r} is {p}, not a "
+                "probability between 0 and 1"
+            )
+        return NoulDecision(noul=p)
     if isinstance(question, Box):
         return _parse_box(name, raw)
     raise DecisionError(f"unknown question type: {type(question).__name__}")

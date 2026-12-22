@@ -1,6 +1,6 @@
 """Shared size limits for the memory backends.
 
-Three things every backend bounds the same way:
+What every backend bounds the same way:
 
 * **recall limits** — ``recall(limit=...)`` must be a positive int
   (:func:`validate_limit`), matching ``VectorStore.search(k=...)``.
@@ -8,6 +8,8 @@ Three things every backend bounds the same way:
   :data:`DEFAULT_MAX_BLOCK_CHARS` characters (:func:`trim_block`), so
   a block that is appended to on every turn can't grow without end
   (it is pinned into every prompt).
+* **times** — a naive datetime in ``time_range`` / ``before`` is read
+  as UTC (:func:`utc_range`).
 * **episode counts** — the in-process backends keep episodes in an
   :class:`EpisodeIndex`, partitioned by ``user_id`` with an optional
   per-user cap.
@@ -16,21 +18,31 @@ Three things every backend bounds the same way:
 from __future__ import annotations
 
 import heapq
+from datetime import datetime
 from typing import Any
 
 from ...core.types import Episode
+from ..facts.base import as_utc
 
 __all__ = [
     "DEFAULT_MAX_BLOCK_CHARS",
     "EpisodeIndex",
     "resolve_max_block_chars",
     "trim_block",
+    "utc_range",
     "validate_limit",
 ]
 
 #: Default cap on a working block grown through ``append_block``, in
 #: characters (roughly 5k tokens). Older content is dropped first.
 DEFAULT_MAX_BLOCK_CHARS = 20_000
+
+
+def utc_range(
+    time_range: tuple[datetime, datetime] | None,
+) -> tuple[datetime, datetime] | None:
+    """``time_range`` with naive datetimes read as UTC."""
+    return None if time_range is None else (as_utc(time_range[0]), as_utc(time_range[1]))
 
 
 def validate_limit(limit: Any, *, name: str = "limit") -> int:

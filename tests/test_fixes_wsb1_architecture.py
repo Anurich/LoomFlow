@@ -252,8 +252,8 @@ async def test_debate_forwards_user_id_to_budget() -> None:
         budget=budget,  # type: ignore[arg-type]
     )
     await agent.run("contested question", user_id="carol")
-    # The round-1 gate must have seen carol's user_id.
-    assert budget.allows_user_ids == ["carol"]
+    # The gates before round 0 and round 1 must have seen carol's user_id.
+    assert budget.allows_user_ids == ["carol", "carol"]
 
 
 async def test_legacy_budget_without_user_id_kwarg_still_works() -> None:

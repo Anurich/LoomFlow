@@ -4,10 +4,20 @@ similarity, and the float32 / pgvector forms vectors are stored in."""
 from __future__ import annotations
 
 import math
+import operator
 import struct
+from collections.abc import Callable
 from typing import Any
 
 from .mismatch import EmbedderMismatchError
+
+
+def _python_dot(a: list[float], b: list[float]) -> float:
+    return float(sum(map(operator.mul, a, b)))
+
+
+# ``math.sumprod`` (Python 3.12+) does the loop in C.
+_dot: Callable[[list[float], list[float]], float] = getattr(math, "sumprod", _python_dot)
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -30,13 +40,7 @@ def cosine(a: list[float], b: list[float]) -> float:
             "Use the embedder the data was written with, or re-embed "
             "the stored data with the new one."
         )
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b, strict=False):
-        dot += x * y
-        na += x * x
-        nb += y * y
+    dot, na, nb = _dot(a, b), _dot(a, a), _dot(b, b)
     if na <= 0.0 or nb <= 0.0:
         return 0.0
     return dot / (math.sqrt(na) * math.sqrt(nb))

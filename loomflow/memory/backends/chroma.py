@@ -34,8 +34,15 @@ from ...embeddings.resolver import warn_hash_embedder_fallback
 from ...vectorstore.chroma import get_or_create_cosine_collection
 from .._user_key import decode_legacy_user_id, encode_user_id, user_id_where_clause
 from ..extraction import _tracking as _extractions
-from ..facts.base import count_facts, delete_blocks, delete_facts
-from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, trim_block, validate_limit
+from ..facts.base import as_utc, count_facts, delete_blocks, delete_facts, is_keyword_only
+from ..hybrid import hybrid_rank_episodes, rank_texts_by_words
+from ._bounds import (
+    DEFAULT_MAX_BLOCK_CHARS,
+    resolve_max_block_chars,
+    trim_block,
+    utc_range,
+    validate_limit,
+)
 from .inmemory import _DEFAULT_MAX_USERS, _DEFAULT_USER_TTL_SECONDS
 
 DEFAULT_COLLECTION = "jeeves_episodes"
@@ -271,10 +278,13 @@ class ChromaMemory:
         user_id: str | None = None,
     ) -> list[Episode]:
         validate_limit(limit)
+        time_range = utc_range(time_range)
         coll = await self._get_collection()
 
         if not query.strip():
             return await self._recall_recent(coll, limit, time_range, user_id)
+        if is_keyword_only(self._embedder):
+            return await self._recall_recent(coll, limit, time_range, user_id, words=query)
 
         query_embedding = list(await self._embedder.embed(query))
 
@@ -358,9 +368,8 @@ class ChromaMemory:
         ``1.0`` scores; a no-match query falls through to recency with
         ``0.0``.
         """
-        from ..hybrid import hybrid_rank_episodes
-
         validate_limit(limit)
+        time_range = utc_range(time_range)
         coll = await self._get_collection()
 
         if not query.strip():
@@ -394,6 +403,7 @@ class ChromaMemory:
             query_embedding=query_embedding,
             alpha=alpha,
             limit=limit,
+            keyword_only=is_keyword_only(self._embedder),
         )
 
     async def _recall_recent(
@@ -402,7 +412,10 @@ class ChromaMemory:
         limit: int,
         time_range: tuple[datetime, datetime] | None,
         user_id: str | None,
+        words: str = "",
     ) -> list[Episode]:
+        """The newest episodes; with ``words``, those sharing the most
+        words with it come first."""
         where_filter = user_id_where_clause(user_id)
         # Pass 1: metadata only — enough to order by time. Fetching
         # every row's document and embedding just to keep ``limit`` of
@@ -416,7 +429,7 @@ class ChromaMemory:
         )
         ids = _safe_list(result, "ids")
         metas = _safe_list(result, "metadatas")
-        dated: list[tuple[datetime, str]] = []
+        dated: list[tuple[datetime, str, str]] = []
         for i, eid in enumerate(ids):
             meta = metas[i] if i < len(metas) and metas[i] is not None else {}
             occurred = _parse_occurred(meta)
@@ -424,11 +437,16 @@ class ChromaMemory:
                 time_range[0] <= occurred <= time_range[1]
             ):
                 continue
-            dated.append((occurred, str(eid)))
+            text = f"{meta.get('input', '')}\n{meta.get('output', '')}" if words else ""
+            dated.append((occurred, str(eid), text))
         # Stable sort on the timestamp only, so ties keep Chroma's
         # order exactly as the full-fetch version did.
-        dated.sort(key=lambda pair: pair[0], reverse=True)
-        wanted = [eid for _, eid in dated[:limit]]
+        dated.sort(key=lambda entry: entry[0], reverse=True)
+        if words:
+            best = rank_texts_by_words(words, [text for _, _, text in dated], limit)
+            wanted = [dated[i][1] for i in best]
+        else:
+            wanted = [eid for _, eid, _ in dated[:limit]]
         if not wanted:
             return []
         # Pass 2: the full rows (with embeddings) for the winners only.
@@ -545,6 +563,8 @@ class ChromaMemory:
         session_id: str | None = None,
         before: datetime | None = None,
     ) -> int:
+        if before is not None:
+            before = as_utc(before)
         # A background extraction of an erased episode would write
         # its facts back after this returns.
         await _extractions.stop_extractions(

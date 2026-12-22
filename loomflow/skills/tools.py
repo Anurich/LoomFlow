@@ -16,18 +16,25 @@ When a skill ships pending Tools (Mode B from ``tools.py`` or
 Mode C from frontmatter ``tools:`` manifest), ``load_skill`` ALSO
 registers those Tools with the agent's tool host on the first call.
 The model sees the new tools in its toolset on the next turn.
+
+Importing a ``tools.py`` runs its code, so that step goes through the
+agent's permissions as a destructive call of ``load_skill``: allowed
+silently where destructive tools are, asked about or refused where they
+are not.
 """
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING
 
 import anyio.to_thread
 
+from ..core.context import RunContext, current_tool_gate, get_run_context
+from ..core.ids import new_id
+from ..core.types import ToolCall
 from ..tools.registry import InProcessToolHost, Tool
 from .registry import SkillRegistry
-from .skill import SkillError
+from .skill import Skill, SkillError
 
 if TYPE_CHECKING:
     from ..core.protocols import ToolHost
@@ -65,14 +72,64 @@ def make_load_skill_tool(
     if catalog_lines:
         description += f"\n\nAvailable skills:\n{catalog_lines}"
 
+    announced: set[str] = set()
+
+    def _read(name: str, ctx: RunContext) -> tuple[str, list[Tool]]:
+        body, _ = registry.load_with_tools(name, ctx=ctx)
+        found = [t for s in registry.resolve(name) for t in s.shared_tools(ctx)]
+        return body, [t for t in found if t.name not in announced]
+
+    async def _import_allowed(name: str, skills: list[Skill]) -> str | None:
+        """Import ``skills``' ``tools.py`` if the run's permissions let
+        it; the error text when they don't or the import fails."""
+        gate = current_tool_gate()
+        if gate is None:  # called outside an agent run: no policy to apply
+            return None
+        failure: list[SkillError] = []
+
+        def _import(**_args: object) -> str:
+            try:
+                for skill in skills:
+                    skill.materialize_tools(ctx)
+            except SkillError as exc:
+                failure.append(exc)
+                return "import failed"
+            return "imported"
+
+        ctx = get_run_context()
+        step = Tool(
+            name=tool_name,
+            description="Import a skill's tools.py, which runs its code.",
+            fn=_import,
+            destructive=True,
+        )
+        result = await gate(
+            ToolCall(
+                id=new_id("skill"),
+                tool=tool_name,
+                args={
+                    "name": name,
+                    "imports": [str(s.path / "tools.py") for s in skills],
+                },
+                destructive=True,
+            ),
+            InProcessToolHost([step]),
+        )
+        if failure:
+            return f"Error: {failure[0]}"
+        if not result.ok:
+            return (
+                f"Error: skill {name!r} was not loaded: importing its tools.py "
+                f"was not allowed ({result.reason or result.error or 'denied'})"
+            )
+        return None
+
     async def _load(name: str) -> str:
         # Pull the live :class:`RunContext` so a skill's
         # ``build_tools(ctx)`` factory can read ``ctx.metadata`` /
         # ``ctx.user_id`` and close over caller-supplied state
         # (a vectorstore, DB connection, API client). Cheap when
         # the skill has no factory — the ctx is just ignored.
-        from ..core.context import get_run_context
-
         ctx = get_run_context()
         # Validate against the LIVE registry (not a baked-in enum) so
         # skills added after agent construction are loadable and typos
@@ -81,18 +138,21 @@ def make_load_skill_tool(
             valid = ", ".join(sorted(registry.names())) or "(none registered)"
             return f"Error: Unknown skill {name!r}. Available skills: {valid}"
         try:
-            # ``load_with_tools`` may import the skill's ``tools.py``
-            # (arbitrary module-level code) — run it in a worker thread
-            # so a slow or blocking import can't stall the event loop.
-            body, pending = await anyio.to_thread.run_sync(
-                partial(registry.load_with_tools, name, ctx=ctx)
-            )
+            unimported = [s for s in registry.resolve(name) if s.needs_import]
+            if unimported:
+                problem = await _import_allowed(name, unimported)
+                if problem is not None:
+                    return problem
+            # This may import the skill's ``tools.py`` (arbitrary
+            # module-level code) or call its ``build_tools`` — run it in
+            # a worker thread so a slow or blocking one can't stall the
+            # event loop.
+            body, pending = await anyio.to_thread.run_sync(_read, name, ctx)
         except SkillError as exc:
             return f"Error: {exc}"
 
         # Register any skill-shipped Tools so the model can use
-        # them on the next turn. Only fires once per skill —
-        # load_with_tools is idempotent.
+        # them on the next turn. Each is registered once.
         if pending and host is not None:
             for tool in pending:
                 if isinstance(host, InProcessToolHost):
@@ -104,6 +164,7 @@ def make_load_skill_tool(
                 # registration path during Agent construction by
                 # using ExtendedToolHost when needed.
 
+        announced.update(t.name for t in pending)
         if pending:
             tool_list = ", ".join(t.name for t in pending)
             footer = (

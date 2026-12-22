@@ -53,8 +53,9 @@ Strengths
 ---------
 * **Surfaces blind spots through disagreement** — different priors
   produce different errors; debate transcribes them.
-* **Strong on factuality.** TruthfulQA improvement over single-agent
-  is well-documented (Du et al. 2023, +12% on 3 debaters / 2 rounds).
+* **Can improve reasoning and factuality.** Du et al. 2023
+  (arXiv:2305.14325; 3 agents, 2 rounds) report gains over a single
+  agent on arithmetic, GSM8K, chess moves, biographies and MMLU.
 * **Heterogeneous-model friendly.** Use Claude + GPT + Llama for
   genuine prior diversity rather than 3× of the same model.
 
@@ -213,6 +214,12 @@ class MultiAgentDebate:
         # Each entry is {debater_name: response} for that round.
         history: list[dict[str, str]] = []
 
+        blocked, gate_events = await budget_gate(deps, session)
+        for gate_event in gate_events:
+            yield gate_event
+        if blocked:
+            return
+
         # === Round 0: independent answers ===
         yield Event.architecture_event(
             session.id,
@@ -254,6 +261,8 @@ class MultiAgentDebate:
             for gate_event in gate_events:
                 yield gate_event
             if blocked:
+                # Keep the best answer so far rather than ''.
+                session.output = _majority_vote(history[-1])
                 return
 
             yield Event.architecture_event(
@@ -300,6 +309,13 @@ class MultiAgentDebate:
                 method="majority_vote",
                 final=final[:300],
             )
+            return
+
+        blocked, gate_events = await budget_gate(deps, session)
+        for gate_event in gate_events:
+            yield gate_event
+        if blocked:
+            session.output = _majority_vote(history[-1])
             return
 
         yield Event.architecture_event(
@@ -363,6 +379,10 @@ class MultiAgentDebate:
             session.interruption_reason = (
                 f"judge:{judge_result.get('interruption_reason') or 'unknown'}"
             )
+            # What the judge got to say, else the debaters' answer.
+            session.output = str(
+                judge_result.get("output", "")
+            ).strip() or _majority_vote(history[-1])
             return
 
         judge_output = str(judge_result.get("output", ""))

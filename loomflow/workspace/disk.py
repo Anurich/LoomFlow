@@ -24,10 +24,16 @@ Write atomicity:
 * ``WORKSPACE.md`` is regenerated after every write using the same
   temp-file + replace pattern.
 
-An ``anyio.Lock`` serialises index regeneration AND the
-slug-counter-computation + file-creation step of ``write_note`` —
-without the latter, two concurrent writes by the same author could
-pick the same counter and silently clobber each other. Per-author
+Every change — picking a slug and creating its file, reading a note
+and writing it back, regenerating the index — runs under an
+``anyio.Lock`` plus a lock file in the partition
+(``.loom/workspace.lock``), so several workspace objects or processes
+can share one directory: they never pick the same slug, undo each
+other's changes or drop each other's notes from the index. (Where the
+filesystem has no file locks, only the ``anyio.Lock`` applies.)
+
+A note file that can't be parsed (edited by hand, cut short) is left
+out of listings and searches with a logged warning. Per-author
 counters and parsed notes are cached in memory (keyed by
 ``(mtime_ns, size)``) so repeated reads / writes don't re-walk and
 re-parse the whole tree.
@@ -44,14 +50,18 @@ on another.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
+import sys
+import uuid
 import warnings
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 import anyio
 
@@ -61,6 +71,7 @@ from ._common import drain_citations as _drain_citations
 from ._common import (
     extract_lede,
     note_from_frontmatter,
+    one_line,
     parse_note_file,
     render_note_file,
     render_workspace_index,
@@ -96,10 +107,13 @@ if TYPE_CHECKING:
     from ..core.protocols import Embedder
     from ..tools.registry import Tool
 
+_log = logging.getLogger(__name__)
+
 INDEX_FILENAME = "WORKSPACE.md"
 NOTES_DIR = "notes"
 SEEDS_DIR = "seeds"
 LOOM_META_DIR = ".loom"
+LOCK_FILENAME = "workspace.lock"
 # Directory for runs with no ``user_id``. Reserved: no user id can
 # map to it (see ``_sanitise_user_id``).
 ANON_BUCKET = "_anon"
@@ -126,6 +140,42 @@ def _write_utf8(path: Path, content: str) -> None:
     portable across Windows / macOS / Linux hosts.
     """
     path.write_text(content, encoding="utf-8")
+
+
+def _replace_utf8(dest: Path, content: str) -> None:
+    """Write ``dest`` as a whole: to a temp file of its own beside it,
+    then renamed into place."""
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _write_utf8(tmp, content)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _try_file_lock(fh: IO[bytes]) -> bool:
+    """Take the exclusive lock on ``fh`` without waiting; ``False``
+    when another holder has it. Closing ``fh`` releases it."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            # A byte past the content, which stays readable.
+            fh.seek(1 << 20)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        # Held by another; any other error means this filesystem has no
+        # file locks, and the change goes on without one.
+        return not isinstance(
+            exc, PermissionError if sys.platform == "win32" else BlockingIOError
+        )
+    return True
+
+
 # Subdir name under each note's parent that holds revision history.
 # Excluded from `_walk_note_files` so historical revisions never
 # appear in `list_notes` / `search_notes` / index renders.
@@ -162,6 +212,11 @@ class LocalDiskWorkspace:
         # name as the canonical write lock. Concurrent updates of
         # the same slug now correctly serialise behind this.
         self._index_lock = anyio.Lock()
+        # What this object last wrote to each partition's lock file.
+        # Other content means another object changed the partition since
+        # and the index cache below is out of date.
+        self._stamps: dict[Path, str] = {}
+        self._unreadable: set[Path] = set()  # notes warned about
         # Parsed-note cache keyed by path → ((mtime_ns, size), Note).
         # read_note / list_notes / search_notes / index regeneration
         # all funnel through ``_load_note``; without this every call
@@ -231,6 +286,21 @@ class LocalDiskWorkspace:
         return self._root
 
     # ---- internal layout helpers ----------------------------------------
+
+    @asynccontextmanager
+    async def _locked(self, user_id: str | None) -> AsyncIterator[IO[bytes]]:
+        """Hold one partition for a change, against this object's other
+        tasks and every other object or process using the directory.
+        Yields the open lock file."""
+        path = self._user_root(user_id) / LOOM_META_DIR / LOCK_FILENAME
+        async with self._index_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a+b") as fh:
+                # Polled, not waited for in a worker thread: waiting
+                # threads could leave the holder none to finish with.
+                while not _try_file_lock(fh):  # noqa: ASYNC110
+                    await anyio.sleep(0.005)
+                yield fh
 
     def _user_root(self, user_id: str | None) -> Path:
         # Anonymous bucket goes in ``_anon`` so paths are deterministic
@@ -329,6 +399,8 @@ class LocalDiskWorkspace:
         # globally unique within ``(user_id, author)``, simplifying
         # the in-memory dict key and any future "find by slug
         # without namespace hint" lookups.
+        title = one_line(title)
+        tags = [one_line(t) for t in tags or []]
         author_root = self._notes_dir(user_id, author, namespace=None)
         author_root.mkdir(parents=True, exist_ok=True)
         ns_dir = self._notes_dir(user_id, author, namespace=namespace)
@@ -338,16 +410,17 @@ class LocalDiskWorkspace:
         # lock: without it, two concurrent writers could compute the
         # same counter and the second ``os.replace`` would silently
         # clobber the first note.
-        async with self._index_lock:
+        async with self._locked(user_id):
             counter = self._next_counter_across_namespaces(author_root)
             slug = f"{counter:03d}-{slug_frag}"
             dest = ns_dir / f"{slug}.md"
-            # Belt-and-braces against on-disk collisions from
-            # OUTSIDE this process (another workspace instance /
-            # process writing the same author): bump the counter
-            # until the path is free. In-process races are already
-            # excluded by the lock.
-            while await anyio.to_thread.run_sync(dest.exists):
+            # Numbers are per author, but notes are read by slug alone:
+            # skip one that any note of the partition already has,
+            # whether another author's or written by another workspace
+            # object since the counter was cached.
+            while await anyio.to_thread.run_sync(
+                self._slug_taken, user_id, slug
+            ):
                 counter += 1
                 self._counter_cache[author_root] = counter
                 slug = f"{counter:03d}-{slug_frag}"
@@ -383,6 +456,30 @@ class LocalDiskWorkspace:
         user_id: str | None = None,
         mark_answered: str | None = None,
     ) -> Note:
+        # Read and written back under one lock, so a change made by
+        # someone else in between is never undone.
+        async with self._locked(user_id):
+            updated = await self._update_note_locked(
+                author=author,
+                slug=slug,
+                body=body,
+                tags=tags,
+                user_id=user_id,
+                mark_answered=mark_answered,
+            )
+        await self._regenerate_index(user_id, changed=[updated])
+        return updated
+
+    async def _update_note_locked(
+        self,
+        *,
+        author: str,
+        slug: str,
+        body: str,
+        tags: list[str] | None,
+        user_id: str | None,
+        mark_answered: str | None,
+    ) -> Note:
         note_path = self._find_note_path_any_author(user_id, author, slug)
         if note_path is None:
             raise FileNotFoundError(
@@ -400,20 +497,16 @@ class LocalDiskWorkspace:
             # only update the answered flags. Write a history
             # snapshot anyway so the answered transition is
             # auditable.
-            async with self._index_lock:
-                await self._snapshot_history(
-                    note_path, existing, user_id=user_id
-                )
-                updated = existing.model_copy(
-                    update={
-                        "answered": True,
-                        "answered_by": mark_answered,
-                        "updated_at": datetime.now(UTC),
-                    }
-                )
-                await self._write_note_atomic(note_path, updated)
-                await self._maybe_write_embedding(note_path, updated)
-            await self._regenerate_index(user_id, changed=[updated])
+            await self._snapshot_history(note_path, existing, user_id=user_id)
+            updated = existing.model_copy(
+                update={
+                    "answered": True,
+                    "answered_by": mark_answered,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            await self._write_note_atomic(note_path, updated)
+            await self._maybe_write_embedding(note_path, updated)
             return updated
         if existing.author != author:
             raise PermissionError(
@@ -421,25 +514,24 @@ class LocalDiskWorkspace:
                 f"owned by {existing.author!r}"
             )
         # Normal author update: snapshot prior body before
-        # overwriting. The history snapshot is under the index
-        # lock so concurrent updates serialise their version
-        # numbers correctly.
-        async with self._index_lock:
-            await self._snapshot_history(
-                note_path, existing, user_id=user_id
-            )
-            update_dict: dict[str, object] = {
-                "body": body,
-                "tags": list(tags) if tags is not None else list(existing.tags),
-                "updated_at": datetime.now(UTC),
-            }
-            if mark_answered is not None:
-                update_dict["answered"] = True
-                update_dict["answered_by"] = mark_answered
-            updated = existing.model_copy(update=update_dict)
-            await self._write_note_atomic(note_path, updated)
-            await self._maybe_write_embedding(note_path, updated)
-        await self._regenerate_index(user_id, changed=[updated])
+        # overwriting (under the lock, so concurrent updates get
+        # distinct version numbers).
+        await self._snapshot_history(note_path, existing, user_id=user_id)
+        update_dict: dict[str, object] = {
+            "body": body,
+            "tags": (
+                [one_line(t) for t in tags]
+                if tags is not None
+                else list(existing.tags)
+            ),
+            "updated_at": datetime.now(UTC),
+        }
+        if mark_answered is not None:
+            update_dict["answered"] = True
+            update_dict["answered_by"] = mark_answered
+        updated = existing.model_copy(update=update_dict)
+        await self._write_note_atomic(note_path, updated)
+        await self._maybe_write_embedding(note_path, updated)
         return updated
 
     async def archive_note(
@@ -449,26 +541,27 @@ class LocalDiskWorkspace:
         slug: str,
         user_id: str | None = None,
     ) -> Note:
-        note_path = self._find_note_path_any_author(user_id, author, slug)
-        if note_path is None:
-            raise FileNotFoundError(
-                f"note {slug!r} not found under author {author!r}"
+        async with self._locked(user_id):
+            note_path = self._find_note_path_any_author(user_id, author, slug)
+            if note_path is None:
+                raise FileNotFoundError(
+                    f"note {slug!r} not found under author {author!r}"
+                )
+            existing = await self._load_note(note_path)
+            if existing.author != author:
+                raise PermissionError(
+                    f"agent {author!r} cannot archive note {slug!r} "
+                    f"owned by {existing.author!r}"
+                )
+            archived = existing.model_copy(
+                update={
+                    "archived_at": datetime.now(UTC),
+                    "updated_at": datetime.now(UTC),
+                }
             )
-        existing = await self._load_note(note_path)
-        if existing.author != author:
-            raise PermissionError(
-                f"agent {author!r} cannot archive note {slug!r} "
-                f"owned by {existing.author!r}"
-            )
-        archived = existing.model_copy(
-            update={
-                "archived_at": datetime.now(UTC),
-                "updated_at": datetime.now(UTC),
-            }
-        )
-        # No history snapshot for archive — archiving is metadata-
-        # only, the body doesn't change.
-        await self._write_note_atomic(note_path, archived)
+            # No history snapshot for archive — archiving is metadata-
+            # only, the body doesn't change.
+            await self._write_note_atomic(note_path, archived)
         await self._regenerate_index(user_id, changed=[archived])
         return archived
 
@@ -549,26 +642,29 @@ class LocalDiskWorkspace:
         paths_by_slug: dict[str, Path] = {}
         for p in self._walk_note_files(user_id):
             paths_by_slug.setdefault(p.stem, p)
-        for slug in cited:
-            path = paths_by_slug.get(slug)
-            if path is None:
-                continue
-            existing = await self._load_note(path)
-            patched = existing.model_copy(
-                update={
-                    "cited_count": existing.cited_count + 1,
-                    "success_count": (
-                        existing.success_count + 1 if success
-                        else existing.success_count
-                    ),
-                    "last_cited_at": now,
-                }
-            )
-            # Write in-place — citation update is not a "user edit"
-            # so we don't snapshot history.
-            await self._write_note_atomic(path, patched)
-            patched_notes.append(patched)
-            updated += 1
+        cited_paths = [paths_by_slug[s] for s in cited if s in paths_by_slug]
+        if not cited_paths:
+            return 0
+        async with self._locked(user_id):
+            for path in cited_paths:
+                existing = await self._try_load_note(path)
+                if existing is None:
+                    continue
+                patched = existing.model_copy(
+                    update={
+                        "cited_count": existing.cited_count + 1,
+                        "success_count": (
+                            existing.success_count + 1 if success
+                            else existing.success_count
+                        ),
+                        "last_cited_at": now,
+                    }
+                )
+                # Write in-place — citation update is not a "user edit"
+                # so we don't snapshot history.
+                await self._write_note_atomic(path, patched)
+                patched_notes.append(patched)
+                updated += 1
         if updated:
             await self._regenerate_index(user_id, changed=patched_notes)
         return updated
@@ -587,9 +683,11 @@ class LocalDiskWorkspace:
         notes_deleted = 0
         notes_kept = 0
         versions_deleted = 0
-        async with self._index_lock:
+        async with self._locked(user_id):
             for path in self._walk_note_files(user_id):
-                note = await self._load_note(path)
+                note = await self._try_load_note(path)
+                if note is None:
+                    continue
                 if _should_prune(
                     note,
                     now=now,
@@ -796,10 +894,9 @@ class LocalDiskWorkspace:
         return nxt
 
     async def _write_note_atomic(self, dest: Path, note: Note) -> None:
-        body = render_note_file(note)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        await anyio.to_thread.run_sync(_write_utf8, tmp, body)
-        await anyio.to_thread.run_sync(os.replace, str(tmp), str(dest))
+        await anyio.to_thread.run_sync(
+            _replace_utf8, dest, render_note_file(note)
+        )
         # Drop any cached parse of the old contents; the next read
         # re-parses (the (mtime_ns, size) key would usually catch
         # this anyway — popping makes it unconditional).
@@ -853,15 +950,15 @@ class LocalDiskWorkspace:
         # First, try slug match across every author dir under this user.
         for path in self._walk_note_files(user_id):
             if path.stem == slug_or_title:
-                result = await self._load_note(path)
+                result = await self._try_load_note(path)
                 break
         if result is None:
             # Then case-insensitive title substring match.
             needle = slug_or_title.lower()
             candidates: list[Note] = []
             for path in self._walk_note_files(user_id):
-                note = await self._load_note(path)
-                if needle in note.title.lower():
+                note = await self._try_load_note(path)
+                if note is not None and needle in note.title.lower():
                     candidates.append(note)
             if not candidates:
                 return None
@@ -882,7 +979,9 @@ class LocalDiskWorkspace:
     ) -> list[NoteSummary]:
         notes: list[Note] = []
         for path in self._walk_note_files(user_id):
-            note = await self._load_note(path)
+            note = await self._try_load_note(path)
+            if note is None:
+                continue
             if author is not None and note.author != author:
                 continue
             if kind is not None and note.kind != kind:
@@ -921,7 +1020,9 @@ class LocalDiskWorkspace:
             effective_mode = "bm25"
         candidates: list[Note] = []
         for path in self._walk_note_files(user_id):
-            note = await self._load_note(path)
+            note = await self._try_load_note(path)
+            if note is None:
+                continue
             if namespace is not None and note.namespace != namespace:
                 continue
             if not include_archived and note.archived_at is not None:
@@ -1016,6 +1117,15 @@ class LocalDiskWorkspace:
                 continue
         return out
 
+    def _slug_taken(self, user_id: str | None, slug: str) -> bool:
+        """Whether any author of the partition has a note ``slug``."""
+        filename = f"{slug}.md"
+        for _, dirs, files in os.walk(self._user_root(user_id) / NOTES_DIR):
+            if filename in files:
+                return True
+            dirs[:] = [d for d in dirs if d != HISTORY_DIR]
+        return False
+
     def _walk_note_files(self, user_id: str | None) -> list[Path]:
         """Walk live note files, EXCLUDING ``.history`` revisions
         and any other meta dirs. Without this filter, every
@@ -1055,6 +1165,22 @@ class LocalDiskWorkspace:
 
         return await anyio.to_thread.run_sync(_load)
 
+    async def _try_load_note(self, path: Path) -> Note | None:
+        """:meth:`_load_note`, or ``None`` for a file that is gone or
+        isn't a readable note: one bad file must not hide the rest."""
+        try:
+            return await self._load_note(path)
+        except FileNotFoundError:
+            return None  # deleted since the directory was listed
+        except (OSError, KeyError, ValueError) as exc:
+            if path not in self._unreadable:
+                self._unreadable.add(path)
+                _log.warning(
+                    "workspace: skipping unreadable note %s (%s: %s)",
+                    path, type(exc).__name__, exc,
+                )
+            return None
+
     # ---- index regeneration ---------------------------------------------
 
     async def _regenerate_index(
@@ -1073,11 +1199,15 @@ class LocalDiskWorkspace:
         forces a full rebuild (used by prune, and on the first
         write per partition per instance).
 
-        Callers must NOT hold ``_index_lock`` — it's taken here.
+        Callers must NOT hold the partition's lock — it's taken here.
         """
-        async with self._index_lock:
+        async with self._locked(user_id) as lock_file:
             user_root = self._user_root(user_id)
             entries = self._index_cache.get(user_root)
+            lock_file.seek(0)
+            stamp = lock_file.read(64).decode("ascii", "replace")
+            if stamp != self._stamps.get(user_root):
+                entries = None  # changed through another object since
             if entries is None or changed is None:
                 summaries = await self.list_notes(
                     user_id=user_id, limit=10_000
@@ -1101,9 +1231,11 @@ class LocalDiskWorkspace:
             rendered = render_workspace_index(ordered)
             user_root.mkdir(parents=True, exist_ok=True)
             dest = user_root / INDEX_FILENAME
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            await anyio.to_thread.run_sync(_write_utf8, tmp, rendered)
-            await anyio.to_thread.run_sync(os.replace, str(tmp), str(dest))
+            await anyio.to_thread.run_sync(_replace_utf8, dest, rendered)
+            stamp = uuid.uuid4().hex
+            lock_file.truncate(0)
+            lock_file.write(stamp.encode("ascii"))
+            self._stamps[user_root] = stamp
 
     async def render_index(
         self,

@@ -71,6 +71,14 @@ partial_usage_sink_var: ContextVar[Callable[[Usage], None] | None] = ContextVar(
     "loomflow_partial_usage_sink", default=None
 )
 
+# Set around every gated tool call: how a tool that runs agents itself
+# (``Workflow.as_tool()``) reports what they spent, as ``(budget they
+# were charged to, usage)``, to the run that called the tool. ``None``
+# (the default) outside a tool call.
+tool_spend_sink_var: ContextVar[
+    Callable[[Any, Usage], Awaitable[None]] | None
+] = ContextVar("loomflow_tool_spend_sink", default=None)
+
 
 @dataclass
 class ApprovalDecision:

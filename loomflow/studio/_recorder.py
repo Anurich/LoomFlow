@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import queue
 import random
 import threading
@@ -244,6 +245,7 @@ class Recorder:
         self._queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue(maxsize=QUEUE_SIZE)
         self._thread: threading.Thread | None = None
         self._thread_lock = threading.Lock()
+        self._pid = os.getpid()
         self._dropped = 0
         self._warned: set[str] = set()
 
@@ -563,6 +565,7 @@ class Recorder:
     def submit(self, op: tuple[Any, ...]) -> None:
         """Queue a write. Never blocks: when the queue is full the write
         is dropped (and counted, with one warning)."""
+        self._after_fork()
         self._ensure_thread()
         try:
             self._queue.put_nowait(op)
@@ -574,9 +577,20 @@ class Recorder:
                 " The disk may be too slow, or the writer stopped.",
             )
 
+    def _after_fork(self) -> None:
+        """In a forked child (a gunicorn or multiprocessing worker) the
+        writer thread is gone, and what was queued is the parent's to
+        write: start over."""
+        if self._pid != os.getpid():
+            self._pid = os.getpid()
+            self._queue = queue.Queue(maxsize=QUEUE_SIZE)
+            self._thread = None
+            self._thread_lock = threading.Lock()
+
     def flush(self, timeout: float = 5.0) -> bool:  # noqa: ASYNC109 — blocking by design
         """Wait until everything queued so far is written. Returns
         ``False`` if ``timeout`` seconds pass first."""
+        self._after_fork()
         deadline = time.monotonic() + timeout
         with self._queue.all_tasks_done:
             while self._queue.unfinished_tasks:
@@ -589,6 +603,7 @@ class Recorder:
     def close(self, timeout: float = 5.0) -> None:  # noqa: ASYNC109 — blocking by design
         """Write what's queued, then stop the writer and close its
         connection (which checkpoints the WAL into the main file)."""
+        self._after_fork()
         if self._thread is None:
             return
         self.flush(timeout)

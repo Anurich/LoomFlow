@@ -23,6 +23,9 @@ Routes:
   still going gets 409 ``run_in_progress``, and the same key with a
   different body gets 422 ``idempotency_key_mismatch``. ``/stream``
   and ``/resume`` reject the header (400).
+  A client that disconnects cancels its run, unless it sent an
+  ``Idempotency-Key``: that run goes on, and a retry with the key gets
+  its result.
 * ``POST /stream`` — same body → ``text/event-stream`` of agent
   :class:`~loomflow.Event`\\ s (each frame's ``event:`` is the event
   kind, e.g. ``model_chunk`` or ``error``), terminated by an
@@ -88,7 +91,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
 from contextlib import suppress
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeVar, cast
 
 import anyio
 
@@ -96,6 +99,7 @@ from .. import __version__
 from ..core.errors import AgentPauseError, IdempotencyKeyMismatch, RunInProgress
 from ..core.ids import new_id
 from ..core.types import Event, EventKind, RunResult
+from ..runtime.journaled import NothingToResumeError
 from .auth import AuthHook, Identity, authenticate, resolve_user_id, route_path, warn_if_open
 
 #: ``POST /resume`` had no ``answer`` (JSON ``null`` is an answer).
@@ -104,6 +108,7 @@ _NO_ANSWER: Any = object()
 __all__ = ["ASGIApp", "MAX_BODY_BYTES", "ServableAgent", "create_app"]
 
 _log = logging.getLogger("loomflow.serve")
+_T = TypeVar("_T")
 
 # --- ASGI-3 protocol aliases (h11-level dicts; no framework types) ---
 ASGIMessage = MutableMapping[str, Any]
@@ -169,6 +174,31 @@ async def _read_body(receive: Receive) -> bytes | None:
         chunks.append(body)
         if not message.get("more_body", False):
             return b"".join(chunks)
+
+
+async def _until_disconnect(receive: Receive, run: Callable[[], Awaitable[_T]]) -> _T:
+    """``await run()``, cancelled when the client goes away first
+    (:class:`_ClientDisconnect` then). The body must have been read."""
+    results: list[_T] = []
+    error: Exception | None = None
+    async with anyio.create_task_group() as tg:
+
+        async def _watch() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            tg.cancel_scope.cancel()
+
+        tg.start_soon(_watch)
+        try:
+            results.append(await run())
+        except Exception as exc:  # noqa: BLE001 — re-raised below, outside the group
+            error = exc
+        tg.cancel_scope.cancel()
+    if error is not None:
+        raise error
+    if not results:
+        raise _ClientDisconnect
+    return results[0]
 
 
 async def _send_json(
@@ -289,7 +319,7 @@ async def _parse_json_object(receive: Receive, send: Send) -> dict[str, Any] | N
         return None
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):  # RecursionError: nested too deep
         await _send_error(send, 400, "bad_request", "request body is not valid JSON")
         return None
     if not isinstance(data, dict):
@@ -457,10 +487,16 @@ def create_app(
         # Only pass the key when the client sent one, so a duck-typed
         # agent without ``idempotency_key`` keeps working.
         extra: dict[str, Any] = {} if key is None else {"idempotency_key": key}
-        try:
-            result = await agent.run(
+
+        async def _run() -> RunResult:
+            return await agent.run(
                 prompt, user_id=user_id, session_id=session_id, response_tone=tone, **extra
             )
+
+        try:
+            result = await (_run() if key is not None else _until_disconnect(receive, _run))
+        except _ClientDisconnect:
+            raise
         except RunInProgress as exc:
             await _send_json(
                 send,
@@ -608,6 +644,9 @@ def create_app(
                 from_checkpoint=_opt_str(data, "from_checkpoint"),
                 answer=data["answer"] if "answer" in data else _NO_ANSWER,
             )
+        except NothingToResumeError as exc:
+            await _send_json(send, 404, {"error": "nothing_to_resume", "message": str(exc)})
+            return
         except AgentPauseError as exc:
             # Nothing waiting for an answer, or an answer that doesn't
             # say which request it is for: the message is ours to show.

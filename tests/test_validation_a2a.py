@@ -144,7 +144,7 @@ async def test_cancel_task() -> None:
 
         async def stream() -> None:
             body = {"jsonrpc": "2.0", "id": 1, "method": "SendStreamingMessage",
-                    "params": {"message": _v1_message("go", taskId="t-1")}}
+                    "params": {"message": _v1_message("go")}}
             response = await http.post("/", json=body)
             frames.extend(_frames(response.text))
 
@@ -152,10 +152,12 @@ async def test_cancel_task() -> None:
             tg.start_soon(stream)
             with anyio.fail_after(5):
                 await slow.started.wait()
-            canceled = await _rpc(http, "CancelTask", {"id": "t-1"})
+            listed = await _rpc(http, "ListTasks", {})
+            task_id = listed["result"]["tasks"][0]["id"]
+            canceled = await _rpc(http, "CancelTask", {"id": task_id})
             assert canceled["result"]["status"]["state"] == "TASK_STATE_CANCELED"
         assert frames[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_CANCELED"
-        again = await _rpc(http, "CancelTask", {"id": "t-1"})
+        again = await _rpc(http, "CancelTask", {"id": task_id})
         assert again["error"]["code"] == -32002  # TaskNotCancelableError
         missing = await _rpc(http, "CancelTask", {"id": "nope"})
         assert missing["error"]["code"] == -32001

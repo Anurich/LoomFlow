@@ -350,8 +350,8 @@ def _classify_anthropic(exc: BaseException) -> ModelError | None:
 def _classify_httpx(exc: BaseException) -> ModelError | None:
     """Bare ``httpx`` exceptions surface from custom transports
     (non-OpenAI/Anthropic providers via LiteLLM, custom HTTP-based
-    Models). Only network-layer failures are classified — HTTP
-    status responses never raise from ``httpx`` directly."""
+    Models): network-layer failures, and the statuses worth retrying
+    when the transport called ``raise_for_status()``."""
     try:
         import httpx
     except ImportError:
@@ -364,12 +364,23 @@ def _classify_httpx(exc: BaseException) -> ModelError | None:
             getattr(httpx, "ConnectError", ()),
             getattr(httpx, "ReadError", ()),
             getattr(httpx, "WriteError", ()),
+            getattr(httpx, "CloseError", ()),
             getattr(httpx, "RemoteProtocolError", ()),
         ),
     ):
         return TransientModelError(
             f"network: {exc}", cause=exc
         )
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status == 429:
+            return RateLimitError(
+                f"rate limit: {exc}",
+                retry_after=_extract_retry_after(exc),
+                cause=exc,
+            )
+        if _retryable_status(status):
+            return TransientModelError(f"HTTP {status}: {exc}", cause=exc)
     return None
 
 

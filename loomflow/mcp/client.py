@@ -34,7 +34,8 @@ from __future__ import annotations
 
 import inspect
 import logging
-from concurrent.futures import Future
+import threading
+from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import AbstractContextManager, AsyncExitStack
 from functools import partial
@@ -137,20 +138,29 @@ class MCPClient:
                 return cm, portal
 
             cm, portal = await anyio.to_thread.run_sync(_start_portal)
+            # Ready once the lifecycle task calls
+            # ``task_status.started(...)``; if it dies first, its
+            # exception is re-raised here.
+            status = _Ready()
+            future = portal.start_task_soon(partial(self._lifecycle, task_status=status))
+            future.add_done_callback(status.ended)
+            close = partial(cm.__exit__, None, None, None)
             try:
-                # ``start_task`` blocks until the lifecycle task calls
-                # ``task_status.started(...)`` (session ready) or dies,
-                # in which case its exception is re-raised here.
-                future, ready = await anyio.to_thread.run_sync(
-                    partial(portal.start_task, self._lifecycle)
+                # Abandoned on cancellation: a server that never answers
+                # must not hold up a timeout or a shutdown.
+                session, shutdown_event = await anyio.to_thread.run_sync(
+                    status.future.result, abandon_on_cancel=True
                 )
-            except BaseException:
+            except Exception:
                 with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(
-                        partial(cm.__exit__, None, None, None)
-                    )
+                    await anyio.to_thread.run_sync(close)
                 raise
-            session, shutdown_event = ready
+            except BaseException:
+                # Cancelled: stop the attempt (and the server process it
+                # started) without making the caller wait for that.
+                future.cancel()
+                threading.Thread(target=close, name="loomflow-mcp-close").start()
+                raise
             self._portal_cm = cm
             self._portal = portal
             self._lifecycle_future = future
@@ -194,8 +204,27 @@ class MCPClient:
         session = await stack.enter_async_context(
             ClientSession(read, write, **self._session_kwargs(ClientSession))
         )
-        await session.initialize()
+        await self._handshake(session)
         return session
+
+    async def _handshake(self, session: Any) -> None:
+        """``initialize``, or ``server/discover`` for a server that only
+        speaks MCP 2026-07-28, which has no handshake (mcp SDK 2.x)."""
+        try:
+            await session.initialize()
+        except Exception as exc:
+            discover = getattr(session, "discover", None)
+            if (
+                discover is None
+                or is_closed_error(exc)
+                or type(exc).__name__ == "RequestTimeoutError"
+            ):
+                raise
+            try:
+                await discover()
+            except Exception as also:  # noqa: BLE001 — the first error explains more
+                logger.debug("MCP server %r: server/discover failed too: %s", self.name, also)
+                raise exc from None
 
     def _session_kwargs(self, session_cls: Any) -> dict[str, Any]:
         """Extra ``ClientSession(...)`` kwargs, feature-detected.
@@ -526,6 +555,41 @@ class MCPClient:
             return read, write
 
         raise MCPError(f"unsupported transport: {self._spec.transport!r}")
+
+
+class _Ready:
+    """The ``task_status`` of a lifecycle task, as a thread-safe future."""
+
+    def __init__(self) -> None:
+        self.future: Future[tuple[Any, anyio.Event]] = Future()
+
+    def started(self, value: Any = None) -> None:
+        if not self.future.done():
+            self.future.set_result(value)
+
+    def ended(self, task: Future[Any]) -> None:
+        if self.future.done():
+            return
+        try:
+            exc = task.exception()
+        except CancelledError:
+            exc = None
+        self.future.set_exception(exc or MCPError("the MCP connection attempt was stopped"))
+
+
+def is_closed_error(exc: BaseException) -> bool:
+    """Whether the SDK reports that the connection closed before the
+    response came: the session is gone, and the request may have run."""
+    if not any(k.__module__.split(".", 1)[0] == "mcp" for k in type(exc).__mro__):
+        return False
+    if type(exc).__name__ == "ConnectionClosedError":  # mcp 2.x
+        return True
+    # mcp 1.x: a plain McpError with this code and message.
+    error = getattr(exc, "error", None)
+    return (
+        getattr(error, "code", None) == -32000
+        and getattr(error, "message", None) == "Connection closed"
+    )
 
 
 def _page_params(cursor: str) -> Any:

@@ -7,7 +7,7 @@ to :class:`~loomflow.core.types.Usage`. Without this, every
 cap is unenforceable.
 
 Snapshots, not facts. Provider pricing changes; the table below
-captures the official list prices as of **October 2026**
+captures the official list prices as of **December 2026**
 (platform.claude.com pricing, developers.openai.com pricing,
 api-docs.deepseek.com pricing). Two ways to keep up:
 
@@ -93,14 +93,18 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "o4-mini":          (1.10,    4.40, 0.275),
 
     # ----- Anthropic ------------------------------------------------------
-    # Cache hits are 0.1x input except Opus/Sonnet 5.5 (0.05x) and
-    # Fable/Mythos 5.1 (0.025x). Haiku 5.5's >100K tier is below.
+    # Cache hits are 0.1x input except Opus/Sonnet 5.5 and 5.6 (0.05x)
+    # and Fable/Mythos 5.1 and 5.2 (0.025x). Haiku 5.5's >100K tier is
+    # below.
+    "claude-fable-5-2":  (8.00,  40.00, 0.20),
+    "claude-mythos-5-2": (8.00,  40.00, 0.20),
     "claude-fable-5-1":  (10.00, 50.00, 0.25),
     "claude-mythos-5-1": (10.00, 50.00, 0.25),
     "claude-fable-5":    (10.00, 50.00),
     "claude-mythos-5":   (10.00, 50.00),
     "claude-fable":      (10.00, 50.00),
     "claude-mythos":     (10.00, 50.00),
+    "claude-opus-5-6":  (4.00,  20.00, 0.20),
     "claude-opus-5-5":  (4.00,  20.00, 0.20),
     "claude-opus-5":    (5.00,  25.00),
     "claude-opus-4-8":  (5.00,  25.00),
@@ -111,6 +115,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "claude-opus-4-0":  (15.00, 75.00),
     "claude-opus-4-20250514": (15.00, 75.00),
     "claude-opus":      (5.00,  25.00),  # generic — conservative current-gen rate
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-sonnet-5":  (2.00,  10.00),
     "claude-sonnet-4-6":(3.00,  15.00),
@@ -188,9 +193,9 @@ _WARNED_UNKNOWN: set[str] = set()
 # rate. OpenAI gives 50%; Anthropic and Gemini give 90%.
 #
 # Cache-write: writing tokens to the cache costs this multiple of the
-# base input rate. OpenAI doesn't charge separately for writes (so we
-# never bill cache_write_tokens for OpenAI). Anthropic charges 1.25x
-# for 5-minute TTL and 2x for 1-hour TTL.
+# base input rate. OpenAI charges for writes only from GPT-5.6 on (see
+# _CACHE_WRITE_OVERRIDE). Anthropic charges 1.25x for 5-minute TTL and
+# 2x for 1-hour TTL.
 
 _CACHE_READ_MULTIPLIER: dict[str, float] = {
     "openai": 0.5,
@@ -201,7 +206,7 @@ _CACHE_READ_MULTIPLIER: dict[str, float] = {
 }
 
 _CACHE_WRITE_MULTIPLIER: dict[str, dict[str, float]] = {
-    "openai": {"5m": 0.0, "1h": 0.0},     # OpenAI doesn't bill writes
+    "openai": {"5m": 0.0, "1h": 0.0},     # except _CACHE_WRITE_OVERRIDE
     "anthropic": {"5m": 1.25, "1h": 2.0},
     "gemini": {"5m": 0.0, "1h": 0.0},     # cache storage billed separately
     "deepseek": {"5m": 0.0, "1h": 0.0},   # writes bill as normal input
@@ -225,6 +230,12 @@ _CACHE_WRITE_OVERRIDE: dict[str, float] = {
     "gpt-6": 1.25,
     "gpt-5.6": 1.25,
 }
+
+
+def openai_bills_cache_writes(model: str) -> bool:
+    """Does this OpenAI model bill cache writes at their own rate?
+    Where it doesn't, written tokens are ordinary input tokens."""
+    return _prefix_lookup(_CACHE_WRITE_OVERRIDE, _canonical_model(model)) is not None
 
 
 def _cache_read_multiplier(model: str, provider: str) -> float:
@@ -283,8 +294,8 @@ def estimate_cost(
     * ``cached_input_tokens`` — cache hits, at the provider's
       discount multiplier (OpenAI 0.5x, Anthropic / Gemini 0.1x).
     * ``cache_write_tokens`` — tokens being written into cache on
-      this call. Anthropic only (1.25x for 5m TTL, 2x for 1h);
-      OpenAI doesn't bill writes.
+      this call: Anthropic (1.25x for 5m TTL, 2x for 1h) and OpenAI
+      from GPT-5.6 on (1.25x); earlier OpenAI models don't bill writes.
     * ``output_tokens`` — completion at the model's output rate.
     * ``cache_ttl`` — ``"5m"`` (default) or ``"1h"``. Affects only
       the cache-write rate.
@@ -357,7 +368,7 @@ def estimate_cost(
     provider = _provider_for(model)
     if cached_rate is None:
         cached_rate = in_rate * _cache_read_multiplier(model, provider)
-    write_override = _prefix_lookup(_CACHE_WRITE_OVERRIDE, model)
+    write_override = _prefix_lookup(_CACHE_WRITE_OVERRIDE, _canonical_model(model))
     write_mult = (
         write_override
         if write_override is not None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 
 import anyio
@@ -11,7 +11,17 @@ import anyio
 from ...core.protocols import Embedder
 from ...core.types import Fact, _normalize_predicate
 from ...embeddings._vectors import cosine as _cosine
-from .base import _is_valid_at, _tokenize, _triple_text, plan_supersession
+from .base import (
+    SingleValued,
+    _is_valid_at,
+    _tokenize,
+    _triple_text,
+    is_keyword_only,
+    plan_supersession,
+    rank_facts_by_words,
+    resolve_single_valued,
+    unique_facts,
+)
 
 
 class InMemoryFactStore:
@@ -26,12 +36,21 @@ class InMemoryFactStore:
     the fact, and :meth:`recall_text` ranks by cosine similarity
     against the query's embedding. When no embedder is given,
     :meth:`recall_text` falls back to token-overlap matching.
+
+    ``single_valued_predicates`` picks the predicates whose new value
+    ends the old one (see :mod:`loomflow.memory.facts.base`).
     """
 
-    def __init__(self, *, embedder: Embedder | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        embedder: Embedder | None = None,
+        single_valued_predicates: SingleValued = None,
+    ) -> None:
         self._facts: dict[str, Fact] = {}
         self._embeddings: dict[str, list[float]] = {}
         self._embedder = embedder
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._lock = anyio.Lock()
 
     @property
@@ -62,10 +81,22 @@ class InMemoryFactStore:
                 self._embeddings[fact.id] = embedding
             return fact.id
 
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        async with self._lock:
+            for fact_id in fact_ids:
+                if fact_id in self._facts:
+                    self._facts[fact_id] = self._facts[fact_id].model_copy(
+                        update={"valid_until": None}
+                    )
+
     def _supersede(self, fact: Fact) -> Fact:
         """Close the facts ``fact`` contradicts (call under the lock);
         returns ``fact``, closed itself if it is the older claim."""
-        closes, until = plan_supersession(fact, self._facts.values())
+        closes, until = plan_supersession(
+            fact, self._facts.values(), self._single_valued
+        )
         for existing_id, valid_until in closes.items():
             self._facts[existing_id] = self._facts[existing_id].model_copy(
                 update={"valid_until": valid_until}
@@ -184,6 +215,8 @@ class InMemoryFactStore:
         if valid_at is not None:
             facts = [f for f in facts if _is_valid_at(f, valid_at)]
 
+        if is_keyword_only(self._embedder):
+            return rank_facts_by_words(query, facts, limit)
         if self._embedder is not None:
             return await self._recall_text_embedding(
                 query, facts, embeddings, limit
@@ -208,7 +241,7 @@ class InMemoryFactStore:
                 continue
             scored.append((_cosine(query_emb, emb), f))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [f for _, f in scored[:limit]]
+        return unique_facts((f for _, f in scored), limit)
 
     def _recall_text_tokens(
         self,
@@ -219,7 +252,7 @@ class InMemoryFactStore:
         query_tokens = _tokenize(query)
         if not query_tokens:
             facts.sort(key=lambda f: f.recorded_at, reverse=True)
-            return facts[:limit]
+            return unique_facts(facts, limit)
 
         scored: list[tuple[int, int, Fact]] = []
         for f in facts:
@@ -231,7 +264,7 @@ class InMemoryFactStore:
                 scored.append((-overlap, len(haystack), f))
         # Key on the two numbers only: a tie must not compare Facts.
         scored.sort(key=lambda entry: entry[:2])
-        return [f for _, _, f in scored[:limit]]
+        return unique_facts((f for _, _, f in scored), limit)
 
     async def all_facts(self) -> list[Fact]:
         async with self._lock:

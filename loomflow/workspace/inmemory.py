@@ -24,6 +24,7 @@ from ._common import cosine_similarity as _cosine
 from ._common import drain_citations as _drain_citations
 from ._common import (
     extract_lede,
+    one_line,
     render_workspace_index,
     slugify_title,
     summary_from_note,
@@ -89,12 +90,19 @@ class InMemoryWorkspace:
         answered: bool | None = None,
         parent_slug: str | None = None,
     ) -> Note:
+        title = one_line(title)
+        tags = [one_line(t) for t in tags or []]
         async with self._lock:
             slug_frag = slugify_title(title)
             counter_key = (user_id, author)
             counter = self._counters.get(counter_key, 0) + 1
-            self._counters[counter_key] = counter
             slug = f"{counter:03d}-{slug_frag}"
+            # Numbers are per author, but a slug names one note in the
+            # partition: skip one another author's note already has.
+            while (user_id, slug) in self._notes:
+                counter += 1
+                slug = f"{counter:03d}-{slug_frag}"
+            self._counters[counter_key] = counter
             now = datetime.now(UTC)
             note = Note(
                 slug=slug,
@@ -157,7 +165,7 @@ class InMemoryWorkspace:
                 update_dict: dict[str, object] = {
                     "body": body,
                     "tags": (
-                        list(tags) if tags is not None
+                        [one_line(t) for t in tags] if tags is not None
                         else list(existing.tags)
                     ),
                     "updated_at": datetime.now(UTC),

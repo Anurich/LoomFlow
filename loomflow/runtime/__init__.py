@@ -24,7 +24,7 @@ from .journal import (
     SqliteJournalStore,
     journal_scope,
 )
-from .journaled import JournaledRuntime, JournaledSession
+from .journaled import JournaledRuntime, JournaledSession, NothingToResumeError
 from .postgres import PostgresRuntime
 from .resolver import resolve_runtime
 from .sqlite import SqliteRuntime
@@ -40,6 +40,7 @@ __all__ = [
     "JournalStore",
     "JournaledRuntime",
     "JournaledSession",
+    "NothingToResumeError",
     "PostgresJournalStore",
     "PostgresRuntime",
     "RunClaim",

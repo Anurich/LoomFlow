@@ -6,6 +6,9 @@
   backends that haven't implemented native hybrid scoring yet, so
   the ``Memory`` protocol stays coherent.
 
+* :func:`rank_episodes_by_words` — BM25 alone, for the hash embedder,
+  whose vectors carry no meaning.
+
 * :func:`hybrid_rank_episodes` — ranks a backend's candidate episodes
   by BM25 and cosine and fuses the two with Reciprocal Rank Fusion
   (RRF), which scores by rank position only and so is robust when
@@ -22,8 +25,9 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from ..embeddings._vectors import cosine
-from ..ranking.bm25 import BM25Index
+from ..ranking.bm25 import BM25Index, tokenize
 from ..ranking.fusion import fuse_weighted
+from .facts.base import _STOP_WORDS
 
 if TYPE_CHECKING:
     from ..core.types import Episode, EpisodeMatch
@@ -104,6 +108,7 @@ def hybrid_rank_episodes(
     alpha: float,
     limit: int,
     embeddings: list[list[float]] | None = None,
+    keyword_only: bool = False,
 ) -> list[EpisodeMatch]:
     """Shared BM25 + cosine + RRF ranking tail for the backends'
     ``recall_scored`` implementations.
@@ -117,6 +122,10 @@ def hybrid_rank_episodes(
       when ``None``, each candidate's own ``Episode.embedding`` is
       used (candidates without one simply don't score on the vector
       arm).
+
+    ``keyword_only`` says the vectors carry no meaning (the hash
+    embedder): BM25 alone ranks, unless ``alpha=1`` asked for the
+    vectors, and the most recent other candidates follow with ``0.0``.
 
     Non-positive cosine similarities are dropped so RRF doesn't
     promote them. When the fused ranking is empty (no lexical AND no
@@ -153,11 +162,24 @@ def hybrid_rank_episodes(
     index.add(texts)
     bm25_ranking = index.search(query, len(texts))
 
+    keyword_only = keyword_only and alpha < 1
     fused = hybrid_rank(
         bm25_ranking=bm25_ranking,
         vector_ranking=vector_scores,
-        alpha=alpha,
+        alpha=0.0 if keyword_only else alpha,
     )
+    if keyword_only and fused:
+        ranked = {idx for idx, *_ in fused}
+        similarity = dict(vector_scores)
+        fused += [
+            (i, 0.0, None, similarity.get(i))
+            for i in sorted(
+                range(len(candidates)),
+                key=lambda i: candidates[i].occurred_at,
+                reverse=True,
+            )
+            if i not in ranked
+        ]
     if not fused:
         recent = sorted(
             candidates, key=lambda e: e.occurred_at, reverse=True
@@ -174,8 +196,39 @@ def hybrid_rank_episodes(
     ]
 
 
+def rank_episodes_by_words(query: str, episodes: list[Episode], limit: int) -> list[Episode]:
+    """Episodes sharing words with ``query``, best BM25 score first
+    (the newer one on a tie), then the most recent of the others."""
+    recent = sorted(episodes, key=lambda e: e.occurred_at, reverse=True)
+    order = rank_texts_by_words(query, [f"{e.input}\n{e.output}" for e in recent], limit)
+    return [recent[i] for i in order]
+
+
+def rank_texts_by_words(query: str, texts: list[str], limit: int) -> list[int]:
+    """Indices of the ``limit`` best ``texts``: those sharing words
+    with ``query`` by BM25 score, then the rest in the order given."""
+    asked = tokenize(query)
+    words = " ".join([w for w in asked if w not in _STOP_WORDS] or asked)
+    # Only a text holding one of the words can score; the others are
+    # not worth tokenizing.
+    needles = words.split()
+    maybe = [i for i, t in enumerate(texts) if any(w in t.lower() for w in needles)]
+    index = BM25Index()
+    index.add([texts[i] for i in maybe])
+    order = [maybe[i] for i, _ in index.search(words, limit)]
+    matched = set(order)
+    for i in range(len(texts)):
+        if len(order) >= limit:
+            break
+        if i not in matched:
+            order.append(i)
+    return order
+
+
 __all__ = [
     "default_recall_scored",
     "hybrid_rank",
     "hybrid_rank_episodes",
+    "rank_episodes_by_words",
+    "rank_texts_by_words",
 ]

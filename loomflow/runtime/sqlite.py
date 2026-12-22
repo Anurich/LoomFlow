@@ -9,6 +9,20 @@ The DB file (and any missing parent directories) is created on first
 use. Each ``Agent.run()`` opens its own ``runtime.session(session_id)``
 context, so multiple concurrent runs share the same sqlite file
 without conflicting on rows.
+
+**The file grows until you prune it.** Nothing in it is ever deleted on
+its own, because loomflow can't know which sessions you still want to
+resume or replay: every step of every run stays (about 6 rows for a
+two-turn run; the model steps hold the replies, the tool steps the
+results), and so do idempotency keys. Only checkpoints are bounded, to
+``max_checkpoints_per_session``. Delete what's old from a scheduled
+task, keeping longer than you may still resume a run, wait for an
+approval, or see a request retried with its key::
+
+    await runtime.store.prune(before=datetime.now(UTC) - timedelta(days=30))
+
+(The same goes for ``PostgresRuntime``.) Opening a file over 1 GB logs a
+reminder.
 """
 
 from __future__ import annotations

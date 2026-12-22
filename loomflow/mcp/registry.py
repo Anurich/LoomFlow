@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -47,7 +48,7 @@ from anyio.streams.memory import MemoryObjectSendStream
 from ..core.errors import MCPError
 from ..core.types import ToolDef, ToolEvent, ToolResult
 from ._fields import mcp_field
-from .client import MCPClient
+from .client import MCPClient, is_closed_error
 from .spec import MCPServerSpec
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,9 @@ logger = logging.getLogger(__name__)
 #: Buffered ToolEvents per ``watch()`` subscriber; slow consumers
 #: lose events beyond this rather than blocking index rebuilds.
 _WATCH_BUFFER = 64
+#: How often, and for how long, servers that were down are tried again.
+_RETRY_UNAVAILABLE_S = 30.0
+_RETRY_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,8 @@ class MCPRegistry:
         # Servers whose last ``list_tools`` pull failed — skipped from
         # the index but retried on the next ``refresh()``.
         self._unavailable: set[str] = set()
+        # When those were last tried again (monotonic).
+        self._retried_at = 0.0
         self._connected = False
         # Servers flagged stale by a ``listChanged`` notification.
         # Written from client portal threads (via ``_mark_stale``),
@@ -232,6 +238,7 @@ class MCPRegistry:
 
         self._per_server_tools = per_server
         self._unavailable = failed
+        self._retried_at = time.monotonic()
         self._set_index(_build_index(per_server, self._specs()))
 
     async def _refresh_server(self, server_name: str) -> None:
@@ -329,11 +336,39 @@ class MCPRegistry:
                     exc,
                 )
 
+    async def _retry_unavailable(self) -> None:
+        """Try the servers that were down again, at most every
+        ``_RETRY_UNAVAILABLE_S`` seconds, so one that comes back is used
+        without a manual :meth:`refresh`."""
+        if (
+            not self._unavailable
+            or time.monotonic() - self._retried_at < _RETRY_UNAVAILABLE_S
+        ):
+            return
+        self._retried_at = time.monotonic()
+
+        async def _try(server_name: str) -> None:
+            try:
+                with anyio.move_on_after(_RETRY_TIMEOUT_S):
+                    await self._refresh_server(server_name)
+            except Exception as exc:  # noqa: BLE001 — still down
+                logger.debug("MCP server %r is still unavailable: %s", server_name, exc)
+                if self._clients[server_name].is_connected and (
+                    is_closed_error(exc) or _is_connection_error(exc)
+                ):
+                    # A dead session: the next try needs a new one.
+                    await self._reset_client(server_name)
+
+        async with anyio.create_task_group() as tg:
+            for server_name in list(self._unavailable):
+                tg.start_soon(_try, server_name)
+
     # ---- ToolHost protocol ----------------------------------------------
 
     async def list_tools(self, *, query: str | None = None) -> list[ToolDef]:
         await self.connect()
         await self._drain_stale()
+        await self._retry_unavailable()
         # A tool can be indexed under two keys (bare + qualified);
         # dedupe by entry identity so each tool is listed once.
         defs: list[ToolDef] = []
@@ -388,6 +423,8 @@ class MCPRegistry:
         self,
         server_name: str,
         op: Callable[[MCPClient], Awaitable[Any]],
+        *,
+        repeatable: bool = False,
     ) -> Any:
         """Run ``op`` against one server with reconnect-and-retry.
 
@@ -401,6 +438,11 @@ class MCPRegistry:
         repeated failures get surfaced to the caller, who can decide
         whether the underlying operation is idempotent.
 
+        A connection that closed while the call was waiting for its
+        answer is reopened too, for the calls after it, but this call is
+        repeated only when it is ``repeatable`` (a read): the server may
+        have run it.
+
         Raises the FIRST exception when it isn't retryable or the
         reconnect itself fails (that's what explains the failure to the
         caller); raises the second exception if the retry also fails.
@@ -409,7 +451,8 @@ class MCPRegistry:
         try:
             return await op(client)
         except Exception as first_exc:
-            if not _is_connection_error(first_exc):
+            closed = is_closed_error(first_exc)
+            if not closed and not _is_connection_error(first_exc):
                 raise
             if not await self._reset_client(server_name):
                 raise first_exc from None
@@ -423,6 +466,12 @@ class MCPRegistry:
                 await self._refresh_server(server_name)
             except Exception:  # noqa: BLE001 — keep the (stale) index
                 pass
+            if closed and not repeatable:
+                raise MCPError(
+                    f"the connection to MCP server {server_name!r} closed before the "
+                    "call answered, so it may or may not have run. It is connected "
+                    "again: check before repeating a call that changes something."
+                ) from first_exc
             # _reset_client swaps in a fresh client; re-fetch so we
             # don't keep talking to the broken one.
             return await op(self._clients[server_name])
@@ -555,7 +604,7 @@ class MCPRegistry:
         async def _do_read(client: MCPClient) -> Any:
             return await client.read_resource(bare_uri)
 
-        result = await self._call_on_server(server_name, _do_read)
+        result = await self._call_on_server(server_name, _do_read, repeatable=True)
         return _extract_resource_contents(result)
 
     async def _route_resource(
@@ -653,7 +702,7 @@ class MCPRegistry:
         async def _do_get(client: MCPClient) -> Any:
             return await client.get_prompt(bare_name, arguments)
 
-        result = await self._call_on_server(server_name, _do_get)
+        result = await self._call_on_server(server_name, _do_get, repeatable=True)
         return _extract_prompt(result)
 
     async def _pull_all(self, method: str) -> dict[str, list[Any]]:
@@ -701,12 +750,16 @@ def _is_connection_error(exc: BaseException) -> bool:
         ),
     ):
         return True
+    # mcp 2.x: the server no longer knows the session (it restarted), so
+    # it refused the request without running it.
+    if type(exc).__name__ == "SessionNotFoundError":
+        return True
     # httpx connect-phase errors (streamable-http transport), detected
     # structurally so we don't have to import httpx. Only errors raised
     # BEFORE a request could have been delivered qualify — a mid-call
     # read/write failure may mean the server already ran the tool.
     for klass in type(exc).__mro__:
-        if klass.__module__.split(".", 1)[0] == "httpx" and klass.__name__ in (
+        if klass.__module__.split(".", 1)[0] in ("httpx", "httpx2") and klass.__name__ in (
             "ConnectError",
             "ConnectTimeout",
         ):

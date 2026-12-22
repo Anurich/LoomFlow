@@ -208,7 +208,8 @@ async def test_no_checkpoint_without_opt_in() -> None:
 
 async def test_checkpoint_after_each_ralph_iteration() -> None:
     """One checkpoint per architecture pass: first pass + each
-    stop-hook iteration."""
+    stop-hook iteration. A durable runtime also saves the user's
+    message before the first model call (turn 0)."""
     runtime = JournaledRuntime(InMemoryJournalStore())
     agent = _tuned_agent(
         ScriptedModel([
@@ -221,9 +222,8 @@ async def test_checkpoint_after_each_ralph_iteration() -> None:
     )
     await agent.run("go", session_id="ralph")
     metas = await agent.list_checkpoints("ralph")
-    assert len(metas) == 3
     # Newest first, one turn added per pass.
-    assert [m.turn for m in metas] == [3, 2, 1]
+    assert [m.turn for m in metas] == [3, 2, 1, 0]
 
 
 # ---------------------------------------------------------------------------
@@ -327,8 +327,8 @@ async def test_resume_from_older_checkpoint_forks() -> None:
     )
     await agent.run("go", session_id=sid)
     metas = await agent.list_checkpoints(sid)
-    assert len(metas) == 2
-    older = metas[-1]  # newest-first ⇒ last is the turn-1 checkpoint
+    assert len(metas) == 3
+    older = metas[1]  # newest-first; the last one is turn 0
     assert older.turn == 1
 
     model_b = RecordingModel([ScriptedTurn(text="alternate path")])
@@ -348,9 +348,9 @@ async def test_resume_from_older_checkpoint_forks() -> None:
     assert [
         m.checkpoint_id for m in await agent.list_checkpoints(sid)
     ] == [m.checkpoint_id for m in metas]
-    # The forked run wrote its own checkpoint under the fork id.
+    # The forked run wrote its own checkpoints under the fork id.
     fork_metas = await agent_b.list_checkpoints(result.session_id)
-    assert len(fork_metas) == 1
+    assert [m.turn for m in fork_metas] == [2, 1]
 
 
 async def test_resume_by_latest_checkpoint_id_does_not_fork() -> None:

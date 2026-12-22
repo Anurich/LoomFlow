@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ..core._loop_clients import LoopClients
 from ._batching import (
     DEFAULT_MAX_CONCURRENCY,
     _resolve_batch_size,
@@ -56,6 +57,7 @@ class CohereEmbedder:
         self.max_concurrency: int = _resolve_concurrency(max_concurrency)
 
         if client is not None:
+            self._clients = LoopClients(None)
             self._client = client
         else:
             try:
@@ -65,12 +67,12 @@ class CohereEmbedder:
                     "cohere is not installed. "
                     "Install with: pip install 'loomflow[cohere]'"
                 ) from exc
-            self._client = cohere.AsyncClient(
-                api_key=api_key or os.environ.get("COHERE_API_KEY"),
-            )
+            resolved_key = api_key or os.environ.get("COHERE_API_KEY")
+            self._clients = LoopClients(lambda: cohere.AsyncClient(api_key=resolved_key))
+            self._client = self._clients.first
 
     async def embed(self, text: str) -> list[float]:
-        result = await self._client.embed(
+        result = await self._clients.get(self._client).embed(
             texts=[text],
             model=self.name,
             input_type=self._input_type,
@@ -87,7 +89,7 @@ class CohereEmbedder:
         )
 
     async def _embed_one_batch(self, texts: list[str]) -> list[list[float]]:
-        result = await self._client.embed(
+        result = await self._clients.get(self._client).embed(
             texts=texts,
             model=self.name,
             input_type=self._input_type,

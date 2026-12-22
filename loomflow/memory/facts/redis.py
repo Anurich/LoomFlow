@@ -22,8 +22,11 @@ HNSW + numeric/tag indexes is a follow-up.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
-from collections.abc import AsyncIterator
+import sys
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -35,7 +38,16 @@ from ...embeddings._vectors import cosine as _cosine
 from ...embeddings._vectors import pack_float32, unpack_float32
 from ...embeddings.hash import HashEmbedder
 from .._user_key import decode_legacy_user_id, encode_user_id
-from .base import plan_supersession
+from .base import (
+    SingleValued,
+    as_utc,
+    can_supersede,
+    is_keyword_only,
+    plan_supersession,
+    rank_facts_by_words,
+    resolve_single_valued,
+    unique_facts,
+)
 
 DEFAULT_KEY_PREFIX = "jeeves:fact:"
 
@@ -49,12 +61,14 @@ class RedisFactStore:
         *,
         embedder: Embedder | None = None,
         key_prefix: str = DEFAULT_KEY_PREFIX,
+        single_valued_predicates: SingleValued = None,
     ) -> None:
         self._client = client
         self._embedder: Embedder = (
             embedder if embedder is not None else HashEmbedder()
         )
         self._key_prefix = key_prefix
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._lock = anyio.Lock()
 
     @classmethod
@@ -91,10 +105,23 @@ class RedisFactStore:
         triple = _triple_text(fact)
         embedding = await self._embedder.embed(triple)
 
-        async with self._lock:
+        async with self._lock, self._topic_lock(fact):
             fact = await self._supersede(fact)
             await self._write_fact(fact, embedding)
         return fact.id
+
+    def _topic_lock(self, fact: Fact) -> Any:
+        """Holds off other processes writing about the same user,
+        subject and predicate: two that both read first would each miss
+        the other's fact and leave two current values."""
+        lock = getattr(self._client, "lock", None)
+        if lock is None or not can_supersede(fact, self._single_valued):
+            return contextlib.nullcontext()
+        topic = json.dumps([fact.user_id, fact.subject, fact.predicate])
+        digest = hashlib.sha256(topic.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        # Not under the key prefix, whose keys are all read as facts.
+        # Expires on its own if the process holding it dies.
+        return lock(f"loomflow:lock:{self._key_prefix}{digest}", timeout=30, blocking_timeout=60)
 
     async def _supersede(self, fact: Fact) -> Fact:
         """Valid-time supersession (``plan_supersession``); returns
@@ -118,7 +145,7 @@ class RedisFactStore:
             if existing is not None:
                 keys[existing.id] = key
                 candidates.append(existing)
-        closes, until = plan_supersession(fact, candidates)
+        closes, until = plan_supersession(fact, candidates, self._single_valued)
         for existing_id, valid_until in closes.items():
             await self._client.hset(
                 keys[existing_id],
@@ -128,6 +155,16 @@ class RedisFactStore:
                 },
             )
         return fact.model_copy(update={"valid_until": until})
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        for fact_id in fact_ids:
+            key = self._key_for(fact_id)
+            if await self._client.hgetall(key):
+                await self._client.hset(
+                    key, mapping={b"currently_valid": b"1", b"valid_until_ts": b"0"}
+                )
 
     async def _write_fact(
         self, fact: Fact, embedding: list[float]
@@ -170,7 +207,7 @@ class RedisFactStore:
         limit: int = 10,
         user_id: str | None = None,
     ) -> list[Fact]:
-        valid_at_ts = valid_at.timestamp() if valid_at is not None else None
+        valid_at_ts = as_utc(valid_at).timestamp() if valid_at is not None else None
         results: list[Fact] = []
         async for _key, data in self._scan_facts():
             fact = _hash_to_fact(data)
@@ -199,8 +236,11 @@ class RedisFactStore:
         valid_at: datetime | None = None,
         user_id: str | None = None,
     ) -> list[Fact]:
+        if is_keyword_only(self._embedder):
+            facts = await self.query(valid_at=valid_at, user_id=user_id, limit=sys.maxsize)
+            return rank_facts_by_words(query, facts, limit)
         query_embedding = await self._embedder.embed(query)
-        valid_at_ts = valid_at.timestamp() if valid_at is not None else None
+        valid_at_ts = as_utc(valid_at).timestamp() if valid_at is not None else None
 
         scored: list[tuple[float, Fact]] = []
         async for _key, data in self._scan_facts():
@@ -218,7 +258,7 @@ class RedisFactStore:
             stored = unpack_float32(bytes(blob))
             scored.append((_cosine(query_embedding, stored), fact))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [f for _, f in scored[:limit]]
+        return unique_facts((f for _, f in scored), limit)
 
     async def all_facts(self) -> list[Fact]:
         out: list[Fact] = []
@@ -248,7 +288,7 @@ class RedisFactStore:
                 continue
             if fact.user_id != user_id:
                 continue
-            if before is not None and fact.recorded_at >= before:
+            if before is not None and fact.recorded_at >= as_utc(before):
                 continue
             keys.append(key)
         if not keys:
@@ -360,9 +400,11 @@ def _hash_to_fact(data: dict[bytes, Any]) -> Fact | None:
         )
     except ValueError:
         return None
+    # The flag decides: an end before 1970 is a negative timestamp.
+    flag = _decode_field(data.get(b"currently_valid", b""))
     valid_until = (
         datetime.fromtimestamp(valid_until_ts, tz=UTC)
-        if valid_until_ts > 0 and data.get(b"currently_valid") != b"1"
+        if flag == "0" or (flag != "1" and valid_until_ts > 0)
         else None
     )
     try:

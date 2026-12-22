@@ -20,10 +20,9 @@ holds a reference to the same dict; mutations to the dict (new
 worker registrations after construction) are visible immediately.
 
 Multi-tenant safety: the tool reads ``user_id`` from the live
-:class:`RunContext` via :func:`get_run_context` and rejects cross-
-user invocations with a clear tool-result error. Worker handles
-pin their ``user_id`` on first touch (by either ``delegate`` or
-``send_message``) and never change it.
+:class:`RunContext` via :func:`get_run_context`. Each user talks to
+their own session of a registered worker; a worker spawned mid-run
+refuses everyone but the user whose run created it.
 
 Concurrency: the per-handle :class:`anyio.Lock` serialises
 concurrent calls to the SAME worker (a coordinator running
@@ -34,14 +33,22 @@ workers fan out in parallel — the lock is per-handle, not global.
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from ..core.context import get_run_context, inherit_ambient_memory
+from ..core.context import (
+    get_run_context,
+    inherit_ambient_memory,
+    set_run_context,
+)
 from ..core.protocols import Memory
 from ..core.types import Event
 from .registry import Tool
+
+if TYPE_CHECKING:
+    from ..architecture.base import Dependencies
 
 
 def make_send_message_tool(
@@ -51,6 +58,9 @@ def make_send_message_tool(
     memory: Memory,
     tool_name: str = "send_message",
     event_sink: object | None = None,
+    deps: Dependencies | None = None,
+    last_outputs: dict[str, str] | None = None,
+    max_depth: int | None = None,
 ) -> Tool:
     """Build the ``send_message`` tool the coordinator calls.
 
@@ -71,6 +81,14 @@ def make_send_message_tool(
             emits architecture events into (``subagent.message_sent``
             / ``subagent.message_completed``). Pass the supervisor's
             event channel when wiring; ``None`` skips telemetry.
+        deps: the coordinator run's dependencies. When given, the
+            worker's spend is charged to the coordinator's budget,
+            as ``delegate`` does.
+        last_outputs: worker role -> latest output, shared with
+            ``delegate`` and ``forward_message``, so a forward after
+            a follow-up returns the reply to the follow-up.
+        max_depth: how deep delegation may nest (``None`` = the
+            framework default), as for ``delegate``.
 
     Returns:
         A :class:`Tool` registered into the coordinator's
@@ -111,6 +129,29 @@ def make_send_message_tool(
                 "send_message is rejected for multi-tenant safety."
             )
 
+        # Lazy import: the architecture package at module-load time
+        # would risk a cycle with ``loomflow.tools.__init__`` →
+        # loomflow.__init__ → loomflow.agent.api (which imports
+        # loomflow.tools).
+        from ..architecture.base import DEFAULT_MAX_DELEGATION_DEPTH
+        from ..architecture.helpers import (
+            SubagentInvocation,
+            consume_worker_usage,
+            delegation_depth,
+            delegation_limit,
+            with_delegation_limit,
+        )
+        from ..architecture.supervisor import _mark_if_interrupted
+
+        depth_cap = max_depth if max_depth is not None else DEFAULT_MAX_DELEGATION_DEPTH
+        limit = delegation_limit(depth_cap)
+        if delegation_depth() >= limit:
+            return (
+                f"Error: delegation depth limit reached ({limit} "
+                "levels of sub-agents). Do this part of the task "
+                "yourself instead of delegating it."
+            )
+
         # 3. Telemetry — fire-and-forget, never block the call.
         if event_sink is not None:
             try:
@@ -132,16 +173,13 @@ def make_send_message_tool(
         #    (and different users) stay parallel.
         from ..agent.worker_registry import acquire_worker_session
 
-        async with acquire_worker_session(handle, caller_user):
-
-            # Lazy import: helpers.SubagentInvocation pulls in the
-            # whole architecture package; doing the import at
-            # module-load time would risk a cycle with
-            # ``loomflow.tools.__init__`` → loomflow.__init__ →
-            # loomflow.agent.api (which imports loomflow.tools).
-            from ..architecture.helpers import SubagentInvocation
-
-            try:
+        try:
+            async with (
+                acquire_worker_session(handle, caller_user),
+                # As in ``delegate``: a nested coordinator can't go
+                # deeper than this one allows.
+                set_run_context(with_delegation_limit(depth_cap)),
+            ):
                 invocation = SubagentInvocation(
                     handle.agent,
                     content,
@@ -159,28 +197,45 @@ def make_send_message_tool(
                 # contextvar inheritance carries it into the
                 # SubagentInvocation's internal task-group spawn
                 # of ``agent.run``.
-                with inherit_ambient_memory(memory):
-                    async for ev in invocation.events():
-                        if event_sink is not None:
-                            try:
-                                await event_sink.send(ev)  # type: ignore[attr-defined]
-                            except Exception:  # noqa: BLE001
-                                pass
-                    output = str(invocation.result.get("output", ""))
-            except anyio.get_cancelled_exc_class():
-                # Cancellation must propagate — the parent's task
-                # group is shutting down. Re-raise immediately;
-                # do NOT swallow into the broad except below.
-                raise
-            except Exception as exc:  # noqa: BLE001 — return as tool-error
-                # Worker raised mid-conversation. Returning a
-                # string lets the coordinator decide what to do
-                # (retry / apologize / pick a different worker)
-                # without killing the whole coordinator turn.
-                return (
-                    f"Error: worker {to!r} raised "
-                    f"{type(exc).__name__}: {exc}"
+                try:
+                    with inherit_ambient_memory(memory):
+                        async with aclosing(invocation.events()) as events:
+                            async for ev in events:
+                                if event_sink is not None:
+                                    try:
+                                        await event_sink.send(ev)  # type: ignore[attr-defined]
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                finally:
+                    # On every exit path: a worker that failed or was
+                    # cancelled still spent something.
+                    if deps is not None:
+                        with anyio.CancelScope(shield=True):
+                            await consume_worker_usage(
+                                deps, handle.agent, invocation.usage
+                            )
+                result = invocation.result
+                output = _mark_if_interrupted(
+                    str(result.get("output", "")),
+                    interrupted=bool(result.get("interrupted", False)),
+                    reason=result.get("interruption_reason"),
                 )
+                if last_outputs is not None:
+                    last_outputs[handle.role] = output
+        except anyio.get_cancelled_exc_class():
+            # Cancellation must propagate — the parent's task
+            # group is shutting down. Re-raise immediately;
+            # do NOT swallow into the broad except below.
+            raise
+        except Exception as exc:  # noqa: BLE001 — return as tool-error
+            # Worker raised mid-conversation. Returning a
+            # string lets the coordinator decide what to do
+            # (retry / apologize / pick a different worker)
+            # without killing the whole coordinator turn.
+            return (
+                f"Error: worker {to!r} raised "
+                f"{type(exc).__name__}: {exc}"
+            )
 
         # 5. Final telemetry.
         if event_sink is not None:

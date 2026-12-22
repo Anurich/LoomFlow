@@ -1,8 +1,9 @@
 """Append-only audit log.
 
 Every meaningful event in the loop — run start/finish, tool dispatch,
-tool result, permission decision — gets a signed entry on the audit
-log. Two backends ship:
+tool result (including a refusal and its reason) — gets a signed entry
+on the audit log. Who approved an allowed call is not recorded; log
+that in your approval handler. Two backends ship:
 
 * :class:`InMemoryAuditLog` — list-backed, fast, used in tests and dev.
 * :class:`FileAuditLog` — JSONL append on disk, durable across
@@ -56,7 +57,7 @@ import logging
 import os
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -64,6 +65,7 @@ from pathlib import Path
 from typing import IO, Any, Protocol, Union, runtime_checkable
 
 import anyio
+from pydantic import BaseModel
 from pydantic_core import to_json
 
 from ..core.types import AuditEntry
@@ -157,8 +159,26 @@ def _json_payload(payload: dict[str, Any]) -> dict[str, Any]:
     The entry is signed over, and holds, this form — so an entry read
     back from storage verifies exactly like the one ``append``
     returned."""
-    out: dict[str, Any] = json.loads(to_json(payload, fallback=str))
+    try:
+        raw = to_json(payload, fallback=str)
+    except ValueError:
+        # Text that isn't valid Unicode (half of a surrogate pair, as a
+        # truncated model reply can hold): log it escaped, not at all.
+        raw = to_json(_valid_text(payload), fallback=lambda o: _valid_text(str(o)))
+    out: dict[str, Any] = json.loads(raw)
     return out
+
+
+def _valid_text(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if isinstance(value, Mapping):
+        return {_valid_text(k): _valid_text(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_valid_text(v) for v in value]
+    return value
 
 
 #: ``redact=`` argument of the shipped logs: ``True`` (default)

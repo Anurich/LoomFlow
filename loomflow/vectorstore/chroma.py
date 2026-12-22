@@ -116,6 +116,12 @@ def _typed_groups(values: list[Any]) -> list[list[Any]] | None:
     return list(groups.values())
 
 
+def _fractional(value: Any) -> bool:
+    """Chroma compares a stored int with an operand cut to an int, so
+    ``$ne 2.5`` drops a stored 2: the re-check decides these."""
+    return isinstance(value, float) and not value.is_integer()
+
+
 def _engine_field(
     key: str, condition: Any, loose: list[str]
 ) -> dict[str, Any] | None:
@@ -159,7 +165,7 @@ def _engine_field(
             if combined is not None:
                 parts.append(combined)
         elif op == "$ne":
-            if isinstance(expected, str | int | float | bool):
+            if isinstance(expected, str | int | float | bool) and not _fractional(expected):
                 parts.append({key: {"$ne": expected}})
             else:
                 loose.append(op)
@@ -167,13 +173,13 @@ def _engine_field(
             if not isinstance(expected, list | tuple):
                 raise FilterError("$nin expects a list")
             groups = _typed_groups(list(expected))
-            if groups:
+            if groups and not any(map(_fractional, expected)):
                 parts.extend({key: {"$nin": g}} for g in groups)
             else:
                 loose.append(op)
         elif op in ("$gt", "$gte", "$lt", "$lte"):
             # Chroma orders numbers only; string ordering is re-checked.
-            if _is_number(expected):
+            if _is_number(expected) and not _fractional(expected):
                 parts.append({key: {op: expected}})
             else:
                 loose.append(op)
