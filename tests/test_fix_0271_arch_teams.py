@@ -261,16 +261,39 @@ async def test_anonymous_callers_never_share_a_worker_session() -> None:
     assert s1 == again
 
 
-async def test_a_named_user_keeps_one_worker_session() -> None:
+@pytest.mark.parametrize(("keep", "shared"), [(True, False), ("user", True)])
+async def test_a_worker_remembers_per_chat_or_per_user(keep: Any, shared: bool) -> None:
+    """A worker told something in one chat used to know it in all of
+    that user's chats. ``"user"`` asks for that."""
     worker = _agent("ok")
     team = Team.supervisor(
         {"w": worker},
-        model=PaidModel(*[_call("delegate", worker="w", instructions="x"), "done"] * 3, "done"),
+        model=PaidModel(*[_call("delegate", worker="w", instructions="x"), "done"] * 4, "done"),
+        persistent_subagents=keep,
     )
-    for user, session in (("alice", "s1"), ("alice", "s2"), ("bob", "s1")):
+    for user, session in (("alice", "s1"), ("alice", "s2"), ("bob", "s1"), ("alice", "s1")):
         await team.run("go", user_id=user, session_id=session)
-    first, second, other = worker._model.sessions
-    assert first == second != other
+    first, second, other, again = worker._model.sessions
+    assert first == again
+    assert (first == second) is shared
+    assert other not in (first, second)
+
+
+async def test_continuing_a_chat_by_its_generated_id_keeps_the_worker() -> None:
+    worker = _agent("ok")
+    team = Team.supervisor(
+        {"w": worker},
+        model=PaidModel(*[_call("delegate", worker="w", instructions="x"), "done"] * 2, "done"),
+    )
+    result = await team.run("go", user_id="alice")
+    await team.run("and then?", user_id="alice", session_id=result.session_id)
+    first, second = worker._model.sessions
+    assert first == second
+
+
+def test_persistent_subagents_rejects_other_values() -> None:
+    with pytest.raises(ValueError, match="persistent_subagents"):
+        Team.supervisor({"w": _agent("ok")}, model="echo", persistent_subagents="chat")  # type: ignore[arg-type]
 
 
 # --- blackboard ---------------------------------------------------------------------

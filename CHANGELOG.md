@@ -27,7 +27,7 @@ read the next section first.
   predicates that hold one value (`lives_in`, `works_at`, `name_is`, …)
   replace the old value. Stores take `single_valued_predicates=`;
   `"all"` restores the old behaviour. Facts that earlier versions ended
-  wrongly stay ended: they can't be told from real endings.
+  wrongly can be reopened with `reopen_superseded_facts`, see below.
 - **A named memory `namespace` no longer reads the shared facts.** It
   starts empty on Chroma, Postgres and Redis. Facts written before stay
   in the default place, where `forget()` on the named namespace does
@@ -42,8 +42,16 @@ read the next section first.
   still wins.
 - **`run_sync` waits up to 30 seconds** for the fact extraction it
   started, which used to be lost.
-- Anonymous runs without a `session_id` no longer share a team worker's
-  memory.
+- **A team worker's memory now follows the conversation.** What it was
+  told in one chat used to show up in all of that user's chats, and
+  anonymous callers shared one memory. Now each user and `session_id`
+  has its own; a run without a `session_id` starts fresh.
+  `persistent_subagents="user"` on the `Team` builders gives each named
+  user one worker memory for all their chats, as before.
+- `serve_a2a` follows the spec for a message with a `taskId`: an unknown
+  task is refused with `-32001`, a finished one with `-32004`, and a
+  `contextId` that isn't the task's with `-32602`. To continue a
+  conversation, send the `contextId` without a `taskId`.
 - Under permissions that ask or deny, importing a skill's `tools.py` now
   needs approval. `AllowAll`, the default, never asks.
 - `POST /run` cancels its run when the client disconnects, unless it
@@ -65,9 +73,11 @@ read the next section first.
   now replay only into the same request: the same prompt or idempotency
   key after a crash, or `resume()`.
 - **Two processes on one session got each other's tool results.** Each
-  run has its own journal namespace. One limit remains: the same prompt
-  sent at once from two machines counts as a retry; an idempotency key
-  prevents that.
+  run has its own journal namespace, and writes a heartbeat while it
+  goes, so another machine can tell a live run from a dead one. The
+  same prompt sent there meanwhile gets a run of its own. A retry on
+  another machine right after a hard crash waits up to 15 seconds to be
+  sure; one after an error or a pause doesn't wait.
 - **`resume()` after a crash forgot the task.** With
   `Tuning(checkpoint=True)` on a durable runtime, a checkpoint is saved
   from the user's message on and after every turn. `resume()` also
@@ -133,6 +143,13 @@ read the next section first.
 
 - **Learning a second allergy ended the first**, and ended facts were
   recalled into the prompt beside current ones.
+- **`reopen_superseded_facts(memory)`**, new in `loomflow.memory.facts`,
+  lists facts that earlier versions ended because another value came
+  along, and with `apply=True` makes them current again. Look at the
+  list first: a change the user really made is in it too. `predicates=`
+  narrows it, for example to `["allergic_to"]`.
+- Two processes writing the same fact to Postgres or Redis at once could
+  leave two current values.
 - With the hash embedder, SQLite, Chroma and other stores ranked recall
   almost at random. They now rank by matching words, except Postgres and
   Redis with RediSearch. SQLite recall is about four times faster on

@@ -194,8 +194,8 @@ class ActorCritic:
         # Persistent-subagent wiring — when Team.actor_critic built us
         # with ``persistent_subagents=True``, actor and critic each
         # run under their handle's stable session_id. All rounds within
-        # a single Agent.run() AND across multiple runs reuse the same
-        # session, so the critic remembers what it already flagged and
+        # a single Agent.run(), and the runs of one conversation, reuse
+        # the same session, so the critic remembers what it already flagged and
         # the actor remembers what it already refined.
         self._worker_registry = worker_registry
         self._role_to_worker_id = role_to_worker_id

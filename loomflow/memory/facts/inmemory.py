@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 
 import anyio
@@ -80,6 +80,16 @@ class InMemoryFactStore:
             if embedding is not None:
                 self._embeddings[fact.id] = embedding
             return fact.id
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        async with self._lock:
+            for fact_id in fact_ids:
+                if fact_id in self._facts:
+                    self._facts[fact_id] = self._facts[fact_id].model_copy(
+                        update={"valid_until": None}
+                    )
 
     def _supersede(self, fact: Fact) -> Fact:
         """Close the facts ``fact`` contradicts (call under the lock);

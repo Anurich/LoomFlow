@@ -231,6 +231,43 @@ async def test_a2a_a_paused_run_is_an_input_required_task() -> None:
     assert "pay" in json.dumps(status) and "4321" not in json.dumps(status)
 
 
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+async def test_a2a_task_id_rules_of_the_spec(method: str) -> None:
+    """Unknown task: not found. Finished task: no more messages. A
+    contextId that isn't the task's: rejected. A task waiting for input
+    takes the message."""
+    waiting = True
+
+    class Sometimes:
+        async def run(self, prompt: str, *, user_id: Any = None, session_id: Any = None) -> RunResult:
+            result = await Agent("x", model="echo").run(prompt)
+            request = ApprovalRequest(id="r", tool="pay", args={})
+            return result.model_copy(update={"paused": True, "requests": [request]} if waiting else {})
+
+    app = serve_a2a(Sometimes())
+
+    async def send(how: str, **message: Any) -> Any:
+        call = _Asgi("/", _rpc(how, **message))
+        with anyio.fail_after(5):
+            await app(call.scope, call.receive, call.send)
+        body = b"".join(m.get("body", b"") for m in call.sent)
+        return call.json if body.startswith(b"{") else body.decode()
+
+    unknown = await send(method, taskId="made-up")
+    assert unknown["error"]["code"] == -32001
+
+    task = (await send("SendMessage", contextId="c1", taskId=""))["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    wrong = await send(method, taskId=task["id"], contextId="c2")
+    assert wrong["error"]["code"] == -32602
+
+    waiting = False
+    answered = await send(method, taskId=task["id"])
+    assert "TASK_STATE_COMPLETED" in json.dumps(answered) and task["id"] in json.dumps(answered)
+    finished = await send(method, taskId=task["id"])
+    assert finished["error"]["code"] == -32004
+
+
 class _Slow:
     def __init__(self) -> None:
         self.started, self.cancelled, self.finished = anyio.Event(), False, False

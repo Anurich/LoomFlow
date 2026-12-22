@@ -249,6 +249,77 @@ async def test_two_processes_on_one_session_do_not_share_results(
     assert (out_a.strip(), out_b.strip()) == ("ticket-by-a", "ticket-by-b")
 
 
+_MACHINES = """
+import loomflow.runtime.journaled as journaled
+journaled._machine = lambda: sys.argv[3]
+journaled._HEARTBEAT_S, journaled._HEARTBEAT_DEAD_S, journaled._HEARTBEAT_POLL_S = 0.1, 1.5, 0.05
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs SIGKILL")
+@pytest.mark.parametrize("killed", [False, True])
+async def test_another_machine_continues_a_dead_run_and_leaves_a_live_one(
+    tmp_path: Path, killed: bool
+) -> None:
+    """A process id says nothing on another machine, so the same prompt
+    there used to take over a run that was still going."""
+    code = textwrap.dedent(_TWO.format(tests=str(Path(__file__).parent), here=str(tmp_path)))
+    script = tmp_path / "two.py"
+    script.write_text(code.replace("agent = Agent(", _MACHINES + "agent = Agent("))
+
+    def start(me: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, str(script), me, "refund ann", f"machine-{me}"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    a = start("a")
+    try:
+        with anyio.fail_after(30):
+            while not (tmp_path / "holding-a").exists():  # noqa: ASYNC110 — another process
+                await anyio.sleep(0.02)
+        if killed:
+            a.kill()
+            a.wait()
+        out_b, _ = await anyio.to_thread.run_sync(lambda: start("b").communicate(timeout=30))
+        (tmp_path / "b-done").touch()
+        if killed:
+            # A retry after a crash: the ticket isn't opened again.
+            assert out_b.strip() == "ticket-by-a"
+        else:
+            out_a, _ = await anyio.to_thread.run_sync(lambda: a.communicate(timeout=30))
+            assert (out_a.strip(), out_b.strip()) == ("ticket-by-a", "ticket-by-b")
+    finally:
+        a.kill()
+
+
+async def test_another_machine_continues_a_failed_run_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that ended with an error says so: nobody waits for its
+    heartbeat to stop."""
+    from loomflow.runtime import journaled
+
+    world = World(tmp_path / "j.db")
+    await world.crash()
+    monkeypatch.setattr(journaled, "_machine", lambda: "elsewhere")
+    with anyio.fail_after(5):  # the wait is 15 s
+        result = await world.agent().run("refund ann", session_id="s")
+    assert result.output == "refund-1" and world.refunds == ["ann"]
+
+
+async def test_a_run_keeps_its_own_exception(tmp_path: Path) -> None:
+    """The heartbeat's task group must not wrap what the run raises."""
+    world = World(tmp_path / "j.db")
+    with pytest.raises(RuntimeError, match="model down"):
+        await world.agent().run("refund ann", session_id="s")
+    with anyio.move_on_after(0.2) as scope:
+        async with SqliteRuntime(tmp_path / "k.db").session("s"):
+            await anyio.sleep(5)
+    assert scope.cancelled_caught
+
+
 # ---------------------------------------------------------------------------
 # resume()
 # ---------------------------------------------------------------------------

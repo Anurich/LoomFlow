@@ -3,7 +3,9 @@
 Default behaviour as of v0.10.10: every ``Team.*`` builder
 registers each worker with a stable persistent ID + session_id.
 Workers accumulate conversation memory across handoffs, rounds,
-AND across multiple ``coordinator.run()`` invocations.
+and the ``coordinator.run()`` calls of one conversation (the same
+``session_id``). ``persistent_subagents="user"`` keeps one memory
+per named user across all their conversations.
 
 This example illustrates the new shape by inspecting what the
 Team builder stamps onto the coordinator under both modes:
@@ -13,7 +15,7 @@ Team builder stamps onto the coordinator under both modes:
   ``_WorkerHandle``. Each handle has a stable ``session_id``
   (``persistent_worker_<role>_<ULID>``) that EVERY spawn site
   in the architecture reuses — so the worker's Memory partition
-  is shared across all delegations + ``Agent.run()`` calls.
+  is shared across all delegations + runs of a conversation.
 * Legacy (``persistent_subagents=False``): the registry is empty
   and each spawn generates a fresh ULID session — workers start
   cold every time.
@@ -54,12 +56,12 @@ def main() -> None:
         print(f"      session_id = {handle.session_id}")
         print(
             f"      user_id    = {handle.user_id} "
-            "(None: shared, one session per user via session_for)"
+            "(None: shared, one session per conversation via session_for)"
         )
     print()
     print(
         "  → every delegate('researcher', ...) reuses the same "
-        "session_id, so memory survives across runs."
+        "session_id within a conversation, so memory survives across runs."
     )
     print(
         "  → send_message(to='<worker_id>', content=...) is "

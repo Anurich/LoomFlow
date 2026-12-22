@@ -17,8 +17,9 @@ mirror the pattern in :mod:`loomflow.memory.backends.postgres`.
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -38,6 +39,7 @@ from ...vectorstore.pgvector import (
 from .base import (
     SingleValued,
     as_utc,
+    can_supersede,
     fetch_unique,
     plan_supersession,
     resolve_single_valued,
@@ -235,8 +237,25 @@ class PostgresFactStore:
             embedding = await self._embedder.embed(triple)
 
         async with self._pool.acquire() as conn:
-            await self._append_on_conn(conn, fact, embedding)
+            async with conn.transaction(isolation="read_committed"):
+                await self._lock_topics(conn, [fact])
+                await self._append_on_conn(conn, fact, embedding)
         return fact.id
+
+    async def _lock_topics(self, conn: Any, facts: Iterable[Fact]) -> None:
+        """Hold off other transactions writing about the same user,
+        subject and predicate until this one ends: two that both read
+        first would each miss the other's fact and leave two current
+        values. Needs ``read_committed``, so that what is read after
+        the wait includes what the other one wrote. Locks are taken in
+        one order, so two batches can't wait for each other."""
+        topics = {
+            json.dumps([self._table, self._namespace, f.user_id, f.subject, f.predicate])
+            for f in facts
+            if can_supersede(f, self._single_valued)
+        }
+        for topic in sorted(topics):
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", topic)
 
     async def append_many(self, facts: Iterable[Fact]) -> list[str]:
         """Batched append: ONE ``embed_batch`` call for all triples
@@ -265,7 +284,8 @@ class PostgresFactStore:
             embeddings = [None] * len(materialised)
 
         async with self._pool.acquire() as conn:
-            async with conn.transaction():
+            async with conn.transaction(isolation="read_committed"):
+                await self._lock_topics(conn, materialised)
                 for fact, embedding in zip(
                     materialised, embeddings, strict=True
                 ):
@@ -487,6 +507,17 @@ class PostgresFactStore:
                 *([self._namespace] if named else []),
             )
         return [_row_to_fact(r) for r in rows]
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        sql = f"UPDATE {self._table} SET valid_until = NULL WHERE id = ANY($1::text[])"
+        params: list[Any] = [list(fact_ids)]
+        if self._namespace is not None:
+            sql += " AND namespace = $2"
+            params.append(self._namespace)
+        async with self._pool.acquire() as conn:
+            await conn.execute(sql, *params)
 
     # ---- GDPR surface ------------------------------------------------------
 

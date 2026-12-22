@@ -22,9 +22,11 @@ HNSW + numeric/tag indexes is a follow-up.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,6 +41,7 @@ from .._user_key import decode_legacy_user_id, encode_user_id
 from .base import (
     SingleValued,
     as_utc,
+    can_supersede,
     is_keyword_only,
     plan_supersession,
     rank_facts_by_words,
@@ -102,10 +105,23 @@ class RedisFactStore:
         triple = _triple_text(fact)
         embedding = await self._embedder.embed(triple)
 
-        async with self._lock:
+        async with self._lock, self._topic_lock(fact):
             fact = await self._supersede(fact)
             await self._write_fact(fact, embedding)
         return fact.id
+
+    def _topic_lock(self, fact: Fact) -> Any:
+        """Holds off other processes writing about the same user,
+        subject and predicate: two that both read first would each miss
+        the other's fact and leave two current values."""
+        lock = getattr(self._client, "lock", None)
+        if lock is None or not can_supersede(fact, self._single_valued):
+            return contextlib.nullcontext()
+        topic = json.dumps([fact.user_id, fact.subject, fact.predicate])
+        digest = hashlib.sha256(topic.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        # Not under the key prefix, whose keys are all read as facts.
+        # Expires on its own if the process holding it dies.
+        return lock(f"loomflow:lock:{self._key_prefix}{digest}", timeout=30, blocking_timeout=60)
 
     async def _supersede(self, fact: Fact) -> Fact:
         """Valid-time supersession (``plan_supersession``); returns
@@ -139,6 +155,16 @@ class RedisFactStore:
                 },
             )
         return fact.model_copy(update={"valid_until": until})
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        for fact_id in fact_ids:
+            key = self._key_for(fact_id)
+            if await self._client.hgetall(key):
+                await self._client.hset(
+                    key, mapping={b"currently_valid": b"1", b"valid_until_ts": b"0"}
+                )
 
     async def _write_fact(
         self, fact: Fact, embedding: list[float]

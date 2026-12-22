@@ -188,6 +188,11 @@ def _make_deps(model: ScriptedModel, **overrides: Any) -> Dependencies:
 # ---------------------------------------------------------------------------
 
 
+def _by_user(seen: list[tuple[str | None, str | None]]) -> list[tuple[str | None, str]]:
+    """What a worker saw, without the conversation part of its session."""
+    return [(user, str(session).rsplit("__s", 1)[0]) for user, session in seen]
+
+
 class _CtxSpy(ScriptedModel):
     """Records the (user_id, session_id) each model call runs under."""
 
@@ -275,7 +280,7 @@ async def test_swarm_runs_each_user_in_their_own_worker_session() -> None:
         assert not any(
             e.payload.get("name") == "swarm.cross_user_rejected" for e in events
         )
-    assert peer_model.seen == [
+    assert _by_user(peer_model.seen) == [
         ("alice", handle.session_for("alice")),
         ("bob", handle.session_for("bob")),
     ]
@@ -301,7 +306,7 @@ async def test_router_serves_a_second_user_from_its_own_session() -> None:
         result = await agent.run("go", user_id=user)
         assert not result.interrupted
         assert result.output == "specialist answer"
-    assert spec_model.seen == [
+    assert _by_user(spec_model.seen) == [
         ("alice", handle.session_for("alice")),
         ("bob", handle.session_for("bob")),
     ]
@@ -330,7 +335,7 @@ async def test_blackboard_runs_each_user_in_their_own_contributor_session() -> N
             e.payload.get("name") == "blackboard.cross_user_rejected"
             for e in events
         )
-    assert writer_model.seen == [
+    assert _by_user(writer_model.seen) == [
         ("alice", handle.session_for("alice")),
         ("bob", handle.session_for("bob")),
     ]
@@ -355,10 +360,10 @@ async def test_debate_runs_debaters_under_the_real_user() -> None:
         ),
     )
     await agent.run("question", user_id="carol")
-    assert m0.seen == [
+    assert _by_user(m0.seen) == [
         ("carol", registry[role_map["debater_0"]].session_for("carol"))
     ]
-    assert m1.seen == [
+    assert _by_user(m1.seen) == [
         ("carol", registry[role_map["debater_1"]].session_for("carol"))
     ]
 
@@ -395,7 +400,7 @@ async def test_supervisor_delegates_each_user_to_their_own_worker_session() -> N
             if e.kind == "tool_result"
         ]
         assert outs and not any(o.startswith("Error:") for o in outs)
-    assert worker_model.seen == [
+    assert _by_user(worker_model.seen) == [
         ("alice", handle.session_for("alice")),
         ("bob", handle.session_for("bob")),
     ]

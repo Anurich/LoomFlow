@@ -673,7 +673,7 @@ class _PgConn:
         self._state.queried.append((sql, args))
         return self._state.fetchrow_result
 
-    def transaction(self) -> _PgTransaction:
+    def transaction(self, **_: Any) -> _PgTransaction:
         return _PgTransaction(self._state)
 
 
@@ -750,7 +750,9 @@ async def test_postgres_facts_append_many_batches_embeds_and_txn() -> None:
     # read (supersession) before it is inserted. No stored rows here,
     # so nothing is closed.
     sqls = [sql for sql, _ in state.executed]
-    assert [s.split()[0] for s in sqls] == ["INSERT", "INSERT", "INSERT"]
+    # Locks first, then the facts.
+    assert [s.split()[0] for s in sqls if "advisory" not in s] == ["INSERT"] * 3
+    assert "advisory" not in sqls[-1]
     assert [q.split()[0] for q, _ in state.queried] == ["SELECT", "SELECT", "SELECT"]
 
 

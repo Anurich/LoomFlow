@@ -54,7 +54,7 @@ install with ``pip install 'loomflow[neo4j]'``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -281,6 +281,20 @@ class Neo4jFactStore:
         async def work(tx: Any) -> None:
             for fact, embedding in items:
                 await self._append_in_tx(tx, fact, embedding)
+
+        await self._graph._write_transaction(work)
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+
+        async def work(tx: Any) -> None:
+            await _rows(
+                tx,
+                f"UNWIND $ids AS id MATCH ()-[f:{self._rel} {{id: id}}]->() "
+                "SET f.valid_until = null",
+                {"ids": list(fact_ids)},
+            )
 
         await self._graph._write_transaction(work)
 

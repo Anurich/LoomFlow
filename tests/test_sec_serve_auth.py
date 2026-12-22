@@ -545,11 +545,11 @@ async def test_a2a_client_task_id_cannot_overwrite_another_callers_task() -> Non
     _, got = await _rpc(app, "GetTask", {"id": task_id}, token="tok-alice")
     history = json.dumps(got["result"])
     assert "overwrite" not in history and "ORIGINAL" in history
-    # The owner may still continue their own task id.
+    # The owner sees it, but a finished task takes no more messages.
     _, again = await _rpc(
         app, "SendMessage", {"message": _msg("follow up", taskId=task_id)}, token="tok-alice"
     )
-    assert again["result"]["task"]["id"] == task_id
+    assert again["error"]["code"] == -32004
 
 
 async def test_a2a_failed_task_is_generic_unless_debug() -> None:

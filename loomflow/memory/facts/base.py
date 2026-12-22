@@ -263,6 +263,15 @@ def rank_facts_by_words(query: str, facts: Iterable[Fact], limit: int) -> list[F
     return unique_facts(sorted(facts, key=order), limit)
 
 
+def can_supersede(fact: Fact, single_valued: frozenset[str] | None) -> bool:
+    """Whether appending ``fact`` may end other facts."""
+    return (
+        isinstance(fact, ReplacingFact)
+        or single_valued is None
+        or fact.predicate in single_valued
+    )
+
+
 def plan_supersession(
     incoming: Fact,
     candidates: Iterable[Fact],
@@ -292,11 +301,7 @@ def plan_supersession(
     """
     closes: dict[str, datetime] = {}
     incoming_until = incoming.valid_until
-    if not (
-        isinstance(incoming, ReplacingFact)
-        or single_valued is None
-        or incoming.predicate in single_valued
-    ):
+    if not can_supersede(incoming, single_valued):
         return closes, incoming_until
     episodes = set(incoming.sources)
     for existing in candidates:

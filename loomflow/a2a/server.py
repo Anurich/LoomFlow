@@ -46,8 +46,10 @@ Routes:
   (``pause_for_approval``) is an ``input-required`` task; the approval
   is given on this server (``Agent.resume`` with the task's
   ``contextId`` as ``session_id``), not by the calling agent. A
-  message with a ``taskId`` continues that task (``-32004`` while it
-  is still running). A client that drops a stream cancels its task.
+  message with a ``taskId`` continues that task if it waits for input.
+  As the spec asks, an unknown task is ``-32001``, one that is still
+  running or already finished is ``-32004``, and a ``contextId`` that
+  isn't the task's is ``-32602``. A client that drops a stream cancels its task.
   Streaming is coarse: the
   task (working), then the artifact, then the final status. A task
   that is still running can be cancelled; a finished one is
@@ -73,10 +75,9 @@ is the ``user_id``, and a ``metadata.userId`` naming someone else is
 a 403. The agent card stays public (it is the discovery document).
 
 Tasks belong to the identity that created them. ``GetTask`` /
-``CancelTask`` / ``ListTasks`` only ever see the caller's own tasks —
-someone else's task id answers ``-32001`` (not found), exactly like
-an id that doesn't exist — and a client-supplied ``taskId`` can't
-replace another caller's task.
+``CancelTask`` / ``ListTasks``, and a message with a ``taskId``, only
+ever see the caller's own tasks: someone else's task id answers
+``-32001`` (not found), exactly like an id that doesn't exist.
 """
 
 from __future__ import annotations
@@ -426,10 +427,11 @@ def serve_a2a(
         request_id: Any, message: Message, context_id: str, caller: str | None
     ) -> tuple[Task, str] | dict[str, Any]:
         """The (stored, working) task to run this message as, and its
-        context: a new one, or the task named by ``taskId``, unless it
-        is someone else's or still running. Else an error."""
+        context: a new one, or the task named by ``taskId`` when it is
+        the caller's and waits for input. Else an error, as the spec
+        asks (3.1.1 and 3.4)."""
         history = [message]
-        if message.taskId in tasks:
+        if message.taskId:
             task = _owned(message.taskId, caller)
             if task is None:
                 return _rpc_error(request_id, TASK_NOT_FOUND, f"task not found: {message.taskId}")
@@ -437,7 +439,21 @@ def serve_a2a(
                 return _rpc_error(
                     request_id, UNSUPPORTED_OPERATION, f"task {task.id} is still running"
                 )
-            context_id = message.contextId or task.contextId
+            if task.status.state in TERMINAL_STATES:
+                return _rpc_error(
+                    request_id,
+                    UNSUPPORTED_OPERATION,
+                    f"task {task.id} is {task.status.state} and takes no more messages; "
+                    f"send one without a taskId (contextId {task.contextId} continues "
+                    "the conversation)",
+                )
+            if message.contextId and message.contextId != task.contextId:
+                return _rpc_error(
+                    request_id,
+                    INVALID_PARAMS,
+                    f"task {task.id} belongs to another contextId",
+                )
+            context_id = task.contextId
             history = [*(task.history or []), message]
         opened = Task(
             id=message.taskId or new_id("task"),

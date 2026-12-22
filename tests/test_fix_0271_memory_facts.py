@@ -248,6 +248,9 @@ class _Conn:
         self.log.append((sql, args))
         return []
 
+    def transaction(self, **_: Any) -> _Conn:
+        return self
+
     async def fetchrow(self, sql: str, *args: Any) -> dict[str, int]:
         self.log.append((sql, args))
         return {"c": 0}

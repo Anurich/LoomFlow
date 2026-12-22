@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -389,6 +389,18 @@ class SqliteFactStore:
             return conn.execute(
                 "SELECT " + _COLUMNS + " FROM facts ORDER BY recorded_at DESC"
             ).fetchall()
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        await anyio.to_thread.run_sync(self._reopen_sync, list(fact_ids))
+
+    def _reopen_sync(self, fact_ids: list[str]) -> None:
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE facts SET valid_until = NULL WHERE id = ?", [(i,) for i in fact_ids]
+            )
+            conn.commit()
 
     # ---- GDPR surface ------------------------------------------------------
 

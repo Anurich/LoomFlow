@@ -23,6 +23,7 @@ from .inmemory import InMemoryFactStore
 from .neo4j import Neo4jFactStore
 from .postgres import PostgresFactStore
 from .redis import RedisFactStore
+from .repair import reopen_superseded_facts
 from .sqlite import SqliteFactStore
 
 __all__ = [
@@ -40,4 +41,5 @@ __all__ = [
     "delete_blocks",
     "delete_facts",
     "plan_supersession",
+    "reopen_superseded_facts",
 ]

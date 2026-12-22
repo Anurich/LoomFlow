@@ -21,6 +21,7 @@ fact's ``valid_from``.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -242,6 +243,22 @@ class ChromaFactStore:
             lambda: coll.get(include=["metadatas"])
         )
         return _decode_get(result)
+
+    async def reopen(self, fact_ids: Sequence[str]) -> None:
+        """Make closed facts current again (see
+        :func:`~loomflow.memory.facts.reopen_superseded_facts`)."""
+        coll = await self._get_collection()
+        async with self._lock:
+            found = await anyio.to_thread.run_sync(
+                lambda: coll.get(ids=list(fact_ids), include=["metadatas"])
+            )
+            ids = list(found.get("ids") or [])
+            metas = [
+                {**(meta or {}), "currently_valid": True, "valid_until_ts": 0.0}
+                for meta in found.get("metadatas") or []
+            ]
+            if ids:
+                await anyio.to_thread.run_sync(lambda: coll.update(ids=ids, metadatas=metas))
 
     # ---- GDPR surface ------------------------------------------------------
 

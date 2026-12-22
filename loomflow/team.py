@@ -72,7 +72,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .agent.api import DEFAULT_MAX_TURNS, Agent, Tuning
 from .architecture import (
@@ -201,17 +201,23 @@ def _common_kwargs(ns: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _build_registry(
-    agents: Mapping[str, Agent], persistent: bool
+    agents: Mapping[str, Agent], persistent: bool | Literal["user"]
 ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
     """Build the persistent-subagent worker registry for ``agents``
     (role → Agent), or ``(None, None)`` when
     ``persistent_subagents=False`` — architectures fall back to the
-    legacy stateless-per-call behaviour on ``None``."""
+    legacy stateless-per-call behaviour on ``None``.
+    ``persistent_subagents="user"`` gives each named user one worker
+    memory for all their chats."""
+    if not isinstance(persistent, bool) and persistent != "user":
+        raise ValueError(
+            f"persistent_subagents must be True, False or 'user', not {persistent!r}"
+        )
     if not persistent:
         return None, None
     from .agent.worker_registry import build_worker_registry
 
-    return build_worker_registry(dict(agents))
+    return build_worker_registry(dict(agents), per_user=persistent == "user")
 
 
 def _member_workspace(
@@ -386,7 +392,7 @@ class Team:
         instructions_template: str | None = None,
         delegate_tool_name: str = "delegate",
         forward_tool_name: str = "forward_message",
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
         allow_spawn: bool = False,
         max_spawned: int = 5,
         spawn_template: Agent | None = None,
@@ -399,6 +405,12 @@ class Team:
         to dispatch a subtask, or ``forward_message(worker)`` to
         return a worker's output verbatim. Multiple delegations in
         one turn run in parallel.
+
+        ``persistent_subagents=True`` (default) lets each worker
+        remember earlier delegations in the same conversation
+        (``session_id``). ``"user"`` keeps one memory per named user
+        across all their conversations; ``False`` starts every
+        delegation fresh.
 
         ``delegate_timeout`` caps one delegation in seconds (default:
         no cap beyond the run's own timeout); ``max_delegation_depth``
@@ -516,7 +528,7 @@ class Team:
         handoff_tool_name: str = "handoff",
         handoffs: Mapping[str, Sequence[str]] | None = None,
         resume_last_agent: bool = True,
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
     ) -> Agent:
         """Build a peer-swarm of agents that hand off control via a
         ``handoff`` tool (or per-target ``transfer_to_<name>`` tools
@@ -540,9 +552,10 @@ class Team:
         ``persistent_subagents=True`` (default) registers each peer
         with a stable ``worker_<role>_<ULID>`` ID and reuses one
         session per peer across every handoff — peer agents
-        accumulate memory across handoffs and across multiple
-        ``Agent.run()`` invocations. Set to ``False`` to restore
-        legacy per-handoff stateless behaviour.
+        accumulate memory across handoffs and across the runs of one
+        conversation (``session_id``). ``"user"`` keeps one memory
+        per named user across all their conversations; ``False``
+        restores legacy per-handoff stateless behaviour.
 
         ``prompt_caching=`` enables provider-native caching on the
         coordinator (see :meth:`Team.supervisor` for accepted shapes).
@@ -630,7 +643,7 @@ class Team:
         require_confidence_above: float = 0.0,
         classifier_prompt: str | None = None,
         decider: Any | None = None,
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
         conversation_scope: str = "per_route",
     ) -> Agent:
         """Build a router that classifies once and dispatches to
@@ -640,9 +653,10 @@ class Team:
 
         ``persistent_subagents=True`` (default) gives each route's
         specialist a stable persistent session, so successive routes
-        to the same specialist reuse memory (the typical case in a
-        long REPL: route to ``billing`` once, route to ``billing``
-        again — the second call sees the first conversation).
+        to the same specialist in one conversation (``session_id``)
+        reuse memory: route to ``billing`` once, route to ``billing``
+        again, and the second call sees the first. ``"user"`` keeps
+        it across all of a named user's conversations.
 
         ``conversation_scope`` controls whether routes share message
         history with each other:
@@ -763,7 +777,7 @@ class Team:
         convergence_similarity: float = 0.85,
         debater_instructions: str | None = None,
         judge_instructions: str | None = None,
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
     ) -> Agent:
         """Build a multi-agent debate where ``debaters`` argue for
         ``rounds`` (with optional convergence early-exit). If
@@ -772,9 +786,10 @@ class Team:
 
         ``persistent_subagents=True`` (default) registers each
         ``debater_<i>`` (and ``judge`` when provided) with a stable
-        session so they remember prior debates across multiple
-        ``Agent.run()`` invocations on the same coordinator. Set to
-        ``False`` to restore the legacy per-round stateless behaviour.
+        session so they remember prior debates in the same
+        conversation (``session_id``). ``"user"`` keeps that across
+        all of a named user's conversations; ``False`` restores the
+        legacy per-round stateless behaviour.
 
         ``prompt_caching=`` enables provider-native caching on the
         coordinator (see :meth:`Team.supervisor` for accepted shapes).
@@ -860,7 +875,7 @@ class Team:
         approval_threshold: float = 0.9,
         critique_template: str | None = None,
         refine_template: str | None = None,
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
     ) -> Agent:
         """Build an actor-critic pair where the critic reviews the
         actor's output (with structured JSON scoring + rubric) and
@@ -868,9 +883,10 @@ class Team:
 
         ``persistent_subagents=True`` (default) registers the
         ``actor`` and ``critic`` agents with stable sessions so
-        their memory carries across rounds AND across multiple
-        ``Agent.run()`` invocations — the critic remembers what it
+        their memory carries across rounds and across the runs of one
+        conversation (``session_id``): the critic remembers what it
         already flagged; the actor remembers what it already refined.
+        ``"user"`` keeps it across all of a named user's conversations.
 
         ``prompt_caching=`` enables provider-native caching on the
         coordinator (see :meth:`Team.supervisor` for accepted shapes).
@@ -950,7 +966,7 @@ class Team:
         max_rounds: int = 10,
         coordinator_instructions: str | None = None,
         decider_instructions: str | None = None,
-        persistent_subagents: bool = True,
+        persistent_subagents: bool | Literal["user"] = True,
     ) -> Agent:
         """Build a blackboard team where ``agents`` collaborate via
         a shared workspace; an optional ``coordinator`` selects who
@@ -966,8 +982,9 @@ class Team:
         ``persistent_subagents=True`` (default) registers each
         contributing agent (plus the coordinator + decider, when
         provided) with stable sessions so each agent's conversation
-        memory carries across rounds AND across multiple
-        ``Agent.run()`` invocations.
+        memory carries across rounds and across the runs of one
+        conversation (``session_id``). ``"user"`` keeps it across all
+        of a named user's conversations.
 
         ``prompt_caching=`` enables provider-native caching on the
         outer Agent that wraps the blackboard architecture (see

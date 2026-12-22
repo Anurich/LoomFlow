@@ -33,12 +33,15 @@ Runs and epochs:
     request on the session continues that namespace only when the
     earlier run did not finish and is no longer going: a crash, an
     error, a cancellation or a pause, with no other run finished on the
-    session since (an idempotency key lifts that last condition). A different prompt never sees it,
-    and neither does the same prompt after a clean finish. A run still
-    going in another process on this machine is left alone too. Across
-    machines a live run can't be told from a dead one: there, the same
-    prompt sent twice at once on one session counts as a retry (pass an
-    ``idempotency_key`` to have the second refused instead).
+    session since (an idempotency key lifts that last condition). A different
+    prompt never sees it, and neither does the same prompt after a
+    clean finish. A run still going in another process is left alone
+    too. On the same machine its process id tells; on another one its
+    heartbeat does: a run writes one every few seconds, and a retry
+    continues the run only once that has stopped for
+    ``_HEARTBEAT_DEAD_S``. So a retry on another machine right after a
+    crash can wait that long before it starts. A run that ended with an
+    error or a pause says so, and is continued at once.
     ``Agent.resume`` (:func:`resuming_last_run`) continues the session's
     most recent run.
     Code that opens a ``session`` itself, without a request, gets the
@@ -86,6 +89,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import logging
 import os
 import platform
 import re
@@ -117,6 +121,8 @@ _current_session_var: contextvars.ContextVar[str | None] = contextvars.ContextVa
 
 #: Journal key holding a scope's current run epoch.
 EPOCH_KEY = "__run_epoch__"
+_log = logging.getLogger(__name__)
+
 #: Journal key holding the epoch of the scope's most recent run.
 LAST_RUN_KEY = "__last_run_epoch__"
 
@@ -127,6 +133,17 @@ _AGENT_RUN_NS = "jrun"
 LAST_REQUEST_KEY = "__last_request__"
 #: Prefix of the journal key holding a request's run record.
 RUN_RECORD_PREFIX = "__run__:"
+#: Prefix of the journal key a run's heartbeat goes under.
+_HEARTBEAT_PREFIX = "__beat__:"
+#: How often a run writes its heartbeat.
+_HEARTBEAT_S = 5.0
+#: A run on another machine whose heartbeat stood still this long is
+#: dead. Watched, not computed from its timestamp: clocks differ.
+_HEARTBEAT_DEAD_S = 15.0
+#: Unless the timestamp is older than any clock difference explains.
+_HEARTBEAT_OLD_S = 120.0
+#: How often a waiting retry looks at the heartbeat.
+_HEARTBEAT_POLL_S = 0.5
 #: How long a process may take from claiming a dead run to recording
 #: itself as its owner.
 _TAKEOVER_LEASE_S = 30.0
@@ -232,20 +249,37 @@ def _process_start(pid: int) -> str | None:
 
 def _this_process() -> dict[str, Any]:
     pid = os.getpid()
-    return {"host": platform.node(), "pid": pid, "start": _process_start(pid)}
+    return {"host": _machine(), "pid": pid, "start": _process_start(pid)}
 
 
-def _still_running(record: Mapping[str, Any]) -> bool:
-    """Whether the run in ``record`` is going right now, as far as this
-    machine can tell."""
-    owner = record.get("owner")
-    if not isinstance(owner, Mapping) or owner.get("host") != platform.node():
-        return False
+def _machine() -> str:
+    """Names what a process id is unique in: the host, and on Linux the
+    boot and the pid namespace too (containers can share a hostname)."""
+    parts = [platform.node()]
+    if platform.system() == "Linux":
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+                parts.append(f.read().strip())
+            parts.append(os.readlink("/proc/self/ns/pid"))
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
+def _boot(machine: Any) -> str:
+    """The boot id in a :func:`_machine` name; empty when it has none."""
+    parts = str(machine).split("|")
+    return parts[1] if len(parts) == 3 else ""
+
+
+def _still_running(owner: Mapping[str, Any], ns: str) -> bool:
+    """Whether the process ``owner``, on this machine, is still going
+    and still has the run ``ns``."""
     pid = owner.get("pid")
     if not isinstance(pid, int) or pid <= 0:
         return False
     if pid == os.getpid():
-        return record.get("ns") in _live_runs
+        return ns in _live_runs
     started = _process_start(pid)
     if started is not None:
         return bool(started) and started == owner.get("start")
@@ -590,7 +624,7 @@ class JournaledRuntime:
         if (
             record is not None
             and (mode == "last" or not record.get("done"))
-            and not _still_running(record)
+            and not await self._is_live(scope, record)
             and await self._take_over(scope, record)
         ):
             run.ns = record["ns"]
@@ -600,6 +634,66 @@ class JournaledRuntime:
             # At once, so nobody else takes it over from here on.
             await self._write_record(run, done=False)
         return run
+
+    async def _is_live(self, scope: str, record: Mapping[str, Any]) -> bool:
+        """Whether the run in ``record`` is still going. For a run on
+        another machine this can take ``_HEARTBEAT_DEAD_S``."""
+        owner = record.get("owner")
+        if not isinstance(owner, Mapping):  # it ended, and said so
+            return False
+        ns = record["ns"]
+        if owner.get("host") == _machine():
+            return _still_running(owner, ns)
+
+        async def beat() -> tuple[Any, Any]:
+            entry = await self._store.get_step(scope, _HEARTBEAT_PREFIX + ns)
+            value = entry.value if entry is not None else None
+            if isinstance(value, dict):
+                return value.get("n"), value.get("at")
+            return None, record.get("at")
+
+        first, at = await beat()
+        still_for = time.time() - at if isinstance(at, (int, float)) else 0.0
+        if still_for > _HEARTBEAT_OLD_S:
+            return False
+        # A restarted container is on the same boot, so on the same
+        # clock: how long the heartbeat has stood still is known.
+        same_clock = _boot(owner.get("host")) == _boot(_machine()) != ""
+        known = min(max(still_for, 0.0), _HEARTBEAT_DEAD_S) if same_clock else 0.0
+        deadline = anyio.current_time() + _HEARTBEAT_DEAD_S - known
+        while anyio.current_time() < deadline:
+            await anyio.sleep(_HEARTBEAT_POLL_S)
+            if (await beat())[0] != first:
+                return True
+            now = await self._store.get_step(scope, self._record_key(record))
+            value = now.value if now is not None else None
+            if isinstance(value, dict) and value != record:
+                # It ended meanwhile, or another retry took it over. The
+                # request was sent while it ran, so it isn't a retry of
+                # a dead run.
+                return True
+        return False
+
+    async def _heartbeat(self, run: _OpenRun) -> None:
+        """Say every few seconds that ``run`` is going."""
+        n = 0
+        while True:
+            await anyio.sleep(_HEARTBEAT_S)
+            if not run.touched:
+                continue
+            n += 1
+            try:
+                await self._store.put_step(
+                    run.scope,
+                    _HEARTBEAT_PREFIX + run.ns,
+                    {"n": f"{run.takeovers}.{n}", "at": time.time()},
+                )
+            except Exception:  # noqa: BLE001 — the next one may get through
+                _log.debug("could not write a run's heartbeat", exc_info=True)
+
+    @staticmethod
+    def _record_key(record: Mapping[str, Any]) -> str:
+        return RUN_RECORD_PREFIX + str(record.get("id"))
 
     async def _take_over(self, scope: str, record: Mapping[str, Any]) -> bool:
         """Claim an ended run's namespace: of several processes retrying
@@ -617,20 +711,24 @@ class JournaledRuntime:
         )
         return claim.outcome in ("started", "resumed")
 
-    async def _write_record(self, run: _OpenRun, *, done: bool) -> None:
+    async def _write_record(self, run: _OpenRun, *, done: bool, ended: bool = False) -> None:
+        """Record ``run`` under its request. ``ended``: it stopped
+        without finishing, so a retry may continue it at once."""
         assert run.request_id is not None
         await self._store.put_step(
             run.scope,
             RUN_RECORD_PREFIX + run.request_id,
             {
+                "id": run.request_id,
                 "ns": run.ns,
                 "done": done,
                 "epoch": run.epoch,
                 "takeovers": run.takeovers,
-                "owner": _this_process(),
+                "owner": None if done or ended else _this_process(),
+                "at": time.time(),
             },
         )
-        if not done:
+        if not done and not ended:
             await self._store.put_step(
                 run.scope, LAST_REQUEST_KEY, {"id": run.request_id, "prompt": run.recorded_prompt}
             )
@@ -638,28 +736,54 @@ class JournaledRuntime:
     @asynccontextmanager
     async def _run(self, run: _OpenRun, session_id: str) -> AsyncIterator[JournaledSession]:
         token = _open_run_var.set(run)
-        clean = False
+        error: BaseException | None = None
         if run.request_id is not None:
             _live_runs.add(run.ns)
         try:
             async with self._enter(session_id) as sess:
-                yield sess
-            clean = True
+                if run.request_id is None:
+                    yield sess
+                else:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(self._heartbeat, run)
+                        try:
+                            yield sess
+                        except BaseException as exc:  # noqa: BLE001 — re-raised below
+                            # Outside the task group, so callers see the
+                            # run's own exception, not a group around it.
+                            error = exc
+                        tg.cancel_scope.cancel()
+        except BaseException as exc:  # noqa: BLE001 — re-raised below
+            if error is None:
+                error = exc
         finally:
             _open_run_var.reset(token)
             if run.request_id is not None:
                 _live_runs.discard(run.ns)
-            if clean and run.touched and run.parent is None:
-                with anyio.CancelScope(shield=True):
-                    if run.request_id is not None:
-                        record = await self._record(run.scope, run.request_id)
-                        # Unless another process's run of the same
-                        # request recorded itself since.
-                        if record is not None and record["ns"] == run.ns:
-                            await self._write_record(run, done=True)
-                    await self._store.put_step(
-                        run.scope, EPOCH_KEY, max(run.next_epoch, run.epoch + 1)
-                    )
+        if run.touched and run.parent is None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self._close_run(run, clean=error is None)
+                except Exception:
+                    if error is None:
+                        raise
+                    _log.warning("could not record how a run ended", exc_info=True)
+        if error is not None:
+            raise error
+
+    async def _close_run(self, run: _OpenRun, *, clean: bool) -> None:
+        """Record that ``run`` finished, or (not ``clean``) that it
+        stopped and can be continued."""
+        if run.request_id is not None:
+            record = await self._record(run.scope, run.request_id)
+            # Unless another process's run of the same request recorded
+            # itself since.
+            if record is not None and record["ns"] == run.ns:
+                await self._write_record(run, done=clean, ended=not clean)
+        if clean:
+            await self._store.put_step(
+                run.scope, EPOCH_KEY, max(run.next_epoch, run.epoch + 1)
+            )
 
     @asynccontextmanager
     async def _enter(self, session_id: str) -> AsyncIterator[JournaledSession]:

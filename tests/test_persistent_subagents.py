@@ -339,7 +339,7 @@ async def test_send_message_runs_each_user_in_their_own_session() -> None:
         async with set_run_context(ctx):
             out = await tool.fn(to=handle.worker_id, content="hello")
         assert not out.startswith("Error:"), out
-    assert seen == [
+    assert [(user, str(sid).rsplit("__s", 1)[0]) for user, sid in seen] == [
         ("alice", handle.session_for("alice")),
         ("bob", handle.session_for("bob")),
     ]

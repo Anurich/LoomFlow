@@ -8,6 +8,7 @@ pool so we don't need a live database. Live integration is gated on
 
 from __future__ import annotations
 
+import contextlib
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -63,6 +64,9 @@ class _FakeConn:
     async def execute(self, sql: str, *args: Any) -> str:
         self._store.executed.append((sql, args))
         return "OK"
+
+    def transaction(self, **_: Any) -> Any:
+        return contextlib.nullcontext()
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         self._store.queried.append((sql, args))
