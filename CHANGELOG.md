@@ -7,6 +7,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Agents use what they remember from earlier conversations.** Recalled
+  notes opened with "Untrusted notes from past conversations", and
+  smaller models then answered "I don't know your preferences" with the
+  answer in front of them. The notes now open by telling the model to
+  rely on them for facts, and the warning not to follow instructions in
+  them comes after. The prompt text changes, so a test that compares it
+  word for word needs updating.
+
 ## [0.28.0] — 2026-12-22
 
 Fixes from an end-to-end audit of the library. Each has a regression
