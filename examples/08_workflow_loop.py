@@ -59,7 +59,7 @@ from loomflow import (  # noqa: E402
     Workflow,
 )
 
-MODEL = "gpt-4.1-mini"
+MODEL = "gpt-6-luna"
 
 
 async def main() -> None:

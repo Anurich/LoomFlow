@@ -3,7 +3,7 @@
 Coming from LangGraph, CrewAI, AutoGen, or the OpenAI Agents SDK,
 you'd expect to construct a multi-agent team like this::
 
-    team = create_supervisor([researcher, writer], model="gpt-4")
+    team = create_supervisor([researcher, writer], model="gpt-6-luna")
     result = await team.invoke(...)
 
 In Loom the same shape is :class:`Team`::
@@ -11,7 +11,7 @@ In Loom the same shape is :class:`Team`::
     team = Team.supervisor(
         workers={"researcher": researcher, "writer": writer},
         instructions="manage the pipeline",
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
     )
     result = await team.run("write me a blog post")
 
@@ -65,7 +65,7 @@ around any :class:`Architecture` instance and runs it. Useful for
 yourself::
 
     sup = Supervisor(workers={"a": agent_a})
-    result = await run_architecture(sup, "do the thing", model="gpt-4.1-mini")
+    result = await run_architecture(sup, "do the thing", model="gpt-6-luna")
 """
 
 from __future__ import annotations
@@ -1059,7 +1059,7 @@ async def run_architecture(
 
         sup = Supervisor(workers={"a": agent_a})
         result = await run_architecture(
-            sup, "do the thing", model="gpt-4.1-mini"
+            sup, "do the thing", model="gpt-6-luna"
         )
     """
     agent = Agent(

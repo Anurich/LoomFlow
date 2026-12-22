@@ -54,7 +54,7 @@ if not os.environ.get("OPENAI_API_KEY"):
 
 from loomflow import Agent, InMemoryAuditLog, InMemoryMemory, Workflow  # noqa: E402
 
-MODEL = "gpt-4.1-mini"
+MODEL = "gpt-6-luna"
 
 
 async def main() -> None:

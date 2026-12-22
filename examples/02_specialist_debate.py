@@ -295,7 +295,7 @@ def build_specialist(domain: Domain, retriever) -> Agent:
             f"call search_{domain.key}_docs to ground any factual "
             "claim you make. Be concise; one paragraph at most."
         ),
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         tools=[retriever],
     )
 
@@ -326,13 +326,13 @@ async def main() -> None:
             "or strayed outside their domain. Quote source filenames "
             "where the specialists provided them. Be concise."
         ),
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
     )
 
     team = Team.debate(
         debaters=specialists,
         judge=judge,
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         rounds=1,
         convergence_check=False,
     )

@@ -211,11 +211,11 @@ class SqliteMemory:
     Construct directly from a path::
 
         memory = SqliteMemory("./bot.db")
-        agent = Agent("...", model="gpt-4.1-mini", memory=memory)
+        agent = Agent("...", model="gpt-6-luna", memory=memory)
 
     Or via the resolver::
 
-        agent = Agent("...", model="gpt-4.1-mini", memory="sqlite:./bot.db")
+        agent = Agent("...", model="gpt-6-luna", memory="sqlite:./bot.db")
 
     Pass ``path=":memory:"`` for an ephemeral in-process database
     (lost on close — useful for tests).

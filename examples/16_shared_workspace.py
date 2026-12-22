@@ -34,7 +34,7 @@ What the framework does for you:
 A note on real-world LLM behaviour you'll see in the output:
 
   Even with strict "ONE note then stop" prompts, smaller models
-  (gpt-4.1-mini included) occasionally write multiple notes in a
+  occasionally write multiple notes in a
   single turn — emitting parallel tool calls covering several
   angles. The workspace handles this gracefully: notes are
   attributed per-author, the index stays consistent, and the
@@ -48,7 +48,7 @@ Run with::
     # .env should contain OPENAI_API_KEY=sk-...
     python examples/16_shared_workspace.py
 
-Uses ``gpt-4.1-mini`` so the demo is cheap (~$0.02 per run).
+Uses ``gpt-6-luna`` so the demo is cheap (~$0.02 per run).
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ async def run_specialist(
     teammates = list(SPECIALISTS.keys())
     agent = Agent(
         instructions,
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         # One kwarg, three semantics: the shared notebook + this
         # agent's author identity + the team they're collaborating
         # with. ``ws.member(...)`` collapses what used to be three
@@ -234,7 +234,7 @@ async def main() -> None:
     print("─" * 60)
     synthesizer = Agent(
         SYNTHESIZER_INSTRUCTIONS,
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         workspace=workspace.member(
             "synthesizer", teammates=list(SPECIALISTS.keys())
         ),

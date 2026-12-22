@@ -135,7 +135,7 @@ async def main() -> None:
         agent = Agent(
             "Answer questions from the Neo4j graph. Write Cypher against the schema "
             "in the query tool's description; if a query fails, fix it and retry.",
-            model=os.environ.get("LOOM_MODEL", "gpt-4o-mini"),
+            model=os.environ.get("LOOM_MODEL", "gpt-6-luna"),
             tools=await graph.tools(),
         )
         result = await agent.run("In which city does the company Alice works at operate?")

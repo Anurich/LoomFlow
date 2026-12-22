@@ -24,7 +24,7 @@ Usage::
 
     agent = Agent(
         "You are a research agent.",
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         tools=[
             read_tool(workdir="/tmp/agent_work"),
             write_tool(workdir="/tmp/agent_work"),

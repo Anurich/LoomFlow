@@ -103,7 +103,7 @@ async def main() -> None:
             "they have told you earlier in this conversation when "
             "relevant. Keep replies short — one or two sentences."
         ),
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
         memory=memory,
         tools=[whoami],
     )
