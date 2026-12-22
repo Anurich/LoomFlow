@@ -347,7 +347,7 @@ class Agent:
             workspace and the living plan are appended to it when those
             features are on.
         :param model: Which LLM to call. A name string resolved by prefix
-            (``"gpt-6-luna"``, ``"claude-opus-4-7"``, ``"deepseek-chat"``,
+            (``"gpt-6-luna"``, ``"claude-opus-4-7"``, ``"deepseek-flash"``,
             ``"mistral-large"``, ``"litellm/<any>"``, or ``"echo"`` for a
             zero-key fake), a ``Model`` instance, or a dict
             ``{"name": ..., "effort": ..., "strict_effort": ...}``.

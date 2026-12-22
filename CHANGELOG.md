@@ -28,6 +28,27 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   ($4 in, $20 out; it is $5 and $30). `gpt-6.3-astra`, `gpt-6.2-astra`,
   `gpt-6.2-sol` and `gpt-6.1-terra` had no price and counted as free, so
   a budget couldn't stop them.
+- **Costs when a model runs through a cloud.** Claude and GPT through
+  Amazon Bedrock, Claude and Gemini through Google Vertex AI, GPT
+  through Azure, and `gemini/...` or `mistral/...` names counted as $0,
+  so a budget couldn't stop them. They now cost what the vendor
+  charges, plus Bedrock's 10% on regional endpoints (20% in GovCloud).
+  Vertex AI and Azure regional surcharges don't show in the model name;
+  pass `cost_per_mtoken=` for those.
+- **Prices for Gemini, Mistral and Cohere.** Current Gemini models,
+  Mistral 5, Ministral and Command A had no price; Mistral Large,
+  Medium and Small, Command R and Command R+ 08-2024 had old ones.
+  Gemini 3.8 and 3.6 Flash use the price that starts on 1 January 2027,
+  twice today's, so budgets stay safe.
+- **Cache writes for Claude behind a gateway** (Bedrock, Vertex AI,
+  OpenRouter) cost 1.25x the input price, not 1x.
+- **OpenAI's limited-access models** (`gpt-6.2-cyber`, `gpt-6-cyber`,
+  `gpt-6-rosalind` and similar) have a price.
+
+### Added
+
+- `scripts/check_prices.py` compares LoomFlow's prices with the official
+  pages of Anthropic, OpenAI, DeepSeek, Google and Mistral.
 
 ### Changed
 

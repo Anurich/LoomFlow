@@ -28,7 +28,7 @@ from ..core._loop_clients import LoopClients, loop_bound_http
 from ..core.ids import new_id
 from ..core.types import Message, ModelChunk, Role, ToolCall, ToolDef, Usage
 from ._names import canonical_model_name
-from ._pricing import estimate_cost, openai_bills_cache_writes
+from ._pricing import bills_cache_writes, estimate_cost
 from ._timeout import deadline_from, iter_with_deadline, timeout_error
 from ._toolargs import parse_tool_args
 
@@ -247,7 +247,7 @@ class OpenAIModel:
         # Written tokens are their own bucket only where the model bills
         # them at a different rate; elsewhere they're ordinary input.
         cache_write = 0
-        if openai_bills_cache_writes(self.name):
+        if bills_cache_writes(self.name):
             cache_write = getattr(details, "cache_write_tokens", 0) or 0
         in_tok = max(0, total_in - cache_read - cache_write)
         return Usage(
