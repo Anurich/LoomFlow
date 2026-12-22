@@ -6,10 +6,10 @@ provider APIs to OpenAI's chat-completion shape, including:
 * Anthropic (``claude-*``) — though :class:`AnthropicModel` is a
   faster direct path
 * OpenAI (``gpt-*``) — same; :class:`OpenAIModel` is the direct path
-* Cohere (``command-r``, ``command-r-plus``)
+* Cohere (``command-a-03-2025``, ``command-r-plus-08-2024``)
 * Mistral (``mistral-large``, ``mistral-small``, ...)
-* AWS Bedrock (``bedrock/anthropic.claude-3-...``)
-* Google Vertex AI (``vertex_ai/gemini-pro``)
+* AWS Bedrock (``bedrock/global.anthropic.claude-...``)
+* Google Vertex AI (``vertex_ai/gemini-4-neon``)
 * Together AI (``together_ai/...``)
 * Groq, Replicate, Ollama, …
 
@@ -42,6 +42,27 @@ from typing import Any
 
 from .openai import OpenAIModel
 
+# Families LiteLLM can't place by name alone, and its provider for each.
+_FAMILY_PROVIDERS = {
+    "mistral-": "mistral",
+    "ministral-": "mistral",
+    "command-": "cohere_chat",
+}
+# Mistral's API has no undated name for these, only ``-latest``.
+_MISTRAL_SHORT_NAMES = ("mistral-large", "mistral-medium", "mistral-small")
+
+
+def _routed_name(model: str) -> str:
+    """The name LiteLLM needs for a bare Mistral or Cohere one:
+    ``mistral-large`` → ``mistral/mistral-large-latest``. It rejects most
+    of them without a provider. Other names come back unchanged."""
+    for family, provider in _FAMILY_PROVIDERS.items():
+        if model.startswith(family):
+            if model in _MISTRAL_SHORT_NAMES:
+                model += "-latest"
+            return f"{provider}/{model}"
+    return model
+
 
 class _LiteLLMCompletions:
     """OpenAI-shaped ``completions`` surface backed by ``litellm.acompletion``."""
@@ -53,6 +74,8 @@ class _LiteLLMCompletions:
         from litellm import acompletion  # type: ignore[import-not-found, import-untyped]
 
         merged = {**self._defaults, **kwargs}
+        if "custom_llm_provider" not in merged:
+            merged["model"] = _routed_name(merged["model"])
         return await acompletion(**merged)
 
 
@@ -183,9 +206,9 @@ def _candidate_env_vars(model_spec: str) -> list[str]:
     at first hit. Conservative: when in doubt we just return
     ``[]`` and let LiteLLM's own resolution kick in."""
     spec_lower = model_spec.lower()
-    if spec_lower.startswith("mistral-"):
+    if spec_lower.startswith(("mistral-", "ministral-", "mistral/")):
         return ["MISTRAL_API_KEY"]
-    if spec_lower.startswith("command-"):
+    if spec_lower.startswith(("command-", "cohere/", "cohere_chat/")):
         return ["COHERE_API_KEY"]
     if spec_lower.startswith("bedrock/"):
         # Only a Bedrock API key works as ``api_key`` (LiteLLM sends it

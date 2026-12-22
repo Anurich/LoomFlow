@@ -44,6 +44,23 @@ pytestmark = pytest.mark.anyio
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("model", "window"),
+    [
+        ("gemini/gemini-3.8-flash", 1_000_000),
+        ("vertex_ai/gemini-4-neon", 1_000_000),
+        ("mistral-large", 1_000_000),
+        ("mistral/mistral-large-2512", 256_000),
+        ("mistral-small-latest", 256_000),
+        ("command-a-03-2025", 256_000),
+        ("command-r-plus-08-2024", 128_000),
+        ("bedrock/global.anthropic.claude-opus-5-6", 1_000_000),
+    ],
+)
+def test_context_window_known_behind_litellm(model: str, window: int) -> None:
+    assert context_window_for(model) == window
+
+
 def test_context_window_known_claude() -> None:
     assert context_window_for("claude-opus-4-7") >= 200_000
     assert context_window_for("claude-haiku-4-5-20251001") >= 200_000

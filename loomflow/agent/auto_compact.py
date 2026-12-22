@@ -116,9 +116,25 @@ _KNOWN_CONTEXT_WINDOWS: dict[str, int] = {
     "deepseek-flash": 1_000_000,
     "deepseek-v4": 1_000_000,
     "deepseek": 128_000,
-    # Gemini
+    # Gemini (ai.google.dev model pages): every text model has 1M.
     "gemini-1.5": 1_000_000,
     "gemini-2": 1_000_000,
+    "gemini-3": 1_000_000,
+    "gemini-4": 1_000_000,
+    "gemini-helium": 1_000_000,
+    # Mistral (docs.mistral.ai): Large 4 and Mistral 5 = 1M, the rest 256k.
+    "mistral-large-2512": 256_000,
+    "mistral-large": 1_000_000,
+    "mistral-5": 1_000_000,
+    "mistral-medium": 256_000,
+    "mistral-small": 256_000,
+    "ministral": 256_000,
+    # Cohere (docs.cohere.com/docs/models).
+    "command-a-03-2025": 256_000,
+    "command-a-reasoning": 256_000,
+    "command-a-plus": 128_000,
+    "command-a-vision": 128_000,
+    "command-r": 128_000,
 }
 
 # Fallback for any model not in the table. 8k is the lowest-common-

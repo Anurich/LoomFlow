@@ -8,8 +8,8 @@ cap is unenforceable.
 
 Snapshots, not facts. Provider pricing changes; the table below
 captures the official list prices as of **December 2026**
-(platform.claude.com pricing, developers.openai.com pricing,
-api-docs.deepseek.com pricing). Two ways to keep up:
+(the providers' own pricing pages; ``scripts/check_prices.py``
+compares the table with them). Two ways to keep up:
 
 * Override at the call site — adapters accept a ``cost_per_mtoken=``
   constructor kwarg (an ``(input_rate, output_rate)`` tuple in USD
@@ -35,6 +35,7 @@ bound (off-peak is half).
 
 from __future__ import annotations
 
+import re
 import warnings
 from typing import TypeVar
 
@@ -58,6 +59,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gpt-6.1-sol":      (2.00,   10.00, 0.10),
     "gpt-6-sol":        (2.00,   10.00, 0.20),
     "gpt-6-luna":       (0.10,    0.50, 0.01),
+    "gpt-5.6":          (5.00,   30.00, 0.50),  # alias of gpt-5.6-sol
     "gpt-5.6-sol":      (5.00,   30.00, 0.50),
     "gpt-5.6-terra":    (2.00,   12.00, 0.20),
     "gpt-5.6-luna":     (0.20,    1.20, 0.02),
@@ -67,6 +69,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gpt-5.4-mini":     (0.75,    4.50, 0.075),
     "gpt-5.4-nano":     (0.20,    1.25, 0.02),
     "gpt-5.4-pro":      (30.00, 180.00, 30.00),
+    "gpt-5.3":          (1.75,   14.00, 0.175),
     "gpt-5.3-codex":    (1.75,   14.00, 0.175),
     "gpt-5.2":          (1.75,   14.00, 0.175),
     "gpt-5.2-pro":      (21.00, 168.00, 21.00),
@@ -77,6 +80,14 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gpt-5-mini":       (0.25,    2.00, 0.025),
     "gpt-5-nano":       (0.05,    0.40, 0.005),
     "chat-latest":      (5.00,   30.00, 0.50),
+    # Limited-access models. The law and healthcare variants cost the
+    # same as their base model and match it by prefix.
+    "gpt-6.2-cyber":    (40.00, 200.00, 2.00),
+    "gpt-6-cyber":      (20.00, 100.00, 2.00),
+    "gpt-5.6-cyber":    (12.50,  75.00, 1.25),
+    "gpt-5.5-cyber":    (12.50,  75.00, 1.25),
+    "gpt-6-rosalind":   (10.00,  50.00, 1.00),
+    "gpt-rosalind":     (5.00,   25.00, 0.50),
     "gpt-4.1":          (2.00,    8.00, 0.50),
     "gpt-4.1-mini":     (0.40,    1.60, 0.10),
     "gpt-4.1-nano":     (0.10,    0.40, 0.025),
@@ -108,6 +119,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "claude-mythos-5":   (10.00, 50.00),
     "claude-fable":      (10.00, 50.00),
     "claude-mythos":     (10.00, 50.00),
+    "claude-mythos-preview": (25.00, 125.00),
     "claude-opus-5-6":  (4.00,  20.00, 0.20),
     "claude-opus-5-5":  (4.00,  20.00, 0.20),
     "claude-opus-5":    (5.00,  25.00),
@@ -151,15 +163,52 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "deepseek-chat":     (0.28,   0.42),
     "deepseek-reasoner": (0.28,   0.42),
 
-    # ----- LiteLLM-routed common providers --------------------------------
-    "mistral-large":    (3.00,   9.00),
-    "mistral-medium":   (2.70,   8.10),
-    "mistral-small":    (1.00,   3.00),
-    "command-r-plus":   (3.00,  15.00),
-    "command-r":        (0.15,   0.60),
-    "gemini-1.5-pro":   (1.25,   5.00),
-    "gemini-1.5-flash": (0.075,  0.30),
-    "gemini-2.0-flash": (0.10,   0.40),
+    # ----- Gemini ---------------------------------------------------------
+    # Text, image and video input; a few models charge more for audio.
+    # 3.8 / 3.6 Flash are at their price from 1 January 2027 (half until
+    # then), an upper bound. The Gemini API serves and bills the retired
+    # 2.5 Pro, 3.7 Flash, 3.5 Flash and 2.5 Flash as their replacements;
+    # where Vertex AI still charges the old price, the higher one is here.
+    "gemini-4-carbon":   (4.00,  20.00, 0.20),
+    "gemini-4-neon":     (3.00,  15.00, 0.15),
+    "gemini-4-hydrogen": (1.50,   7.50, 0.075),
+    "gemini-helium":     (1.50,   7.50, 0.075),
+    "gemini-3.8-flash":  (1.50,   7.50, 0.15),
+    "gemini-3.7-flash":  (1.50,   7.50, 0.15),
+    "gemini-3.6-flash":  (1.50,   7.50, 0.15),
+    "gemini-3.5-flash":  (1.50,   9.00, 0.15),
+    "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
+    "gemini-3.1-flash-lite": (0.25, 1.50, 0.025),
+    "gemini-3.1-pro-preview": (2.00, 12.00, 0.20),
+    "gemini-3-flash-preview": (0.50, 3.00, 0.05),
+    "gemini-2.5-pro":    (1.50,  10.00, 0.15),
+    "gemini-2.5-flash":  (0.30,   2.50, 0.03),
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.01),
+    "gemini-2.0-flash":  (0.10,   0.40),
+    "gemini-1.5-pro":    (1.25,   5.00),
+    "gemini-1.5-flash":  (0.075,  0.30),
+
+    # ----- Mistral --------------------------------------------------------
+    # Cached input is 0.1x unless listed.
+    "mistral-large":     (0.70,   2.10, 0.07),
+    "mistral-medium":    (1.50,   7.50),
+    "mistral-small":     (0.15,   0.60),
+    "mistral-5-flash":   (0.21,   0.60, 0.025),
+    "mistral-5-0-flash": (0.21,   0.60, 0.025),
+    "mistral-5-nano":    (0.105,  0.30, 0.0125),
+    "mistral-5-0-nano":  (0.105,  0.30, 0.0125),
+    "ministral-14b":     (0.20,   0.20),
+    "ministral-8b":      (0.15,   0.15),
+    "ministral-3b":      (0.10,   0.10),
+
+    # ----- Cohere ---------------------------------------------------------
+    # The bare names are aliases of the older 2024 releases.
+    "command-a-03-2025": (2.50,  10.00),
+    "command-r-plus-08-2024": (2.50, 10.00),
+    "command-r-plus":    (3.00,  15.00),
+    "command-r-08-2024": (0.15,   0.60),
+    "command-r":         (0.50,   1.50),
+    "command-r7b":       (0.0375, 0.15),
 }
 
 # Long-context tiers: ``model prefix -> (prompt token threshold,
@@ -176,6 +225,7 @@ LONG_CONTEXT_PER_MTOKEN: dict[str, tuple[int, tuple[float, float, float]]] = {
     "gpt-6.1-sol":      (272_000, (4.00, 15.00, 0.20)),
     "gpt-6-sol":        (272_000, (4.00, 15.00, 0.40)),
     "gpt-6-luna":       (272_000, (0.20, 0.75, 0.02)),
+    "gpt-5.6":          (272_000, (10.00, 45.00, 1.00)),
     "gpt-5.6-sol":      (272_000, (10.00, 45.00, 1.00)),
     "gpt-5.6-terra":    (272_000, (4.00, 18.00, 0.40)),
     "gpt-5.6-luna":     (272_000, (0.40, 1.80, 0.04)),
@@ -183,10 +233,15 @@ LONG_CONTEXT_PER_MTOKEN: dict[str, tuple[int, tuple[float, float, float]]] = {
     "gpt-5.5-pro":      (272_000, (60.00, 270.00, 60.00)),
     "gpt-5.4":          (272_000, (5.00, 22.50, 0.50)),
     "gpt-5.4-pro":      (272_000, (60.00, 270.00, 60.00)),
+    "gpt-6.2-cyber":    (272_000, (80.00, 300.00, 4.00)),
+    "gpt-6-cyber":      (272_000, (40.00, 150.00, 4.00)),
+    "gpt-6-rosalind":   (272_000, (20.00, 75.00, 2.00)),
+    "gemini-3.1-pro-preview": (200_000, (4.00, 18.00, 0.40)),
+    "gemini-2.5-pro":   (200_000, (2.50, 15.00, 0.25)),
 }
 
-# The mini / nano variants of a long-context family have no tier.
-_NO_LONG_CONTEXT = ("gpt-5.4-mini", "gpt-5.4-nano")
+# Models of a long-context family that have no tier themselves.
+_NO_LONG_CONTEXT = ("gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5-cyber", "gpt-5.6-cyber")
 
 
 # Track models we've already warned about so the log isn't flooded.
@@ -198,7 +253,7 @@ _WARNED_UNKNOWN: set[str] = set()
 # ---------------------------------------------------------------------------
 #
 # Cache-read: cached prompt tokens cost this fraction of the base input
-# rate. OpenAI gives 50%; Anthropic and Gemini give 90%.
+# rate. OpenAI gives 50%; Anthropic, Gemini and Mistral give 90%.
 #
 # Cache-write: writing tokens to the cache costs this multiple of the
 # base input rate. OpenAI charges for writes only from GPT-5.6 on (see
@@ -210,6 +265,7 @@ _CACHE_READ_MULTIPLIER: dict[str, float] = {
     "anthropic": 0.1,
     "gemini": 0.1,
     "deepseek": 0.1,  # official context-caching hit rate
+    "mistral": 0.1,
     "litellm": 0.5,   # routed; conservative
 }
 
@@ -218,6 +274,7 @@ _CACHE_WRITE_MULTIPLIER: dict[str, dict[str, float]] = {
     "anthropic": {"5m": 1.25, "1h": 2.0},
     "gemini": {"5m": 0.0, "1h": 0.0},     # cache storage billed separately
     "deepseek": {"5m": 0.0, "1h": 0.0},   # writes bill as normal input
+    "mistral": {"5m": 0.0, "1h": 0.0},
     "litellm": {"5m": 1.25, "1h": 2.0},   # assume Anthropic-style
 }
 
@@ -240,10 +297,14 @@ _CACHE_WRITE_OVERRIDE: dict[str, float] = {
 }
 
 
-def openai_bills_cache_writes(model: str) -> bool:
-    """Does this OpenAI model bill cache writes at their own rate?
-    Where it doesn't, written tokens are ordinary input tokens."""
-    return _prefix_lookup(_CACHE_WRITE_OVERRIDE, _canonical_model(model)) is not None
+def bills_cache_writes(model: str) -> bool:
+    """Does this model bill cache writes at their own rate (GPT-5.6 on,
+    and Claude behind a gateway)? Where it doesn't, written tokens are
+    ordinary input tokens."""
+    return (
+        _provider_for(model) == "anthropic"
+        or _prefix_lookup(_CACHE_WRITE_OVERRIDE, _canonical_model(model)) is not None
+    )
 
 
 def _cache_read_multiplier(model: str, provider: str) -> float:
@@ -258,11 +319,65 @@ def _cache_read_multiplier(model: str, provider: str) -> float:
     return _CACHE_READ_MULTIPLIER.get(provider, 0.5)
 
 
+# Bedrock ids: ``[bedrock/[region or arn/]][scope.]vendor.model``, e.g.
+# ``bedrock/us.anthropic.claude-opus-5-6``.
+_BEDROCK_ID = re.compile(
+    r"^(?:bedrock/(?:.*/)?)?(?:(?P<scope>[a-z-]+)\.)?(?:anthropic|openai)\."
+    r"(?P<model>(?:claude|gpt)-.+)$",
+    re.IGNORECASE,
+)
+
+# Other routes that charge the vendor's own prices, with the models they
+# do so for. Hosts that set their own (Groq, Together AI, ...) are left
+# out: a wrong price is worse than the unknown-model warning.
+_CLOUD_ROUTES: dict[str, tuple[str, ...]] = {
+    "azure/": ("gpt-", "o1", "o3", "o4"),
+    "azure_ai/": ("claude-", "gpt-"),
+    "vertex_ai/": ("claude-", "gemini-"),
+    "gemini/": ("gemini-",),
+    "mistral/": ("mistral-", "ministral-"),
+    "cohere/": ("command-",),
+    "cohere_chat/": ("command-",),
+}
+
+# Claude models from before Bedrock's regional surcharge (Claude 4.5 on).
+_NO_REGIONAL_SURCHARGE = (
+    "claude-3",
+    "claude-opus-4-0",
+    "claude-opus-4-1",
+    "claude-opus-4-2025",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-2025",
+)
+
+
 def _canonical_model(model: str) -> str:
-    """The pricing-table name for a gateway id (see
+    """The pricing-table name for a gateway or cloud id (see
     :func:`~loomflow.model._names.canonical_model_name`); a ``:variant``
     suffix is kept, since a variant may be priced differently."""
+    bedrock = _BEDROCK_ID.match(model)
+    if bedrock is not None:
+        return bedrock["model"].lower()
+    for route, families in _CLOUD_ROUTES.items():
+        rest = model[len(route) :].lower()
+        if model.startswith(route) and rest.startswith(families):
+            # Vertex pins versions with ``@``: ``claude-opus-4@20250514``.
+            return rest.replace("@", "-")
     return canonical_model_name(model, strip_variant=False)
+
+
+def _regional_multiplier(model: str) -> float:
+    """What Bedrock adds to the vendor's price: nothing on ``global.``
+    endpoints, 10% on regional ones, 20% in GovCloud. Vertex AI's
+    regional surcharge can't be seen in the model name."""
+    bedrock = _BEDROCK_ID.match(model)
+    if (
+        bedrock is None
+        or (bedrock["scope"] or "").lower() == "global"
+        or bedrock["model"].lower().startswith(_NO_REGIONAL_SURCHARGE)
+    ):
+        return 1.0
+    return 1.2 if "us-gov" in model.lower() else 1.1
 
 
 def _provider_for(model: str) -> str:
@@ -281,6 +396,8 @@ def _provider_for(model: str) -> str:
         return "gemini"
     if model.startswith("deepseek"):
         return "deepseek"
+    if model.startswith(("mistral-", "ministral-")):
+        return "mistral"
     return "openai"  # safe default for the longest-prefix fallback path
 
 
@@ -336,7 +453,9 @@ def estimate_cost(
         return 0.0
     if override is None and model.endswith(":free"):
         return 0.0
+    multiplier = 1.0
     if override is None:
+        multiplier = _regional_multiplier(model)
         model = _canonical_model(model)
     pricing = override
     if pricing is None:
@@ -389,7 +508,7 @@ def estimate_cost(
         + cache_write_tokens * (in_rate * write_mult)
         + output_tokens * out_rate
     )
-    return total / 1_000_000.0
+    return total * multiplier / 1_000_000.0
 
 
 def _prefix_lookup(table: dict[str, _T], model: str) -> _T | None:

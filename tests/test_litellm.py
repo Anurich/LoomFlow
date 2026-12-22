@@ -224,3 +224,43 @@ def test_unknown_model_string_raises_config_error_not_value_error() -> None:
     assert "claude-" in msg
     assert "gpt-" in msg
     assert "litellm/" in msg
+
+
+# ---------------------------------------------------------------------------
+# Bare Mistral and Cohere names
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spec", "extra", "sent"),
+    [
+        ("mistral-large", {}, "mistral/mistral-large-latest"),
+        ("mistral-small-latest", {}, "mistral/mistral-small-latest"),
+        ("mistral-5-flash", {}, "mistral/mistral-5-flash"),
+        ("ministral-8b-latest", {}, "mistral/ministral-8b-latest"),
+        ("command-r-plus", {}, "cohere_chat/command-r-plus"),
+        ("mistral/mistral-large-latest", {}, "mistral/mistral-large-latest"),
+        ("gemini/gemini-3.8-flash", {}, "gemini/gemini-3.8-flash"),
+        # The caller already named the provider.
+        ("mistral-large", {"custom_llm_provider": "azure_ai"}, "mistral-large"),
+    ],
+)
+async def test_litellm_gets_a_name_it_can_route(
+    monkeypatch: pytest.MonkeyPatch, spec: str, extra: dict[str, Any], sent: str
+) -> None:
+    """LiteLLM answers "LLM Provider NOT provided" to a bare
+    ``mistral-large``, so the documented ``model="mistral-large"`` failed."""
+    import sys
+
+    got: list[str] = []
+
+    async def acompletion(**kwargs: Any) -> Any:
+        got.append(kwargs["model"])
+        message = NS(content="hi", tool_calls=None)
+        return NS(choices=[NS(message=message, finish_reason="stop")], usage=None)
+
+    monkeypatch.setitem(sys.modules, "litellm", NS(acompletion=acompletion))
+    model = LiteLLMModel(spec, api_key="k", **extra)
+    await model.complete([Message(role=Role.USER, content="hi")])
+    assert got == [sent]
+    assert model.name == spec
