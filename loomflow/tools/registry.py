@@ -141,6 +141,13 @@ class Tool:
     # ``None`` uses the agent's default, ``float("inf")`` means no cap.
     timeout: float | None = None
 
+    async def for_call(self) -> Tool:
+        """The tool a call made in the current run executes: this one,
+        unless a subclass keeps one per run (a skill's
+        ``build_tools(ctx)`` tools). Hosts that run :attr:`fn`
+        themselves, as the sandboxes do, ask this first."""
+        return self
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Call the wrapped function directly, exactly as written (no
         coercion, validation, thread hop or timeout) — so a
@@ -171,6 +178,20 @@ class Tool:
         an awaitable has it awaited. A cancelled or timed-out sync
         call returns at once; its thread finishes in the background.
         """
+        kwargs = self.prepare_args(args)
+        if _is_async_callable(self.fn):
+            return await self.fn(**kwargs)
+        result = await anyio.to_thread.run_sync(
+            lambda: self.fn(**kwargs), abandon_on_cancel=True
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    def prepare_args(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """The model's ``args`` as :attr:`fn` takes them: coerced and
+        validated to the declared types. Raises
+        :class:`ToolArgumentError` naming what doesn't fit."""
         kwargs = dict(args)
         required = set(self.input_schema.get("required", ()))
         problems: list[str] = []
@@ -232,14 +253,7 @@ class Tool:
                 + "; ".join(problems)
                 + ". The tool was not run; fix the arguments and call it again."
             )
-        if _is_async_callable(self.fn):
-            return await self.fn(**kwargs)
-        result = await anyio.to_thread.run_sync(
-            lambda: self.fn(**kwargs), abandon_on_cancel=True
-        )
-        if inspect.isawaitable(result):
-            result = await result
-        return result
+        return kwargs
 
 
 def _is_async_callable(fn: Any) -> bool:

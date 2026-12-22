@@ -27,15 +27,16 @@ from ...core.types import (
     Role,
 )
 from ..extraction import _tracking as _extractions
-from ..extraction.consolidator import Consolidator
-from ..facts.base import FactStore, count_facts, delete_blocks, delete_facts
+from ..extraction.consolidator import Consolidator, HeldFacts
+from ..facts.base import FactStore, as_utc, count_facts, delete_blocks, delete_facts
 from ..facts.inmemory import InMemoryFactStore
-from ..hybrid import hybrid_rank_episodes
+from ..hybrid import hybrid_rank_episodes, rank_episodes_by_words
 from ._bounds import (
     DEFAULT_MAX_BLOCK_CHARS,
     EpisodeIndex,
     resolve_max_block_chars,
     trim_block,
+    utc_range,
     validate_limit,
 )
 
@@ -101,6 +102,11 @@ class InMemoryMemory:
             fact_store if fact_store is not None else InMemoryFactStore()
         )
         self._consolidated_ids: set[str] = set()
+        # One ``consolidate`` at a time, or both would extract the same
+        # episodes; and ``forget`` never runs between its check that an
+        # episode still exists and the write of that episode's facts.
+        self._consolidating = anyio.Lock()
+        self._writing_facts = anyio.Lock()
         # Use anyio.Lock so reads/writes coordinate cleanly under
         # structured concurrency.
         self._lock = anyio.Lock()
@@ -177,6 +183,7 @@ class InMemoryMemory:
         # ``kind`` and the absent semantic store are pre-existing
         # caveats; both modes still go through recency-fallback.
         validate_limit(limit)
+        time_range = utc_range(time_range)
         return await self._recall_recent(query, limit, time_range, user_id)
 
     async def recall_scored(
@@ -207,6 +214,7 @@ class InMemoryMemory:
         most-recent episodes when no lexical signal is present.
         """
         validate_limit(limit)
+        time_range = utc_range(time_range)
         # Reuse the existing partitioning + warning + time-range
         # logic by sharing a single private candidate-pool helper.
         candidates = await self._candidate_episodes(
@@ -302,12 +310,16 @@ class InMemoryMemory:
         if time_range is not None:
             lo, hi = time_range
             episodes = [e for e in episodes if lo <= e.occurred_at <= hi]
-        # Crude relevance: substring match wins; otherwise recency.
+        # Crude relevance: substring match wins; then shared words;
+        # otherwise recency.
         q = query.lower().strip()
         if q:
             matched = [e for e in episodes if q in e.input.lower() or q in e.output.lower()]
-            if matched:
-                episodes = matched
+            if not matched:
+                # A question rarely repeats the episode's wording:
+                # shared words first, then the most recent.
+                return rank_episodes_by_words(query, episodes, limit)
+            episodes = matched
         episodes.sort(key=lambda e: e.occurred_at, reverse=True)
         return episodes[:limit]
 
@@ -409,11 +421,22 @@ class InMemoryMemory:
         session_id: str | None = None,
         before: datetime | None = None,
     ) -> int:
+        if before is not None:
+            before = as_utc(before)
         # A background extraction of an erased episode would write
         # its facts back after this returns.
         await _extractions.stop_extractions(
             self, user_id=user_id, session_id=session_id, before=before
         )
+        async with self._writing_facts:
+            return await self._forget(user_id, session_id, before)
+
+    async def _forget(
+        self,
+        user_id: str | None,
+        session_id: str | None,
+        before: datetime | None,
+    ) -> int:
         deleted = 0
         async with self._lock:
             to_delete: list[str] = []
@@ -463,18 +486,25 @@ class InMemoryMemory:
         :class:`Consolidator`, appending facts to ``self.facts``."""
         if self._consolidator is None:
             return
-        async with self._lock:
-            pending = [
-                ep
-                for ep in self._episodes.values()
-                if ep.id not in self._consolidated_ids
-            ]
-        if not pending:
-            return
-        await self._consolidator.consolidate(pending, store=self.facts)
-        async with self._lock:
-            for ep in pending:
-                self._consolidated_ids.add(ep.id)
+        async with self._consolidating:
+            async with self._lock:
+                pending = [
+                    ep
+                    for ep in self._episodes.values()
+                    if ep.id not in self._consolidated_ids
+                ]
+            if not pending:
+                return
+            held = HeldFacts(self.facts)
+            await self._consolidator.consolidate(pending, store=held)
+            async with self._writing_facts:
+                async with self._lock:
+                    kept = [ep for ep in pending if ep.id in self._episodes]
+                await held.write(pending, kept)
+                async with self._lock:
+                    self._consolidated_ids.update(
+                        ep.id for ep in kept if ep.id in self._episodes
+                    )
 
     # ---- introspection (test helpers) -----------------------------------
 

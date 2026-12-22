@@ -23,8 +23,8 @@ What's NOT in v1
   text-only call, NOT a fresh ReAct (or any other architecture)
   invocation. That's the planned v0.5 work — it unblocks Deep Agent
   and a richer ReWOO too.
-* **Replanning on failure.** ``max_replans`` is in the constructor
-  but not yet wired; it'll land alongside the sub-architecture
+* **Replanning on failure.** The plan is made once; there is no
+  option to revise it. It'll land alongside the sub-architecture
   invocation primitive when steps can fail meaningfully.
 * **Parallel step execution.** Steps run sequentially. DAG-aware
   parallel execution is straightforward to add once dependencies
@@ -39,28 +39,32 @@ Strengths
 
 Weaknesses
 ----------
-* No tool use within steps in v1 (use ReAct or Supervisor for
-  tool-heavy work).
+* No tool use within steps in v1: tools given to the agent are never
+  offered to the model, and a run warns about it. Use ReAct, ReWOO or
+  Supervisor for work that needs tools.
 * Plan quality bounds answer quality; bad planner = bad output.
 """
 
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
-from ..core.types import Event, Message, Role
+from ..core.types import Event, Message
 from .base import AgentSession, Dependencies
 from .helpers import (
     budget_gate,
+    build_task_context,
     consume_usage,
     parse_fenced_json,
     resolve_role_model,
     strip_markdown_fences,
     text_only_model_call,
+    with_role_prompt,
 )
 
 if TYPE_CHECKING:
@@ -148,6 +152,7 @@ class PlanAndExecute:
         self._planner_model = resolve_role_model(planner_model)
         self._executor_model = resolve_role_model(executor_model)
         self._synthesizer_model = resolve_role_model(synthesizer_model)
+        self._warned_tools = False
 
     def declared_workers(self) -> dict[str, Agent]:
         return {}
@@ -158,6 +163,17 @@ class PlanAndExecute:
         deps: Dependencies,
         prompt: str,
     ) -> AsyncIterator[Event]:
+        if not self._warned_tools and (tools := await deps.tools.list_tools()):
+            self._warned_tools = True
+            warnings.warn(
+                "PlanAndExecute never calls tools: "
+                f"{', '.join(sorted(t.name for t in tools))} will not be "
+                "offered to the model. Use ReAct or ReWOO for tasks that "
+                "need tools.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # === 1. Plan ===
         blocked, gate_events = await budget_gate(deps, session)
         for gate_event in gate_events:
@@ -167,7 +183,10 @@ class PlanAndExecute:
         yield Event.architecture_event(
             session.id, "plan.planner_started"
         )
-        plan = await self._make_plan(deps, session, prompt)
+        # The agent's instructions, memory and conversation: every call
+        # below gets them ahead of its role prompt.
+        context = await build_task_context(deps, session, prompt)
+        plan = await self._make_plan(deps, session, context)
         # Cap step count defensively — long plans are usually a
         # planner failure mode.
         if len(plan.steps) > self._max_steps:
@@ -183,6 +202,8 @@ class PlanAndExecute:
             session.output = (
                 "Planner produced no steps; cannot execute."
             )
+            session.interrupted = True
+            session.interruption_reason = "empty_plan"
             yield Event.architecture_event(
                 session.id, "plan.empty_plan"
             )
@@ -205,7 +226,7 @@ class PlanAndExecute:
                 description=step.description,
             )
             output = await self._execute_step(
-                deps, session, prompt, plan, step, results, i
+                deps, session, prompt, plan, step, results, i, context
             )
             results.append(
                 StepResult(
@@ -231,7 +252,9 @@ class PlanAndExecute:
         yield Event.architecture_event(
             session.id, "plan.synthesizer_started"
         )
-        final = await self._synthesize(deps, session, prompt, plan, results)
+        final = await self._synthesize(
+            deps, session, prompt, plan, results, context
+        )
         session.output = final
         # Stash the full plan + step results for post-hoc analysis.
         session.metadata["plan"] = plan.model_dump()
@@ -251,12 +274,9 @@ class PlanAndExecute:
         self,
         deps: Dependencies,
         session: AgentSession,
-        prompt: str,
+        context: list[Message],
     ) -> Plan:
-        msgs = [
-            Message(role=Role.SYSTEM, content=self._planner_prompt),
-            Message(role=Role.USER, content=prompt),
-        ]
+        msgs = with_role_prompt(context, self._planner_prompt)
         text, usage = await text_only_model_call(
             deps, "plan_planner", msgs, model=self._planner_model
         )
@@ -272,6 +292,7 @@ class PlanAndExecute:
         step: PlanStep,
         prior_results: list[StepResult],
         step_index: int,
+        context: list[Message],
     ) -> str:
         prior_text = (
             "\n".join(
@@ -292,13 +313,7 @@ class PlanAndExecute:
             f"Now execute step {step_index + 1}:\n"
             f"{step.description}"
         )
-        msgs = [
-            Message(
-                role=Role.SYSTEM,
-                content=self._executor_prompt,
-            ),
-            Message(role=Role.USER, content=user_content),
-        ]
+        msgs = with_role_prompt(context, self._executor_prompt, user_content)
         text, usage = await text_only_model_call(
             deps, f"plan_step_{step.id}", msgs, model=self._executor_model
         )
@@ -312,6 +327,7 @@ class PlanAndExecute:
         prompt: str,
         plan: Plan,
         results: list[StepResult],
+        context: list[Message],
     ) -> str:
         results_text = "\n\n".join(
             f"Step {i + 1} ({r.step_id}): {r.description}\n"
@@ -323,13 +339,9 @@ class PlanAndExecute:
             f"Step outputs:\n{results_text}\n\n"
             f"Produce the final answer."
         )
-        msgs = [
-            Message(
-                role=Role.SYSTEM,
-                content=self._synthesizer_prompt,
-            ),
-            Message(role=Role.USER, content=user_content),
-        ]
+        msgs = with_role_prompt(
+            context, self._synthesizer_prompt, user_content, final=True
+        )
         # The synthesizer produces the run's final answer — forward
         # the caller's output_schema so native structured-output
         # adapters can constrain it.

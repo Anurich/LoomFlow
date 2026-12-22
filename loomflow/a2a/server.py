@@ -42,7 +42,13 @@ Routes:
   failed task carries a generic message with an ``error_id``; the
   exception itself is logged on the ``loomflow.serve`` logger
   (``serve_a2a(..., debug=True)`` puts it back in the task for local
-  development). Streaming is coarse: the
+  development). A run that waits for a person's approval
+  (``pause_for_approval``) is an ``input-required`` task; the approval
+  is given on this server (``Agent.resume`` with the task's
+  ``contextId`` as ``session_id``), not by the calling agent. A
+  message with a ``taskId`` continues that task (``-32004`` while it
+  is still running). A client that drops a stream cancels its task.
+  Streaming is coarse: the
   task (working), then the artifact, then the final status. A task
   that is still running can be cancelled; a finished one is
   ``-32002``. Tasks live in a bounded in-memory table (restarting the
@@ -96,6 +102,7 @@ from ..serve.app import (
     _read_body,
     _send_error,
     _send_json,
+    _until_disconnect,
 )
 from ..serve.auth import AuthHook, Identity, authenticate, resolve_user_id, route_path, warn_if_open
 from .types import (
@@ -361,7 +368,7 @@ def serve_a2a(
         return message, text, context_id
 
     async def _execute(
-        message: Message, text: str, context_id: str, user_id: str | None, task_id: str
+        text: str, context_id: str, user_id: str | None, task_id: str, history: list[Message]
     ) -> Task:
         """Run the agent (cancellably) and materialize the outcome as a Task."""
         scope = anyio.CancelScope()
@@ -382,7 +389,7 @@ def serve_a2a(
                     state="failed",
                     message=text_message("agent", detail, contextId=context_id),
                 ),
-                history=[message],
+                history=history,
             )
         finally:
             running.pop(task_id, None)
@@ -391,27 +398,55 @@ def serve_a2a(
                 id=task_id,
                 contextId=context_id,
                 status=TaskStatus(state="canceled"),
-                history=[message],
+                history=history,
+            )
+        if getattr(result, "paused", False):
+            waiting = ", ".join(sorted({r.tool for r in getattr(result, "requests", [])}))
+            note = "waiting for approval" + (f" of: {waiting}" if waiting else "")
+            return Task(
+                id=task_id,
+                contextId=context_id,
+                status=TaskStatus(
+                    state="input-required",
+                    message=text_message("agent", note, contextId=context_id),
+                ),
+                history=history,
             )
         return Task(
             id=task_id,
             contextId=context_id,
             status=TaskStatus(state="completed"),
             artifacts=[text_artifact(result.output, name="response")],
-            history=[message, text_message("agent", result.output, contextId=context_id)],
+            history=[*history, text_message("agent", result.output, contextId=context_id)],
         )
 
     # -- operations ----------------------------------------------------------
 
-    def _claim_task_id(message: Message, caller: str | None) -> str | None:
-        """The id to run this message under, or ``None`` when the
-        client-supplied ``taskId`` names a task the caller doesn't own
-        (it must not replace it)."""
-        if not message.taskId:
-            return new_id("task")
-        if message.taskId in tasks and owners.get(message.taskId) != caller:
-            return None
-        return message.taskId
+    def _open_task(
+        request_id: Any, message: Message, context_id: str, caller: str | None
+    ) -> tuple[Task, str] | dict[str, Any]:
+        """The (stored, working) task to run this message as, and its
+        context: a new one, or the task named by ``taskId``, unless it
+        is someone else's or still running. Else an error."""
+        history = [message]
+        if message.taskId in tasks:
+            task = _owned(message.taskId, caller)
+            if task is None:
+                return _rpc_error(request_id, TASK_NOT_FOUND, f"task not found: {message.taskId}")
+            if task.id in running:
+                return _rpc_error(
+                    request_id, UNSUPPORTED_OPERATION, f"task {task.id} is still running"
+                )
+            context_id = message.contextId or task.contextId
+            history = [*(task.history or []), message]
+        opened = Task(
+            id=message.taskId or new_id("task"),
+            contextId=context_id,
+            status=TaskStatus(state="working"),
+            history=history,
+        )
+        _store(opened, caller)
+        return opened, context_id
 
     async def _send(
         request_id: Any, params: Mapping[str, Any], version: str, identity: Identity | None
@@ -421,15 +456,11 @@ def serve_a2a(
         if isinstance(parsed, str):
             return _rpc_error(request_id, INVALID_PARAMS, parsed)
         message, text, context_id = parsed
-        task_id = _claim_task_id(message, user_id)
-        if task_id is None:
-            return _rpc_error(request_id, TASK_NOT_FOUND, f"task not found: {message.taskId}")
-        _store(
-            Task(id=task_id, contextId=context_id, status=TaskStatus(state="working"),
-                 history=[message]),
-            user_id,
-        )
-        task = await _execute(message, text, context_id, user_id, task_id)
+        opened = _open_task(request_id, message, context_id, user_id)
+        if isinstance(opened, dict):
+            return opened
+        working, context_id = opened
+        task = await _execute(text, context_id, user_id, working.id, working.history or [])
         _store(task, user_id)
         rendered = _render(task, version)
         return _rpc_result(request_id, {"task": rendered} if version == V1 else rendered)
@@ -505,6 +536,7 @@ def serve_a2a(
         request_id: Any,
         params: Mapping[str, Any],
         version: str,
+        receive: Receive,
         send: Send,
         identity: Identity | None,
     ) -> dict[str, Any] | None:
@@ -518,9 +550,11 @@ def serve_a2a(
         if isinstance(parsed, str):
             return _rpc_error(request_id, INVALID_PARAMS, parsed)
         message, text, context_id = parsed
-        task_id = _claim_task_id(message, user_id)
-        if task_id is None:
-            return _rpc_error(request_id, TASK_NOT_FOUND, f"task not found: {message.taskId}")
+        opened = _open_task(request_id, message, context_id, user_id)
+        if isinstance(opened, dict):
+            return opened
+        working, context_id = opened
+        task_id = working.id
 
         await send(
             {
@@ -544,11 +578,6 @@ def serve_a2a(
                 }
             )
 
-        working = Task(
-            id=task_id, contextId=context_id, status=TaskStatus(state="working"),
-            history=[message],
-        )
-        _store(working, user_id)
         if version == V1:
             # A v1.0 task stream begins with the Task itself.
             await _frame({"task": _render(working, V1)})
@@ -557,8 +586,19 @@ def serve_a2a(
                 taskId=task_id, contextId=context_id, status=TaskStatus(state="working")
             )
             await _frame(update.model_dump(exclude_none=True))
-        task = await _execute(message, text, context_id, user_id, task_id)
+        gone = False
+        try:
+            task = await _until_disconnect(
+                receive,
+                lambda: _execute(text, context_id, user_id, task_id, working.history or []),
+            )
+        except _ClientDisconnect:
+            # Nobody can pick the stream up again: the run was cancelled.
+            gone = True
+            task = working.model_copy(update={"status": TaskStatus(state="canceled")})
         _store(task, user_id)
+        if gone:
+            raise _ClientDisconnect
         for artifact in task.artifacts:
             event = TaskArtifactUpdateEvent(taskId=task_id, contextId=context_id, artifact=artifact)
             dumped = event.model_dump(exclude_none=True)
@@ -616,7 +656,7 @@ def serve_a2a(
             return
         try:
             data = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):  # RecursionError: nested too deep
             await _send_json(send, 200, _rpc_error(None, PARSE_ERROR, "body is not valid JSON"))
             return
         if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
@@ -668,7 +708,7 @@ def serve_a2a(
         envelope: dict[str, Any] | None
         try:
             if operation == "stream":
-                envelope = await _stream(request_id, params, version, send, identity)
+                envelope = await _stream(request_id, params, version, receive, send, identity)
             else:
                 envelope = await handlers[operation](request_id, params, version, identity)
         except _Forbidden:

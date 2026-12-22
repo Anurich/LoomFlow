@@ -109,7 +109,9 @@ def enable(
     loomflow's PII redaction) scrubs every piece of text first.
     ``keep_days`` deletes runs older than that many days, when
     recording starts and then hourly (eval runs and datasets are kept);
-    it defaults to ``LOOMFLOW_STUDIO_KEEP_DAYS``, else keeping all.
+    it defaults to ``LOOMFLOW_STUDIO_KEEP_DAYS``, else keeping all: a
+    recorded run takes from a few KB to a few hundred KB, so set it
+    wherever recording stays on.
 
     Overrides ``LOOMFLOW_STUDIO``; a :func:`session` block overrides
     this. Returns the file's path.

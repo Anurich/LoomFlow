@@ -21,7 +21,8 @@ environment hygiene only**:
 
 * the code runs in its own process (a crash/OOM doesn't take the
   agent down),
-* it is killed after ``timeout_s`` seconds,
+* it, and every process it started, is killed after ``timeout_s``
+  seconds,
 * it sees a minimal allowlisted environment (host API keys / tokens
   are NOT forwarded), and Python runs in ``-I`` isolated mode (no
   user site-packages, no ``PYTHON*`` env influence, cwd not on
@@ -58,6 +59,7 @@ from typing import Protocol, runtime_checkable
 import anyio
 from pydantic import BaseModel, Field
 
+from ._process import run_bounded
 from .builtin import _DEFAULT_ENV_ALLOWLIST
 
 #: Environment variables forwarded to executor subprocesses by
@@ -200,30 +202,38 @@ class SubprocessExecutor:
             timed_out = False
             stdout = stderr = ""
             returncode = -1
-            try:
-                # anyio kills the child on cancellation (Process.aclose),
-                # mirroring bash_tool's fail_after + run_process discipline.
-                with anyio.fail_after(timeout_s):
-                    proc = await anyio.run_process(
-                        argv,
-                        cwd=str(workdir),
-                        env=run_env,
-                        check=False,
-                    )
-            except TimeoutError:
+            # As bash_tool: on timeout or cancellation everything the
+            # code started is killed, and output beyond the cap is
+            # counted but not held in memory (up to 4 bytes a character).
+            proc = await run_bounded(
+                argv,
+                cwd=str(workdir),
+                env=run_env,
+                limit_s=timeout_s,
+                max_bytes=4 * (self._max_output_chars + 1),
+            )
+            if proc is None:
                 timed_out = True
-                stderr = f"ERROR: process killed after {timeout_s:.1f}s timeout"
+                stderr = self._truncate(
+                    f"ERROR: process killed after {timeout_s:.1f}s timeout"
+                )
             else:
-                stdout = proc.stdout.decode("utf-8", errors="replace") if proc.stdout else ""
-                stderr = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+                stdout = self._truncate(
+                    proc.stdout.decode("utf-8", errors="replace"),
+                    proc.stdout_total - len(proc.stdout),
+                )
+                stderr = self._truncate(
+                    proc.stderr.decode("utf-8", errors="replace"),
+                    proc.stderr_total - len(proc.stderr),
+                )
                 returncode = proc.returncode if proc.returncode is not None else -1
 
             artifacts = await anyio.to_thread.run_sync(
                 self._collect_artifacts, workdir, seeded
             )
             return ExecResult(
-                stdout=self._truncate(stdout),
-                stderr=self._truncate(stderr),
+                stdout=stdout,
+                stderr=stderr,
                 returncode=returncode,
                 timed_out=timed_out,
                 artifacts=artifacts,
@@ -234,11 +244,11 @@ class SubprocessExecutor:
 
     # ---- internals --------------------------------------------------------
 
-    def _truncate(self, text: str) -> str:
+    def _truncate(self, text: str, dropped: int = 0) -> str:
         cap = self._max_output_chars
         if len(text) <= cap:
             return text
-        return text[:cap] + f"\n... (truncated, {len(text) - cap} more chars)"
+        return text[:cap] + f"\n... (truncated, {len(text) - cap + dropped} more chars)"
 
     def _setup(self, workdir: Path, files: dict[str, bytes]) -> dict[str, bytes]:
         """Materialise input files; return the seeded out/ contents.
@@ -283,6 +293,8 @@ class SubprocessExecutor:
                 fp = Path(dirpath) / fname
                 rel = fp.relative_to(out_dir).as_posix()
                 try:
+                    if fp.stat().st_size > max(budget, len(seeded.get(rel, b""))):
+                        return artifacts  # too big; don't read it at all
                     data = fp.read_bytes()
                 except OSError:
                     continue

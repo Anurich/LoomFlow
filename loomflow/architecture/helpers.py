@@ -66,6 +66,7 @@ from ..core.types import (
     Event,
     Message,
     PermissionDecision,
+    Role,
     ToolCall,
     ToolDef,
     ToolResult,
@@ -75,7 +76,12 @@ from ..guardrails.base import apply_guardrails
 from ..observability.semconv import set_span_attributes, tool_attrs
 from ..security.audit import AuditLog, wants_full_transcripts
 from ..studio import _hooks as _studio
-from .base import ApprovalDecision, Dependencies, partial_usage_sink_var
+from .base import (
+    ApprovalDecision,
+    Dependencies,
+    partial_usage_sink_var,
+    tool_spend_sink_var,
+)
 
 if TYPE_CHECKING:
     from ..agent.api import Agent
@@ -326,6 +332,84 @@ async def text_only_model_call(
         text=text, usage=usage, started_at=started_at,
     )
     return text, usage
+
+
+# ---------------------------------------------------------------------------
+# Task context for architectures that plan / answer with one-shot calls
+# (Plan-and-Execute, ReWOO, Tree of Thoughts, Router's classifier).
+# ---------------------------------------------------------------------------
+
+
+async def build_task_context(
+    deps: Dependencies, session: AgentSession, prompt: str
+) -> list[Message]:
+    """What ReAct starts a run with — the agent's instructions, working
+    memory, recall, this conversation's history and the task — as
+    messages a text-only call can send.
+
+    The last message is the task itself. Tool calls and results in the
+    history are left out: providers refuse them in a call that offers
+    no tools. Build it once per run and pass it to
+    :func:`with_role_prompt` for each call.
+    """
+    from .react import _build_seed_messages  # lazy: react imports helpers
+
+    if session.messages:
+        # Restored from a checkpoint: the transcript is the context.
+        seeded = [*session.messages, Message(role=Role.USER, content=prompt)]
+    else:
+        seeded = await _build_seed_messages(deps, session.instructions, prompt)
+    context: list[Message] = []
+    for message in seeded[:-1]:
+        if message.role == Role.TOOL or not message.content.strip():
+            continue
+        if message.tool_calls:
+            message = message.model_copy(update={"tool_calls": ()})
+        context.append(message)
+    return [*context, seeded[-1]]
+
+
+def with_role_prompt(
+    context: list[Message],
+    role_prompt: str,
+    content: str | None = None,
+    *,
+    final: bool = False,
+) -> list[Message]:
+    """Messages for one role's call: the agent's own instructions and
+    memory first, ``role_prompt`` as the last system message (so its
+    output format has the last word), the conversation so far, then
+    ``content`` (default: the task itself).
+
+    Pass ``final=True`` for the call that writes the user's answer.
+    Any other call drops the ``output_schema`` directive from the
+    instructions: a planner must answer with its plan, not with the
+    final JSON object.
+    """
+    system = [m for m in context[:-1] if m.role == Role.SYSTEM]
+    history = [m for m in context[:-1] if m.role != Role.SYSTEM]
+    if not final:
+        system = [
+            m.model_copy(update={"content": stripped})
+            for m in system
+            if (stripped := _without_schema_directive(m.content)).strip()
+        ]
+    task = context[-1]
+    if content is not None:
+        task = task.model_copy(update={"content": content})
+    return [*system, Message(role=Role.SYSTEM, content=role_prompt), *history, task]
+
+
+def _without_schema_directive(instructions: str) -> str:
+    from ..agent.api import _SCHEMA_DIRECTIVE_TEMPLATE  # lazy, cycle-safe
+
+    head, tail = _SCHEMA_DIRECTIVE_TEMPLATE.split("{schema_json}")
+    start = instructions.find(head)
+    if start < 0:
+        return instructions
+    end = instructions.find(tail, start)
+    rest = instructions[end + len(tail):] if end >= 0 else ""
+    return instructions[:start] + rest
 
 
 # ---------------------------------------------------------------------------
@@ -1127,10 +1211,13 @@ async def run_single_tool(
     # gated executor, where the ToolResult is finalised) so every
     # architecture's tool path hits the same trust boundary, and
     # BEFORE the architecture-side summarisation / truncation so
-    # injected delimiters survive. Only successful results are
-    # guarded: denied/error texts are framework-authored, not
-    # untrusted tool output. Zero-cost when unset (fast flag).
-    if not deps.fast_guardrails and result.ok and result.output is not None:
+    # injected delimiters survive. A failed call's error is guarded
+    # too: it carries the tool's exception text, which is as untrusted
+    # as its output. Denial reasons are not. Zero-cost when unset
+    # (fast flag).
+    if not deps.fast_guardrails and not result.denied and (
+        result.output is not None if result.ok else result.error
+    ):
         result = await _guard_tool_result(deps, result)
     return result
 
@@ -1181,10 +1268,11 @@ def _tool_error_type(result: ToolResult) -> str | None:
 async def _guard_tool_result(
     deps: Dependencies, result: ToolResult
 ) -> ToolResult:
-    """Run tool_result-stage guardrails over a successful result.
+    """Run tool_result-stage guardrails over a result: its output, or
+    its error text when the call failed.
 
     Ordered composition (each guard sees the previous transform);
-    a block rewrites the output to a ``[tool output blocked by
+    a block rewrites that text to a ``[tool output blocked by
     guardrail:<name>: <reason>]`` marker the model can observe and
     react to. ``guardrail.triggered`` events (block or
     annotate-with-detection) go out through ``deps.guardrail_emit``
@@ -1192,7 +1280,8 @@ async def _guard_tool_result(
     itself.
     """
     # The text the model would see (JSON for structured results).
-    original = render_tool_output(result.output)
+    field = "output" if result.ok else "error"
+    original = render_tool_output(getattr(result, field))
     outcome = await apply_guardrails(
         deps.guardrails,
         original,
@@ -1214,14 +1303,14 @@ async def _guard_tool_result(
     if outcome.blocked:
         return result.model_copy(
             update={
-                "output": (
+                field: (
                     f"[tool output blocked by guardrail:"
                     f"{outcome.guard}: {outcome.reason}]"
                 )
             }
         )
     if outcome.text != original:
-        return result.model_copy(update={"output": outcome.text})
+        return result.model_copy(update={field: outcome.text})
     return result
 
 
@@ -1328,15 +1417,26 @@ async def run_gated_tool(
             },
             user_id=deps.context.user_id,
         )
-    result = await run_single_tool(
-        deps,
-        call,
-        turn=session.turns,
-        slot=slot,
-        step_name=step_name,
-        destructive_map=destructive_map,
-        tool_defs=tool_defs,
-    )
+
+    async def _tool_spent(budget: Any, usage: Usage) -> None:
+        # The tool ran agents of its own: their spend is this run's.
+        session.cumulative_usage = add_usage(session.cumulative_usage, usage)
+        if not deps.fast_budget and budget is not deps.budget:
+            await charge_budget(deps.budget, usage, user_id=deps.context.user_id)
+
+    spend_token = tool_spend_sink_var.set(_tool_spent)
+    try:
+        result = await run_single_tool(
+            deps,
+            call,
+            turn=session.turns,
+            slot=slot,
+            step_name=step_name,
+            destructive_map=destructive_map,
+            tool_defs=tool_defs,
+        )
+    finally:
+        tool_spend_sink_var.reset(spend_token)
     if not deps.fast_audit:
         await audit(
             deps.audit_log,

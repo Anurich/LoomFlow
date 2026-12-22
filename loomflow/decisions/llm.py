@@ -24,6 +24,7 @@ localisation.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -305,7 +306,7 @@ def _coerce_choice(
     probs: dict[str, float] = {}
     for key in question.criteria:
         try:
-            probs[key] = max(0.0, float(probs_raw.get(key, 0.0)))
+            probs[key] = max(0.0, _finite(probs_raw.get(key, 0.0)))
         except (TypeError, ValueError) as exc:
             raise DecisionError(
                 f"choice answer {name!r} has a non-numeric "
@@ -340,7 +341,7 @@ def _coerce_score(
             f"probabilities for {len(question.criteria)} levels"
         )
     try:
-        probs = [max(0.0, float(p)) for p in levels_raw]
+        probs = [max(0.0, _finite(p)) for p in levels_raw]
     except (TypeError, ValueError) as exc:
         raise DecisionError(
             f"score answer {name!r} has a non-numeric probability"
@@ -362,15 +363,29 @@ def _coerce_score(
     )
 
 
+def _finite(value: Any) -> float:
+    """``value`` as a float; NaN and infinity are a ``ValueError``."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{number} is not a finite number")
+    return number
+
+
 def _coerce_noul(name: str, raw: Mapping[str, Any]) -> NoulDecision:
     p_raw = raw.get("yes_probability")
     try:
-        p = float(p_raw)  # type: ignore[arg-type]
+        p = _finite(p_raw)
     except (TypeError, ValueError) as exc:
         raise DecisionError(
             f"noul answer {name!r} needs a numeric 'yes_probability'"
         ) from exc
-    return NoulDecision(noul=min(1.0, max(0.0, p)))
+    if not 0.0 <= p <= 1.0:
+        # Not clamped: -3 would read as a certain "no".
+        raise DecisionError(
+            f"noul answer {name!r} has 'yes_probability' {p}; it must be "
+            "between 0 and 1"
+        )
+    return NoulDecision(noul=p)
 
 
 def _coerce_box(name: str, raw: Mapping[str, Any]) -> BoxDecision:
@@ -379,7 +394,7 @@ def _coerce_box(name: str, raw: Mapping[str, Any]) -> BoxDecision:
         raise DecisionError(f"box answer {name!r} needs a 'box' object")
     try:
         edges = {
-            k: min(1.0, max(0.0, float(box[k])))
+            k: min(1.0, max(0.0, _finite(box[k])))
             for k in ("top", "left", "bottom", "right")
         }
     except (KeyError, TypeError, ValueError) as exc:

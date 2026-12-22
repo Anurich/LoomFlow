@@ -10,6 +10,7 @@ everything durable; a frame only reads it and reports back.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import random
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -286,7 +287,22 @@ def _reduce(
     value: Any,
 ) -> None:
     reducer = reducers.get(key)
-    state[key] = reducer(state[key], value) if reducer is not None and key in state else value
+    if reducer is None or key not in state:
+        state[key] = value
+        return
+    # Copies: the same writes are folded again for every view of the
+    # state, so a reducer that extends a list in place must not change
+    # the values it was given.
+    state[key] = reducer(_copied(state[key]), _copied(value))
+
+
+def _copied(value: Any) -> Any:
+    """A deep copy, or ``value`` itself when it can't be copied (a
+    client, a lock)."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001
+        return value
 
 
 class WorkflowState:
@@ -307,11 +323,11 @@ class WorkflowState:
     (never from a failed attempt), and are saved with the checkpoint.
     A key with a reducer (``Workflow(reducers={"notes": operator.add})``)
     combines the old and the new value instead of replacing it — give
-    one to every key that parallel branches write, or the branch that
-    finishes last wins. Sibling **nodes** are applied in the order
-    they finish, so a reducer for them should not care about order
-    (the branches of one ``parallel`` / ``map`` node are applied in
-    branch order). Assign new values rather than mutating one in
+    one to every key that parallel branches write, or only the last
+    write is kept. Writes are applied in the graph's order, never in the
+    order nodes happen to finish: by loop iteration, then depth in the
+    graph, then the order the nodes were added (the branches of one
+    ``parallel`` / ``map`` node: branch order). Assign new values rather than mutating one in
     place: each node works on its own copy, so an in-place change is
     lost.
     """

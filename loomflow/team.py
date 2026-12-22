@@ -40,6 +40,22 @@ types, defaults, and docstrings on hover. ``guardrails``,
 ``tuning`` are not among them; the common :class:`Tuning` fields
 are flat kwargs instead.
 
+Permissions belong to each agent
+--------------------------------
+
+``permissions=``, ``approval_handler=``, ``hooks=`` and ``guardrails``
+on a team guard the COORDINATOR's own tool calls. A worker is an Agent
+of its own and runs its tools under what it was built with, so give a
+worker with destructive tools its own::
+
+    ops = Agent("...", tools=[delete_user],
+                permissions=policy, approval_handler=ask_a_person)
+    team = Team.supervisor({"ops": ops}, permissions=policy,
+                           approval_handler=ask_a_person)
+
+Building a guarded team around a worker whose destructive tools have
+neither warns about it.
+
 Standalone-run helper
 ---------------------
 
@@ -54,6 +70,7 @@ yourself::
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +88,7 @@ from .architecture import (
 from .architecture.base import DEFAULT_MAX_DELEGATION_DEPTH
 from .architecture.swarm import Handoff
 from .core.types import RunResult
+from .security.permissions import AllowAll
 
 if TYPE_CHECKING:
     from .core.protocols import (
@@ -215,6 +233,42 @@ def _member_workspace(
     return workspace
 
 
+def _destructive_tools(host: Any) -> list[str]:
+    """Names of a tool host's destructive tools, as far as they are
+    known without connecting to anything (not an MCP server's)."""
+    names: list[str] = []
+    seen: set[int] = set()
+    while host is not None and id(host) not in seen:
+        seen.add(id(host))
+        in_process = getattr(host, "_tools", None)
+        own = list(in_process.values()) if isinstance(in_process, dict) else []
+        own += list(getattr(host, "_extras", None) or [])
+        names += [
+            str(getattr(t, "name", t))
+            for t in own
+            if getattr(t, "destructive", False)
+        ]
+        host = getattr(host, "_base", None)
+    return sorted(set(names))
+
+
+def _unguarded_workers(coordinator: Agent) -> list[str]:
+    """``worker (tools)`` for each worker with destructive tools and no
+    permissions or approval handler, when the coordinator has some."""
+    if (
+        isinstance(coordinator._permissions, AllowAll)  # noqa: SLF001
+        and coordinator._approval_handler is None  # noqa: SLF001
+    ):
+        return []
+    return [
+        f"{name} ({', '.join(tools)})"
+        for name, worker in coordinator.architecture.declared_workers().items()
+        if isinstance(worker._permissions, AllowAll)  # noqa: SLF001
+        and worker._approval_handler is None  # noqa: SLF001
+        and (tools := _destructive_tools(worker.tool_host))
+    ]
+
+
 def _build_coordinator(
     *,
     architecture: Architecture,
@@ -240,6 +294,16 @@ def _build_coordinator(
     )
     if worker_registry is not None:
         coordinator._worker_registry = worker_registry
+    unguarded = _unguarded_workers(coordinator)
+    if unguarded:
+        warnings.warn(
+            "This team's permissions / approval_handler only guard the "
+            "coordinator's own tools. These workers have destructive tools "
+            f"that will run without asking: {'; '.join(unguarded)}. Pass "
+            "permissions= / approval_handler= to those Agents too.",
+            UserWarning,
+            stacklevel=3,
+        )
     return coordinator
 
 
@@ -251,6 +315,9 @@ class Team:
     returned Agent has the standard ``run`` / ``stream`` / etc.
     interface — call sites don't change between single-agent and
     team agents.
+
+    ``permissions=`` / ``approval_handler=`` on a team do not reach its
+    workers: each worker Agent needs its own (see the module docstring).
 
     Which primitive when:
 

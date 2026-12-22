@@ -24,6 +24,9 @@ class SkillSource:
 
     path: Path
     label: str | None = None
+    pass_env: tuple[str, ...] = ()
+    """Environment variables to give these skills' script tools (see
+    :class:`Skill`)."""
 
     @classmethod
     def coerce(
@@ -63,7 +66,9 @@ class SkillSource:
             )
         if self.path.is_file():
             # User pointed directly at a SKILL.md.
-            return [Skill(self.path, source_label=self.label)]
+            return [
+                Skill(self.path, source_label=self.label, pass_env=self.pass_env)
+            ]
         if not self.path.is_dir():
             raise SkillError(
                 f"Skill source path is not a directory: {self.path}"
@@ -71,6 +76,10 @@ class SkillSource:
         skills: list[Skill] = []
         for skill_md in sorted(self.path.rglob("SKILL.md")):
             skills.append(
-                Skill(skill_md.parent, source_label=self.label)
+                Skill(
+                    skill_md.parent,
+                    source_label=self.label,
+                    pass_env=self.pass_env,
+                )
             )
         return skills

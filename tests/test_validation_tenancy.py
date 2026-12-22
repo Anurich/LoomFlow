@@ -89,7 +89,7 @@ async def test_checkpoints_resume_only_for_their_own_user(tmp_path: Any) -> None
         tuning=Tuning(checkpoint=True),
     )
     await writer.run("my PIN is 4321", session_id="conv_42", user_id="alice")
-    assert len(await writer.list_checkpoints("conv_42", user_id="alice")) == 1
+    assert len(await writer.list_checkpoints("conv_42", user_id="alice")) == 2
     assert await writer.list_checkpoints("conv_42", user_id="mallory") == []
     assert await writer.list_checkpoints("conv_42") == []
 

@@ -712,7 +712,10 @@ async def _build_seed_messages(
     * **Cross-session recall** (``recall_facts`` + ``recall_episodes``)
       — surfaces relevant context from OTHER conversations the same
       user has had. Returned as a single SYSTEM block above the
-      message log, partitioned by ``deps.context.user_id``.
+      message log, partitioned by ``deps.context.user_id``. It quotes
+      what users and tools once said, so it sits between
+      ``<recalled_memory>`` tags, labelled as data and not
+      instructions.
 
     * **Within-session continuity** (``session_messages``) —
       rehydrates this conversation's prior user/assistant turns as
@@ -726,6 +729,15 @@ async def _build_seed_messages(
     duplicate content the rehydrated message history already
     carries.
     """
+    from datetime import UTC, datetime
+
+    from ..memory.injection import (
+        budget_items,
+        estimate_tokens,
+        quote_line,
+        wrap_recalled,
+    )
+
     user_id = deps.context.user_id
     session_id = deps.context.session_id
     messages: list[Message] = [
@@ -751,7 +763,18 @@ async def _build_seed_messages(
     recall_facts = getattr(deps.memory, "recall_facts", None)
     if recall_facts is not None and accepts_kwarg(recall_facts, "user_id"):
         try:
-            facts = await recall_facts(prompt, limit=5, user_id=user_id)
+            # Only what holds today: superseded facts used to take the
+            # five places and push the current one out.
+            now = datetime.now(UTC)
+            if accepts_kwarg(recall_facts, "valid_at"):
+                facts = await recall_facts(prompt, limit=5, valid_at=now, user_id=user_id)
+            else:
+                facts = await recall_facts(prompt, limit=5, user_id=user_id)
+                facts = [
+                    f
+                    for f in facts
+                    if getattr(f, "valid_until", None) is None or f.valid_until > now
+                ]
         except AttributeError:
             facts = []
 
@@ -804,12 +827,12 @@ async def _build_seed_messages(
         # Legacy path — item-count limits only, unchanged.
         if facts:
             recall_parts.append(
-                "Known facts:\n" + "\n".join(f"- {f.format()}" for f in facts)
+                "Known facts:\n" + "\n".join(quote_line(f.format()) for f in facts)
             )
         if episodes:
             recall_parts.append(
                 "Relevant past episodes:\n"
-                + "\n".join(f"- {e.format()}" for e in episodes)
+                + "\n".join(quote_line(e.format()) for e in episodes)
             )
     else:
         # G7 — token-budgeted (optionally decaying) injection.
@@ -825,21 +848,17 @@ async def _build_seed_messages(
         # scorers (a fixed 1.0 for facts beat every episode's RRF
         # score), so each list's relevance is its reciprocal rank, as
         # in RRF: the best fact and the best episode count the same.
-        from datetime import UTC, datetime
-
-        from ..memory.injection import budget_items, estimate_tokens
-
         block_cost = sum(estimate_tokens(b.format()) for b in blocks)
         remaining = deps.memory_token_budget - block_cost
         ranked_episodes = sorted(
             episodes, key=lambda e: episode_scores.get(e.id, 0.0), reverse=True
         ) if episode_scores else episodes
         fact_items = [
-            (f"- {f.format()}", _rank_relevance(rank), getattr(f, "recorded_at", None))
+            (quote_line(f.format()), _rank_relevance(rank), getattr(f, "recorded_at", None))
             for rank, f in enumerate(facts)
         ]
         episode_items = [
-            (f"- {e.format()}", _rank_relevance(rank), getattr(e, "occurred_at", None))
+            (quote_line(e.format()), _rank_relevance(rank), getattr(e, "occurred_at", None))
             for rank, e in enumerate(ranked_episodes)
         ]
         # Interleaved, so equal relevance alternates fact / episode.
@@ -863,7 +882,7 @@ async def _build_seed_messages(
                 )
     if recall_parts:
         messages.append(
-            Message(role=Role.SYSTEM, content="\n\n".join(recall_parts))
+            Message(role=Role.SYSTEM, content=wrap_recalled("\n\n".join(recall_parts)))
         )
 
     # Rehydrate this conversation's prior turns so the model sees

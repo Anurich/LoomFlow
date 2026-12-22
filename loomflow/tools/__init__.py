@@ -5,8 +5,8 @@ the resulting :class:`Tool` objects to :class:`Agent`. The agent wraps
 them in an :class:`InProcessToolHost`.
 
 For the canonical "Claude-Code-shaped" tool set (read / write / edit
-/ bash), import the four factory functions from
-:mod:`loomflow.tools.builtin` (also re-exported at the top level).
+/ bash), import the four factory functions from here:
+``from loomflow.tools import read_tool, write_tool, edit_tool, bash_tool``.
 """
 
 from .builtin import (

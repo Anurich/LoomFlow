@@ -4,8 +4,9 @@ What you get:
 
 * **Process isolation** — a tool that crashes (segfault, OOM, etc.)
   takes down its own subprocess, not the agent.
-* **Hard timeout** — the parent process kills the child if it
-  exceeds ``timeout_seconds``; the call returns
+* **Hard timeout** — the parent process kills the child, and every
+  process the child started, if it exceeds ``timeout_seconds``; the
+  call returns
   ``ToolResult.error_(...)`` with a clear timeout message.
 * **Memory boundary** — the child's heap is independent; large
   intermediate values get GC'd by process exit even if the tool
@@ -54,7 +55,10 @@ import multiprocessing
 import os
 import pickle
 import sys
+import threading
+import time
 from collections.abc import AsyncIterator, Mapping
+from multiprocessing.connection import Connection, wait
 from typing import Any
 
 import anyio
@@ -62,7 +66,8 @@ import anyio
 from ...core.errors import ConfigError
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
-from ...tools.registry import InProcessToolHost, Tool
+from ...tools._process import kill_groups, process_groups
+from ...tools.registry import InProcessToolHost, Tool, ToolArgumentError
 from .base import register_inside
 
 
@@ -118,9 +123,13 @@ class SubprocessSandbox:
             return ToolResult.error_(call_id=call_id, message=f"unknown tool: {tool}")
 
         try:
+            registered = await registered.for_call()
+        except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            return ToolResult.from_exception(call_id, exc)
+        try:
             output = await _run_in_subprocess(
                 registered.fn,
-                dict(args),
+                registered.prepare_args(args),
                 timeout=self._timeout,
             )
         except _SubprocessTimeoutError as exc:
@@ -131,6 +140,8 @@ class SubprocessSandbox:
             return ToolResult.error_(
                 call_id=call_id, message=str(exc)
             )
+        except ToolArgumentError as exc:
+            return ToolResult.from_exception(call_id, exc)
         except (pickle.PickleError, TypeError) as exc:
             return ToolResult.error_(
                 call_id=call_id,
@@ -224,21 +235,29 @@ def _load_function(payload: bytes) -> Any:
 def _worker(
     fn_pickled: bytes,
     args: dict[str, Any],
-    queue: multiprocessing.Queue[tuple[str, Any]],
+    results: Connection,
 ) -> None:
     """Child-process entry point. Module-level so it pickles."""
+    if sys.platform != "win32":
+        # Lead a process group of its own, so a timeout can kill what
+        # the tool started along with it.
+        os.setsid()
     try:
         fn = _load_function(fn_pickled)
         import asyncio
-        import inspect
 
-        if inspect.iscoroutinefunction(fn):
-            result = asyncio.run(fn(**args))
-        else:
-            result = fn(**args)
-        queue.put(("ok", result))
+        result = fn(**args)
+        # Not ``iscoroutinefunction(fn)``: a callable object with an
+        # ``async def __call__`` returns an awaitable too.
+        if inspect.isawaitable(result):
+            result = asyncio.run(_wait_for(result))
+        results.send(("ok", result))
     except BaseException as exc:  # noqa: BLE001 — relay all errors to parent
-        queue.put(("err", f"{type(exc).__name__}: {exc}"))
+        results.send(("err", f"{type(exc).__name__}: {exc}"))
+
+
+async def _wait_for(awaitable: Any) -> Any:
+    return await awaitable
 
 
 async def _run_in_subprocess(
@@ -258,28 +277,64 @@ async def _run_in_subprocess(
     """
     fn_pickled = _dump_function(fn)
     ctx = multiprocessing.get_context("spawn")
-    queue: multiprocessing.Queue[tuple[str, Any]] = ctx.Queue()
-    proc = ctx.Process(target=_worker, args=(fn_pickled, args, queue))
-    proc.start()
+    receiver, sender = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_worker, args=(fn_pickled, args, sender))
+    deadline = time.monotonic() + timeout
+    cancelled = threading.Event()
+    try:
+        proc.start()
+    except BaseException:
+        receiver.close()
+        raise
+    finally:
+        # Only the child writes: once it is gone the pipe reports EOF.
+        sender.close()
 
     def _wait_blocking() -> tuple[str, Any] | None:
-        proc.join(timeout=timeout)
-        if proc.is_alive():
-            return None  # timed out
-        try:
-            return queue.get_nowait()
-        except Exception:  # noqa: BLE001 — empty queue / closed
+        # Read the result before joining: a child whose result doesn't
+        # fit the pipe's buffer can't exit until it is read.
+        while not cancelled.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if wait([receiver, proc.sentinel], min(remaining, 0.25)):
+                break
+        else:
             return None
+        try:
+            outcome: tuple[str, Any] | None = receiver.recv() if receiver.poll() else None
+        except (EOFError, OSError):
+            outcome = None
+        # Let the tool's own threads finish, within the time it has.
+        proc.join(max(0.0, deadline - time.monotonic()))
+        return outcome
 
-    outcome = await anyio.to_thread.run_sync(_wait_blocking)
-
-    if outcome is None and proc.is_alive():
-        # Timeout: kill the child cooperatively, then forcefully.
+    def _stop() -> None:
+        """Kill the child, cooperatively then forcefully, and
+        everything it started."""
+        assert proc.pid is not None
+        groups = {proc.pid} | (process_groups(proc.pid) if sys.platform != "win32" else set())
         proc.terminate()
-        await anyio.to_thread.run_sync(lambda: proc.join(1.0))
+        proc.join(1.0)
         if proc.is_alive():
-            os.kill(proc.pid, 9)  # type: ignore[arg-type]
-            await anyio.to_thread.run_sync(lambda: proc.join(1.0))
+            proc.kill()
+        kill_groups(groups)
+        proc.join(1.0)
+
+    outcome = None
+    timed_out = False
+    try:
+        # On cancellation the thread is left behind; it sees
+        # ``cancelled`` within a quarter of a second.
+        outcome = await anyio.to_thread.run_sync(_wait_blocking, abandon_on_cancel=True)
+    finally:
+        cancelled.set()
+        if proc.is_alive():
+            timed_out = outcome is None
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_stop)
+
+    if timed_out:
         raise _SubprocessTimeoutError(
             f"SubprocessSandbox: tool exceeded {timeout}s"
         )

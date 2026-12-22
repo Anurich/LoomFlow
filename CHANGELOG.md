@@ -7,6 +7,156 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [0.27.1] — Unreleased
+
+Fixes from an end-to-end audit of the library. Each has a regression
+test that fails on 0.27.0. Some change what you see after upgrading:
+read the next section first.
+
+### Upgrading: what behaves differently
+
+- **Skill scripts no longer see your API keys.** They get the same
+  minimal environment as `bash_tool`. A script that needs a variable
+  must be given it: `Skill(path, pass_env=["MY_TOKEN"])` or
+  `SkillSource(..., pass_env=...)`; `"*"` passes everything.
+- **A run that crashed on 0.27.0 starts over** when retried on 0.27.1,
+  with an idempotency key too, so tools it had finished can run again:
+  the old journal doesn't say which request its steps belong to. Runs
+  paused for approval still resume.
+- **Most facts now add up instead of replacing each other.** Only
+  predicates that hold one value (`lives_in`, `works_at`, `name_is`, …)
+  replace the old value. Stores take `single_valued_predicates=`;
+  `"all"` restores the old behaviour. Facts that earlier versions ended
+  wrongly stay ended: they can't be told from real endings.
+- **A named memory `namespace` no longer reads the shared facts.** It
+  starts empty on Chroma, Postgres and Redis. Facts written before stay
+  in the default place, where `forget()` on the named namespace does
+  **not** erase them. `"shared_facts": True` keeps the old behaviour.
+  Postgres gains a `namespace` column.
+- **Budgets now stop runs that used to overspend**: `Router`, `Debate`,
+  `send_message` and `Workflow.as_tool()`.
+- **Planning architectures send more input tokens**, because they now
+  include the agent's instructions, memory and history.
+- **Claude's default output cap is 16,000 tokens** when the model thinks
+  adaptively (it was 4,096, which thinking could use up). `max_tokens`
+  still wins.
+- **`run_sync` waits up to 30 seconds** for the fact extraction it
+  started, which used to be lost.
+- Anonymous runs without a `session_id` no longer share a team worker's
+  memory.
+- Under permissions that ask or deny, importing a skill's `tools.py` now
+  needs approval. `AllowAll`, the default, never asks.
+- `POST /run` cancels its run when the client disconnects, unless it
+  sent an `Idempotency-Key`.
+- `A2AClient.send` raises where it used to return an empty string, and
+  polls a task that is still working.
+- `resume()` without a prompt raises `NothingToResumeError` when there
+  is nothing to resume. It used to send the model a stray "continue".
+- `EvalReport.passed` is false when no case ran, and `loom eval` fails
+  when nothing was scored.
+- Subclasses of the network model adapters now get the same retries and
+  fact extraction as the adapters themselves.
+
+### Fixed: durable runs
+
+- **A failed run's tool results were reused by the next, different
+  request on the session.** After a refund whose run then failed, asking
+  for another refund reported the first one and sent nothing. Results
+  now replay only into the same request: the same prompt or idempotency
+  key after a crash, or `resume()`.
+- **Two processes on one session got each other's tool results.** Each
+  run has its own journal namespace. One limit remains: the same prompt
+  sent at once from two machines counts as a retry; an idempotency key
+  prevents that.
+- **`resume()` after a crash forgot the task.** With
+  `Tuning(checkpoint=True)` on a durable runtime, a checkpoint is saved
+  from the user's message on and after every turn. `resume()` also
+  honours `context.user_id` and can pause for approval.
+- One database error stopped the scheduler for good, and one unreadable
+  job row blocked every job.
+
+### Fixed: safety
+
+- **Structured-output retries skipped the output guardrails**, so text a
+  guard had blocked could be returned on the second try.
+- Tool error text and streamed thinking weren't guarded.
+- **A probability of NaN or outside 0–1 from a decider approved the
+  call.** It is now an error, and the call is denied.
+- `build_tools(ctx)` of a skill was cached across users.
+- `bash_tool` and the file tools didn't run in `SubprocessSandbox` or
+  `OSSandbox`, large results timed out there, and timed-out commands
+  left child processes running.
+- Two authors' workspace notes with the same title overwrote each other,
+  and processes sharing a directory lost writes.
+- Recalled memory is now marked as untrusted data in the prompt.
+- Redaction covers more kinds of secrets in the audit log.
+
+### Fixed: agents, teams and workflows
+
+- **`PlanAndExecute`, `ReWOO`, `TreeOfThoughts` and `Router` never sent
+  the agent's instructions or the conversation to the model.**
+- `PlanAndExecute` ignored `tools=` silently; it now warns.
+- `send_message` ignored the budget, had no depth limit, and could
+  forward an outdated reply. `Workflow.as_tool()` hid interruptions and
+  cost.
+- A delegation cycle between persistent workers hung forever.
+- A loop head joined by parallel branches ran once per branch.
+- `Reflexion` on a durable runtime replayed the first attempt's tools
+  into the next. `Reflexion` and `ActorCritic` return the best attempt.
+- `ReWOO` plans with the tools' argument schemas, and honours
+  `parallel_tool_calls=False` and tool timeouts.
+- Failures and budget stops in `Debate`, `Blackboard` and
+  `TreeOfThoughts`; typed handoffs with nested models in `Swarm`;
+  coroutines returned by workflow nodes; memory and tone in nested
+  workflows.
+- A team warns when its coordinator needs approval for destructive
+  tools but a worker holding such tools doesn't.
+
+### Fixed: models
+
+- **Every second `run_sync` call failed with "Event loop is closed"** on
+  `OpenAIModel`, `OpenAIEmbedder` and `CohereEmbedder`. On
+  `AnthropicModel` it cost a failed request and a retry. `JevModel` and
+  `A2AClient` had the same flaw.
+- LiteLLM got `AWS_ACCESS_KEY_ID` and `GOOGLE_APPLICATION_CREDENTIALS`
+  as API keys for `bedrock/` and `vertex_ai/` models.
+- Claude: thinking blocks are replayed in their original order and kept
+  across validation retries; no forced tool choice on models that reject
+  it; large `max_tokens` values work; tool calls in a refused reply
+  don't run.
+- Prices for Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2, and
+  OpenAI cache writes. OpenAI refusals are reported as such.
+- Counting tokens could block a run past its `timeout=` while tiktoken
+  downloaded its data.
+
+### Fixed: memory, loaders and tools
+
+- **Learning a second allergy ended the first**, and ended facts were
+  recalled into the prompt beside current ones.
+- With the hash embedder, SQLite, Chroma and other stores ranked recall
+  almost at random. They now rank by matching words, except Postgres and
+  Redis with RediSearch. SQLite recall is about four times faster on
+  5,000 episodes.
+- Redis without RediSearch filters by user before it ranks.
+- Word files lost tracked insertions, content controls, simple fields
+  and nested tables. Fixes for PDF, PowerPoint, Excel, CSV and HTML too.
+- Tighter FAISS and Chroma filters; `Agent.recall(user_id=...)`.
+- `edit_tool` turned CRLF line endings into LF, and `read_tool` raised
+  on binary files.
+
+### Fixed: MCP, A2A and evals
+
+- MCP: a hung server can't block a run for good, a dropped connection
+  reconnects without repeating the call in flight, and servers that
+  speak only the 2026-07-28 protocol work.
+- A2A: a 300-second default timeout (it was 5), and a paused run is
+  reported as `input-required`, not completed.
+- JSONL datasets broke on some Unicode line separators.
+
+### Changed
+
+- CI tests Python 3.13 and 3.14, and FAISS.
+
 ## [0.27.0] — 2026-12-04
 
 Adds `loom studio --root-path`, for Studio behind a proxy that serves it

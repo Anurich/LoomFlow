@@ -91,6 +91,9 @@ def _load_delimited(
     raw = read_text_file(
         path, encoding=encoding, errors=errors, universal_newlines=False
     )
+    # The csv module refuses a field over 128 KB unless told otherwise
+    # (a process-wide setting, so it is only ever raised).
+    _stdlib_csv.field_size_limit(max(_stdlib_csv.field_size_limit(), len(raw) + 1))
     if delimiter is None:
         delimiter = _sniff_delimiter(raw)
     reader = _stdlib_csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)

@@ -22,7 +22,15 @@ Recognised dict keys:
 * ``backend`` (required) — same scheme set as above
 * ``path`` / ``url`` / ``dsn`` — backend-specific connection target
 * ``namespace`` — partition / collection / key-prefix (consistent
-  name across backends; each backend maps it to its native kwarg)
+  name across backends; each backend maps it to its native kwarg).
+  Keeps episodes, facts and blocks of applications sharing one store
+  apart. ``sqlite`` and ``inmemory`` have no namespaces (give each
+  application its own file); they warn about it.
+* ``shared_facts`` — ``True`` keeps the facts of every namespace in
+  one place, as versions before 0.27.1 did (default ``False``). Facts
+  they wrote under a namespace other than the default stay in that
+  shared place: they don't say which namespace they came from, so they
+  can't be moved for you. Set this to keep using them.
 * ``embedder`` — ``"openai"`` / ``"hash"`` / explicit
   :class:`Embedder` instance (see
   :func:`loomflow.embeddings.resolve_embedder`). ``None`` triggers
@@ -46,14 +54,18 @@ so the ``Agent.__init__`` call site stays synchronous.
 
 from __future__ import annotations
 
+import logging
+import warnings
 from collections.abc import Mapping
 from typing import Any
 
 from ..core.errors import ConfigError
 from ..core.protocols import Embedder, Memory
-from ..embeddings.resolver import _default_embedder, resolve_embedder
+from ..embeddings.resolver import _default_embedder, _outside_loomflow, resolve_embedder
 
 __all__ = ["resolve_memory"]
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +161,16 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
     backend = backend.lower()
 
     with_facts = bool(spec.get("with_facts", True))
+    shared_facts = bool(spec.get("shared_facts", False))
+    if backend in ("inmemory", "sqlite") and spec.get("namespace") is not None:
+        warnings.warn(
+            f"memory= {backend} backend has no namespaces: namespace="
+            f"{spec.get('namespace')!r} is ignored and every application using "
+            "this store sees the same data. Give each its own "
+            + ("path." if backend == "sqlite" else "memory."),
+            UserWarning,
+            stacklevel=_outside_loomflow(),
+        )
 
     if backend == "inmemory":
         # No embedder involved (and so no hash-fallback warning); an
@@ -172,17 +194,27 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
             or spec.get("collection_name")
             or "jeeves_episodes"
         )
+        facts_collection = (
+            "jeeves_facts"
+            if shared_facts or collection == "jeeves_episodes"
+            else f"{collection}_facts"
+        )
         if path:
-            return _build_chroma_local(
+            memory = _build_chroma_local(
                 str(path),
                 embedder=embedder,
                 with_facts=with_facts,
                 collection_name=str(collection),
+                facts_collection_name=facts_collection,
             )
+            if with_facts:
+                _warn_unclaimed_facts(memory, facts_collection)
+            return memory
         return _build_chroma_ephemeral(
             embedder=embedder,
             with_facts=with_facts,
             collection_name=str(collection),
+            facts_collection_name=facts_collection,
         )
 
     if backend in ("postgres", "postgresql"):
@@ -206,6 +238,7 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
             url,
             embedder=embedder,
             namespace=str(namespace),
+            shared_facts=shared_facts,
             with_facts=with_facts,
             table_prefix=str(table_prefix),
             schema=schema,
@@ -230,6 +263,7 @@ def _resolve_dict(spec: Mapping[str, Any]) -> Memory:
             url,
             embedder=embedder,
             key_prefix=str(key_prefix),
+            shared_facts=shared_facts,
             use_vector_index=use_vector_index,
             with_facts=with_facts,
         )
@@ -268,6 +302,7 @@ def _build_chroma_ephemeral(
     embedder: Embedder,
     with_facts: bool = True,
     collection_name: str = "jeeves_episodes",
+    facts_collection_name: str = "jeeves_facts",
 ) -> Memory:
     from .backends.chroma import ChromaMemory
 
@@ -275,6 +310,7 @@ def _build_chroma_ephemeral(
         embedder=embedder,
         collection_name=collection_name,
         with_facts=with_facts,
+        facts_collection_name=facts_collection_name,
     )
 
 
@@ -284,6 +320,7 @@ def _build_chroma_local(
     embedder: Embedder,
     with_facts: bool = True,
     collection_name: str = "jeeves_episodes",
+    facts_collection_name: str = "jeeves_facts",
 ) -> Memory:
     from .backends.chroma import ChromaMemory
 
@@ -292,7 +329,22 @@ def _build_chroma_local(
         embedder=embedder,
         collection_name=collection_name,
         with_facts=with_facts,
+        facts_collection_name=facts_collection_name,
     )
+
+
+def _warn_unclaimed_facts(memory: Any, facts_collection: str) -> None:
+    """Say so, until this namespace has facts of its own, when the
+    collection every namespace used to share may hold some of its."""
+    names = {getattr(c, "name", c) for c in memory._client.list_collections()}
+    if facts_collection not in names and "jeeves_facts" in names:
+        _log.warning(
+            "memory= chroma: facts of this namespace now go to the collection %r. "
+            "Before 0.27.1 every namespace wrote to 'jeeves_facts', which is not "
+            "read, nor erased by forget(), from here. Pass 'shared_facts': True to "
+            "keep using it.",
+            facts_collection,
+        )
 
 
 def _build_postgres_lazy(
@@ -303,6 +355,7 @@ def _build_postgres_lazy(
     with_facts: bool = True,
     table_prefix: str = "",
     schema: str | None = None,
+    shared_facts: bool = False,
 ) -> Memory:
     """Wrap ``await PostgresMemory.connect(dsn)`` in a
     :class:`LazyMemory` so the sync :class:`Agent` constructor
@@ -321,6 +374,7 @@ def _build_postgres_lazy(
             init_schema=True,
             table_prefix=table_prefix,
             schema=schema,
+            shared_facts=shared_facts,
         )
         return result
 
@@ -334,9 +388,18 @@ def _build_redis_lazy(
     key_prefix: str = "jeeves:episode:",
     use_vector_index: bool = True,
     with_facts: bool = True,
+    shared_facts: bool = False,
 ) -> Memory:
-    from .backends.redis import RedisMemory
+    from .backends.redis import DEFAULT_INDEX_NAME, DEFAULT_KEY_PREFIX, RedisMemory
     from .lazy import LazyMemory
+
+    # A namespace of its own gets its own index and fact keys; the
+    # default one keeps the names it always had.
+    index_name, fact_key_prefix = DEFAULT_INDEX_NAME, "jeeves:fact:"
+    if key_prefix != DEFAULT_KEY_PREFIX:
+        index_name = f"{DEFAULT_INDEX_NAME}:{key_prefix}"
+        if not shared_facts:
+            fact_key_prefix = f"loomflow-facts:{key_prefix}"
 
     async def _build() -> Memory:
         result: Memory = await RedisMemory.connect(
@@ -345,6 +408,8 @@ def _build_redis_lazy(
             key_prefix=key_prefix,
             use_vector_index=use_vector_index,
             with_facts=with_facts,
+            index_name=index_name,
+            fact_key_prefix=fact_key_prefix,
         )
         return result
 

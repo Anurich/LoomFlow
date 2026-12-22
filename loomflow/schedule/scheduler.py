@@ -62,6 +62,8 @@ _log = logging.getLogger("loomflow.schedule")
 MAX_ID_LENGTH = 128
 #: How late a run may start when ``catch_up=False``: a poll can lag.
 _ON_TIME_S = 60.0
+#: Waits between tries at recording a run that is done.
+_RECORD_RETRY_S = (0.1, 0.5, 2.0, 5.0)
 
 
 @dataclass(frozen=True)
@@ -439,6 +441,26 @@ class Scheduler:
                 return updated
         raise RuntimeError(f"job {job_id!r} kept changing")
 
+    async def _record(
+        self, job: ScheduledJob, change: Callable[[ScheduledJob], ScheduledJob | None]
+    ) -> tuple[bool, ScheduledJob | None]:
+        """:meth:`_update` for a run that ended, through a database
+        hiccup. ``(False, None)`` when it can't be recorded: once the
+        lease runs out the job is claimed again, and a finished run
+        comes back from its idempotency key instead of running again."""
+        for wait in (*_RECORD_RETRY_S, None):
+            try:
+                return True, await self._update(job.id, job.user_id, change)
+            except Exception:  # noqa: BLE001 — never stops the scheduler
+                if wait is None:
+                    _log.error(
+                        "scheduler: could not record the run of job %r; it is looked at "
+                        "again once its lease runs out", job.id, exc_info=True,
+                    )
+                else:
+                    await anyio.sleep(wait)
+        return False, None
+
     async def _claim_due(self, now: datetime, limit: int) -> builtins.list[tuple[ScheduledJob, str]]:
         if not self._agents:
             return []
@@ -447,23 +469,33 @@ class Scheduler:
         for job in candidates:
             if len(claimed) >= limit:
                 break
-            owner = new_id("fire")
-            current: ScheduledJob | None = job
-            while current is not None:
-                plan = _jobs.claim(current, now=now, owner=owner, lease=self._lease)
-                if plan is None:
-                    break
-                updated, has_run = plan
-                if await self._store.replace(updated, rev=current.rev):
-                    updated.rev = current.rev + 1
-                    if has_run:
-                        claimed.append((updated, owner))
-                    elif updated.last_run is not None and updated.last_run.status == "missed":
-                        _log.info("scheduler: job %r skipped a missed run", updated.id)
-                    break
-                # Someone else wrote the job first: look again.
-                current = await self._store.get(job.id, user_id=job.user_id)
+            try:
+                got = await self._claim(job, now)
+            except Exception:  # noqa: BLE001 — still run the ones claimed; it stays due
+                _log.warning("scheduler: could not claim job %r", job.id, exc_info=True)
+                continue
+            if got is not None:
+                claimed.append(got)
         return claimed
+
+    async def _claim(self, job: ScheduledJob, now: datetime) -> tuple[ScheduledJob, str] | None:
+        owner = new_id("fire")
+        current: ScheduledJob | None = job
+        while current is not None:
+            plan = _jobs.claim(current, now=now, owner=owner, lease=self._lease)
+            if plan is None:
+                return None
+            updated, has_run = plan
+            if await self._store.replace(updated, rev=current.rev):
+                updated.rev = current.rev + 1
+                if has_run:
+                    return updated, owner
+                if updated.last_run is not None and updated.last_run.status == "missed":
+                    _log.info("scheduler: job %r skipped a missed run", updated.id)
+                return None
+            # Someone else wrote the job first: look again.
+            current = await self._store.get(job.id, user_id=job.user_id)
+        return None
 
     async def _execute_counted(self, job: ScheduledJob, owner: str) -> None:
         try:
@@ -553,7 +585,7 @@ class Scheduler:
                 retry = back.fire.model_copy(update={"lease_until": self._clock() + self._lease})
                 return back.model_copy(update={"fire": retry})
 
-            await self._update(job.id, job.user_id, _later)
+            await self._record(job, _later)
             return None
 
         status: Literal["finished", "paused", "failed"]
@@ -572,15 +604,20 @@ class Scheduler:
             _log.warning("scheduler: job %r failed (attempt %d): %s", job.id, fire.attempt, note)
 
         with anyio.CancelScope(shield=True):
-            done = await self._update(
-                job.id,
-                job.user_id,
+            recorded, done = await self._record(
+                job,
                 lambda j: _jobs.finish(
                     j, owner=owner, now=self._clock(), status=status, session_id=session, error=note
                 ),
             )
+        if not recorded:
+            return None
         if done is None:
-            gone = await self._store.get(job.id, user_id=job.user_id)
+            try:
+                gone = await self._store.get(job.id, user_id=job.user_id)
+            except Exception:  # noqa: BLE001 — only decides what to report
+                _log.warning("scheduler: could not look up job %r", job.id, exc_info=True)
+                return None
             if gone is not None:
                 _log.warning(
                     "scheduler: job %r finished after another server took it over", job.id

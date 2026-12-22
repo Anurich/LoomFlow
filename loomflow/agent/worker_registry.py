@@ -54,6 +54,7 @@ import hashlib
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -79,6 +80,25 @@ class CrossUserWorkerError(RuntimeError):
     tool-result error string; other architectures emit an
     architecture event and degrade per call site).
     """
+
+
+class WorkerCycleError(RuntimeError):
+    """A worker was called from inside its own run: A delegated to B,
+    whose own team delegated back to B's caller chain.
+
+    The worker's session is locked by the call that is waiting for
+    this one, so it could never start. Raised instead of hanging;
+    ``delegate`` and ``send_message`` return it to the model as an
+    error."""
+
+
+# The worker sessions the calls enclosing this one are holding, as
+# ``(id(handle), session id, run id of the holder)``. A run nested in
+# the holder's that waits for one of them would deadlock; the holder's
+# own run (a parallel delegation to the same worker) just waits.
+_held_sessions_var: ContextVar[frozenset[tuple[int, str, str]]] = ContextVar(
+    "loomflow_held_worker_sessions", default=frozenset()
+)
 
 
 # Mirror :func:`Supervisor.add_worker` identifier-safety check at
@@ -131,9 +151,11 @@ class _WorkerHandle:
 
     A registered worker keeps one stable session per user:
     :meth:`session_for` derives it from ``session_id``, so alice and
-    bob each get their own conversation with the same worker, and an
-    anonymous run (``user_id=None``) gets the base ``session_id``.
-    Calls are serialised per user session, not across users.
+    bob each get their own conversation with the same worker, across
+    all of that user's chats. An anonymous run (``user_id=None``) may
+    be anybody's, so it gets one per conversation, derived from the
+    run's own ``session_id``: reuse that id to keep the worker's
+    memory across runs. Calls are serialised per worker session.
 
     A spawned worker (``owner_only=True``) belongs to the run that
     created it: ``user_id`` is that run's user and every other caller,
@@ -160,9 +182,17 @@ class _WorkerHandle:
     _user_locks: dict[str, anyio.Lock] = field(default_factory=dict)
 
     def session_for(self, user_id: str | None) -> str:
-        """The worker's stable session id for ``user_id``'s runs."""
-        if self.owner_only or user_id is None:
+        """The worker's stable session id for ``user_id``'s runs; for
+        an anonymous caller, for the current run's conversation (the
+        base ``session_id`` outside a run)."""
+        if self.owner_only:
             return self.session_id
+        if user_id is None:
+            caller_session = get_run_context().session_id
+            if caller_session is None:
+                return self.session_id
+            digest = hashlib.sha256(caller_session.encode("utf-8")).hexdigest()
+            return f"{self.session_id}__s{digest[:16]}"
         digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()
         return f"{self.session_id}__u{digest[:16]}"
 
@@ -177,7 +207,8 @@ class _WorkerHandle:
 async def acquire_worker_session(
     handle: _WorkerHandle, caller_user: str | None
 ) -> AsyncIterator[_WorkerHandle]:
-    """Ownership check → per-user lock → touch, in ONE place.
+    """Ownership check → cycle check → per-session lock → touch, in
+    ONE place.
 
     Every architecture that invokes a persistent worker MUST enter
     the worker's session through this helper, and run the worker
@@ -189,6 +220,9 @@ async def acquire_worker_session(
       :class:`CrossUserWorkerError` for any caller whose ``user_id``
       differs from its owner's, ``None`` included, before taking the
       lock.
+    * **Cycle** — a call made from inside the same worker session (A →
+      B → A) raises :class:`WorkerCycleError` instead of waiting for
+      itself forever.
     * **Lock** — held for the duration of the ``async with`` body so
       concurrent invocations of the same worker session serialise
       instead of interleaving writes into it. Different users don't
@@ -202,17 +236,32 @@ async def acquire_worker_session(
             f"user_id {caller_user!r}. Cross-tenant delegation is "
             "rejected."
         )
-    if handle.owner_only or caller_user is None:
-        async with handle.lock:
-            handle.touch()
-            yield handle
-        return
-    key = str(caller_user)
-    lock = handle._user_locks.setdefault(key, anyio.Lock())
+    key = handle.session_for(caller_user)
+    held = _held_sessions_var.get()
+    run_id = get_run_context().run_id
+    if any(h == id(handle) and k == key and r != run_id for h, k, r in held):
+        raise WorkerCycleError(
+            f"worker {handle.role!r} ({handle.worker_id}) is already "
+            "running further up this chain of delegations and is waiting "
+            "for this call. Do this part yourself instead of delegating "
+            "it back."
+        )
+    lock = (
+        handle.lock
+        if key == handle.session_id
+        else handle._user_locks.setdefault(key, anyio.Lock())
+    )
     try:
         async with lock:
             handle.touch()
-            yield handle
+            token = _held_sessions_var.set(held | {(id(handle), key, run_id)})
+            try:
+                yield handle
+            finally:
+                try:
+                    _held_sessions_var.reset(token)
+                except ValueError:
+                    pass  # closed from another task: that context is gone
     finally:
         # Drop idle locks so a long-lived server doesn't keep one per
         # user it has ever seen.

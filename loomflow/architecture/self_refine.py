@@ -121,7 +121,7 @@ class SelfRefine:
         self._refiner_model = resolve_role_model(refiner_model)
 
     def declared_workers(self) -> dict[str, Agent]:
-        return {}
+        return self._base.declared_workers()
 
     async def run(
         self,

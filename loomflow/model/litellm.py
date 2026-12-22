@@ -124,6 +124,9 @@ class LiteLLMModel(OpenAIModel):
                         break
             if resolved_key is not None:
                 defaults["api_key"] = resolved_key
+            elif secrets is not None:
+                for key, value in _provider_credentials(model, secrets, defaults).items():
+                    defaults.setdefault(key, value)
             client = _LiteLLMClient(**defaults)
 
         # Skip OpenAIModel's openai-SDK import path by passing the
@@ -185,9 +188,10 @@ def _candidate_env_vars(model_spec: str) -> list[str]:
     if spec_lower.startswith("command-"):
         return ["COHERE_API_KEY"]
     if spec_lower.startswith("bedrock/"):
-        return ["AWS_ACCESS_KEY_ID"]
-    if spec_lower.startswith("vertex_ai/"):
-        return ["GOOGLE_APPLICATION_CREDENTIALS"]
+        # Only a Bedrock API key works as ``api_key`` (LiteLLM sends it
+        # as a bearer token). AWS credentials go in as their own
+        # arguments: see ``_provider_credentials``.
+        return ["AWS_BEARER_TOKEN_BEDROCK"]
     if spec_lower.startswith("gemini/"):
         return ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
     if spec_lower.startswith("groq/"):
@@ -199,3 +203,37 @@ def _candidate_env_vars(model_spec: str) -> list[str]:
     if spec_lower.startswith("azure/"):
         return ["AZURE_OPENAI_API_KEY", "AZURE_API_KEY"]
     return []
+
+
+_AWS_CREDENTIAL_KWARGS = {
+    "aws_access_key_id": "AWS_ACCESS_KEY_ID",
+    "aws_secret_access_key": "AWS_SECRET_ACCESS_KEY",
+    "aws_session_token": "AWS_SESSION_TOKEN",
+}
+
+
+def _provider_credentials(
+    model_spec: str, secrets: Any, given: dict[str, Any]
+) -> dict[str, Any]:
+    """Credentials that aren't an API key, from the Secrets backend, as
+    the LiteLLM arguments they belong in: the AWS credential set for
+    Bedrock, the service-account file (or its JSON) for Vertex AI.
+
+    ``{}`` leaves LiteLLM to its own lookup: when the set is
+    incomplete, or the caller already passed AWS arguments (``given``).
+    """
+    spec_lower = model_spec.lower()
+    if spec_lower.startswith("bedrock/"):
+        if any(k.startswith("aws_") and k != "aws_region_name" for k in given):
+            return {}
+        found = {
+            kwarg: secrets.lookup_sync(env_var)
+            for kwarg, env_var in _AWS_CREDENTIAL_KWARGS.items()
+        }
+        if not found["aws_access_key_id"] or not found["aws_secret_access_key"]:
+            return {}
+        return {k: v for k, v in found.items() if v}
+    if spec_lower.startswith("vertex_ai/"):
+        credentials = secrets.lookup_sync("GOOGLE_APPLICATION_CREDENTIALS")
+        return {"vertex_credentials": credentials} if credentials else {}
+    return {}

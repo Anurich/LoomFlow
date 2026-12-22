@@ -36,6 +36,18 @@ def _table(table: Any) -> str:
     return "\n".join(out)
 
 
+def _paragraph_text(paragraph: Any) -> str:
+    """Runs, line breaks (as a space) and fields, in order."""
+    parts: list[str] = []
+    for node in paragraph._p:  # noqa: SLF001
+        kind = node.tag.rsplit("}", 1)[-1]
+        if kind == "br":
+            parts.append(" ")
+        elif kind in ("r", "fld"):
+            parts += [t.text or "" for t in node if t.tag.endswith("}t")]
+    return " ".join("".join(parts).split())
+
+
 def _shape_blocks(shape: Any, title_shape: Any, blocks: list[str]) -> None:
     # python-pptx hands out a new wrapper each time, so compare ids.
     if title_shape is not None and shape.shape_id == title_shape.shape_id:
@@ -52,7 +64,7 @@ def _shape_blocks(shape: Any, title_shape: Any, blocks: list[str]) -> None:
     if not getattr(shape, "has_text_frame", False):
         return
     paragraphs = [
-        (paragraph.level or 0, " ".join("".join(run.text for run in paragraph.runs).split()))
+        (paragraph.level or 0, _paragraph_text(paragraph))
         for paragraph in shape.text_frame.paragraphs
     ]
     paragraphs = [(level, text) for level, text in paragraphs if text]

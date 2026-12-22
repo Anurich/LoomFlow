@@ -58,6 +58,7 @@ journaled — that step re-executes on resume — with a one-time warning.
 
 from __future__ import annotations
 
+import logging
 import pickle
 import sqlite3
 import threading
@@ -75,6 +76,8 @@ from ..core.errors import RuntimeJournalError
 from ..core.ids import new_id
 from ..core.types import Message, Usage
 from . import _codec
+
+_log = logging.getLogger("loomflow.runtime")
 
 #: How a durable store writes step values: tagged JSON (the default)
 #: or pickle (opt-in; see the module docstring).
@@ -680,6 +683,10 @@ _PG_CHECKPOINT_RETENTION_SQL = (
 )
 
 
+#: Opening a journal file larger than this logs a reminder to prune it.
+_LARGE_JOURNAL_BYTES = 1_000_000_000
+
+
 class SqliteJournalStore:
     """SQLite-backed journal. Durable across process restarts.
 
@@ -706,6 +713,12 @@ class SqliteJournalStore:
         self._lock = threading.Lock()
         self._closed = False
         self._max_checkpoints = max_checkpoints_per_session
+        if self._path.exists() and self._path.stat().st_size > _LARGE_JOURNAL_BYTES:
+            _log.warning(
+                "the journal %s is over %d MB. It keeps every run until you delete old "
+                "ones: await runtime.store.prune(before=...)",
+                self._path, _LARGE_JOURNAL_BYTES // 1_000_000,
+            )
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")

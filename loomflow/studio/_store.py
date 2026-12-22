@@ -18,12 +18,13 @@ compact ``json.dumps`` text.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
 import statistics
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -324,6 +325,11 @@ class StudioStore:
         self.readonly = readonly
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # A new file holds prompts and replies: for its owner only.
+            # (An existing file keeps its mode; SQLite gives its -wal and
+            # -shm files the same one.)
+            with suppress(FileExistsError):
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             with self._connect() as conn:
                 conn.executescript(_SCHEMA)
                 conn.execute(

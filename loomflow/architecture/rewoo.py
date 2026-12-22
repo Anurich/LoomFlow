@@ -71,20 +71,25 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 import anyio
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
-from ..core.types import Event, Message, Role, ToolCall, ToolResult
+from ..core.types import Event, Message, ToolCall, ToolDef, ToolResult
 from .base import AgentSession, Dependencies
 from .helpers import (
     budget_gate,
+    build_task_context,
     consume_usage,
     fill_template,
     parse_fenced_json,
+    raise_from_task_group,
+    render_tool_output,
     resolve_role_model,
     run_gated_tool,
     stamp_destructive,
     text_only_model_call,
+    with_role_prompt,
 )
+from .react import _dispatch_batches
 
 if TYPE_CHECKING:
     from ..agent.api import Agent
@@ -129,11 +134,14 @@ class ReWOOStep(BaseModel):
     id: str
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
+    # Every id in the plan: planners don't always number steps ``En``,
+    # and ``{{fetch}}`` is a reference only if a step has that id.
+    _plan_ids: frozenset[str] = PrivateAttr(default=frozenset())
 
     @property
     def depends_on(self) -> list[str]:
-        """Extract ``{{En}}`` step ids referenced in args."""
-        return _extract_placeholders(self.args)
+        """Extract the step ids referenced in args."""
+        return _extract_placeholders(self.args, self._plan_ids)
 
 
 class ReWOOPlan(BaseModel):
@@ -204,7 +212,10 @@ class ReWOO:
         # (no extra list_tools round-trip per executed step).
         tool_defs = await deps.tools.list_tools()
         destructive_map = {d.name: d.destructive for d in tool_defs}
-        plan = await self._make_plan(deps, session, prompt, tool_defs)
+        # The agent's instructions, memory and conversation: the planner
+        # and the solver get them ahead of their role prompts.
+        context = await build_task_context(deps, session, prompt)
+        plan = await self._make_plan(deps, session, context, tool_defs)
         if len(plan.steps) > self._max_steps:
             plan = ReWOOPlan(steps=plan.steps[: self._max_steps])
         yield Event.architecture_event(
@@ -221,6 +232,8 @@ class ReWOO:
             session.output = (
                 "Planner produced no steps; cannot execute."
             )
+            session.interrupted = True
+            session.interruption_reason = "empty_plan"
             yield Event.architecture_event(
                 session.id, "rewoo.empty_plan"
             )
@@ -234,6 +247,8 @@ class ReWOO:
                 "Planner produced a plan with cyclic dependencies; "
                 "cannot execute."
             )
+            session.interrupted = True
+            session.interruption_reason = "cyclic_plan"
             yield Event.architecture_event(
                 session.id, "rewoo.cyclic_plan"
             )
@@ -264,6 +279,7 @@ class ReWOO:
                 destructive_map,
                 executed,
                 {s.id for s in plan.steps},
+                {d.name: d for d in tool_defs},
             )
             results.update(level_results)
             for step in level:
@@ -291,7 +307,7 @@ class ReWOO:
             session.id, "rewoo.solver_started"
         )
         final = await self._solve(
-            deps, session, prompt, plan, results
+            deps, session, prompt, plan, results, context
         )
         session.output = final
         session.metadata["rewoo_plan"] = plan.model_dump()
@@ -311,22 +327,20 @@ class ReWOO:
         self,
         deps: Dependencies,
         session: AgentSession,
-        prompt: str,
-        tool_defs: list[Any],
+        context: list[Message],
+        tool_defs: list[ToolDef],
     ) -> ReWOOPlan:
         tool_descriptions = (
             "\n".join(
-                f"  - {t.name}: {t.description}" for t in tool_defs
+                f"  - {t.name}: {t.description}{_describe_args(t)}"
+                for t in tool_defs
             )
             or "  (no tools registered)"
         )
         planner_text = fill_template(
             self._planner_prompt, tool_descriptions=tool_descriptions
         )
-        msgs = [
-            Message(role=Role.SYSTEM, content=planner_text),
-            Message(role=Role.USER, content=prompt),
-        ]
+        msgs = with_role_prompt(context, planner_text)
         text, usage = await text_only_model_call(
             deps, "rewoo_planner", msgs, model=self._planner_model
         )
@@ -340,6 +354,7 @@ class ReWOO:
         prompt: str,
         plan: ReWOOPlan,
         results: dict[str, ReWOOStepResult],
+        context: list[Message],
     ) -> str:
         max_chars = deps.tool_result_max_chars
 
@@ -361,10 +376,9 @@ class ReWOO:
             f"Step outputs:\n{results_text}\n\n"
             f"Produce the final answer."
         )
-        msgs = [
-            Message(role=Role.SYSTEM, content=self._solver_prompt),
-            Message(role=Role.USER, content=user_content),
-        ]
+        msgs = with_role_prompt(
+            context, self._solver_prompt, user_content, final=True
+        )
         # The solver produces the run's final answer — forward the
         # caller's output_schema so native structured-output
         # adapters can constrain it.
@@ -384,28 +398,46 @@ class ReWOO:
 # ---------------------------------------------------------------------------
 
 
+def _describe_args(tool: ToolDef) -> str:
+    """The tool's parameters for the planner: it writes the arguments
+    of every call without ever being offered the tool itself."""
+    schema = tool.input_schema or {}
+    if not schema.get("properties"):
+        return ""
+    return "\n    args schema: " + json.dumps(schema, ensure_ascii=False, default=str)
+
+
 # ``{{E1}}`` (our planner format), ``{E1}`` (what ``{{E1}}`` in a
 # custom prompt becomes once ``str.format`` has filled it) or ``#E1``
-# (the paper's).
+# (the paper's). Any name matches; :func:`_extract_placeholders` keeps
+# the ones that are step ids.
 _PLACEHOLDER_RE = re.compile(
-    r"\{\{(E\d+)\}\}|(?<!\{)\{(E\d+)\}(?!\})|(?<![\w#])#(E\d+)\b"
+    r"\{\{\s*([^{}]+?)\s*\}\}"
+    r"|(?<!\{)\{([A-Za-z_][\w-]*)\}(?!\})"
+    r"|(?<![\w#])#([A-Za-z_]\w*)\b"
 )
+_STEP_ID_RE = re.compile(r"E\d+")
 
 
 def _placeholder_id(match: re.Match[str]) -> str:
     return match.group(1) or match.group(2) or match.group(3)
 
 
-def _extract_placeholders(value: Any) -> list[str]:
+def _extract_placeholders(
+    value: Any, known: frozenset[str] = frozenset()
+) -> list[str]:
     """Recursively walk ``value`` (a dict / list / str) and collect
-    every ``{{En}}`` placeholder id. Used to compute step
-    dependencies from ``ReWOOStep.args``."""
+    every placeholder id: ``{{En}}``, and any other name that is in
+    ``known`` (the plan's step ids). Used to compute step dependencies
+    from ``ReWOOStep.args``."""
     found: set[str] = set()
 
     def _walk(v: Any) -> None:
         if isinstance(v, str):
             for m in _PLACEHOLDER_RE.finditer(v):
-                found.add(_placeholder_id(m))
+                sid = _placeholder_id(m)
+                if sid in known or _STEP_ID_RE.fullmatch(sid):
+                    found.add(sid)
         elif isinstance(v, dict):
             for sub in v.values():
                 _walk(sub)
@@ -463,19 +495,19 @@ def _topological_levels(
     while remaining:
         # Steps whose deps are all placed already (or unknown ids)
         # qualify for this level.
+        # In plan order: destructive steps run in the order planned.
         current_level = [
-            by_id[sid]
-            for sid in remaining
-            if all(
+            step
+            for sid, step in by_id.items()
+            if sid in remaining
+            and all(
                 dep in placed or dep not in by_id
-                for dep in by_id[sid].depends_on
+                for dep in step.depends_on
             )
         ]
         if not current_level:
             # Nothing made progress → cycle.
             return None
-        # Stable order within a level: by step id (lexicographic).
-        current_level.sort(key=lambda s: s.id)
         levels.append(current_level)
         for s in current_level:
             placed.add(s.id)
@@ -493,43 +525,55 @@ async def _execute_level(
     destructive_map: dict[str, bool] | None = None,
     executed: dict[str, tuple[ToolCall, ToolResult]] | None = None,
     plan_ids: set[str] | None = None,
+    tool_defs: dict[str, ToolDef] | None = None,
 ) -> dict[str, ReWOOStepResult]:
-    """Run every step in ``level`` (parallel or sequential) and
-    return the new step results keyed by step id. The tool call and
-    result of each step that ran land in ``executed``."""
+    """Run every step in ``level`` and return the new step results
+    keyed by step id. The tool call and result of each step that ran
+    land in ``executed``.
+
+    Steps run concurrently under the same rules as a ReAct turn's tool
+    calls: a destructive tool always runs alone, in plan order, and
+    ``parallel_tool_calls=False`` (or ``parallel=False``) runs
+    everything one by one."""
     new_results: dict[str, ReWOOStepResult] = {}
     executed = executed if executed is not None else {}
     known = plan_ids if plan_ids is not None else set(prior_results) | {s.id for s in level}
 
-    if parallel and len(level) > 1:
-        async with anyio.create_task_group() as tg:
-            for slot, step in enumerate(level):
-                tg.start_soon(
-                    _run_one_step,
-                    deps,
-                    session,
-                    step,
-                    prior_results,
-                    new_results,
-                    slot,
-                    destructive_map,
-                    executed,
-                    known,
-                )
+    async def _run(slot: int) -> None:
+        await _run_one_step(
+            deps,
+            session,
+            level[slot],
+            prior_results,
+            new_results,
+            slot,
+            destructive_map,
+            executed,
+            known,
+            tool_defs,
+        )
+
+    if parallel:
+        batches = _dispatch_batches(
+            deps,
+            [ToolCall(id=s.id, tool=s.tool) for s in level],
+            destructive_map or {},
+        )
     else:
-        for slot, step in enumerate(level):
-            await _run_one_step(
-                deps,
-                session,
-                step,
-                prior_results,
-                new_results,
-                slot,
-                destructive_map,
-                executed,
-                known,
-            )
-    return new_results
+        batches = [[slot] for slot in range(len(level))]
+    for batch in batches:
+        if len(batch) == 1:
+            await _run(batch[0])
+            continue
+        try:
+            async with anyio.create_task_group() as tg:
+                for slot in batch:
+                    tg.start_soon(_run, slot)
+        except BaseExceptionGroup as group:
+            # As in ReAct: a failed dispatch is raised as itself.
+            raise_from_task_group(group)
+    # In plan order, not completion order.
+    return {s.id: new_results[s.id] for s in level if s.id in new_results}
 
 
 async def _run_one_step(
@@ -542,6 +586,7 @@ async def _run_one_step(
     destructive_map: dict[str, bool] | None = None,
     executed: dict[str, tuple[ToolCall, ToolResult]] | None = None,
     plan_ids: set[str] | None = None,
+    tool_defs: dict[str, ToolDef] | None = None,
 ) -> None:
     """Resolve placeholders, dispatch the tool call through the
     SHARED gated executor (hooks → permissions → approval handler →
@@ -585,6 +630,7 @@ async def _run_one_step(
         slot=slot,
         step_name=f"rewoo_step_{step.id}",
         destructive_map=destructive_map,
+        tool_defs=tool_defs,
     )
 
     # Record this tool call for plan_write's strong-mode
@@ -603,7 +649,7 @@ async def _run_one_step(
         out_results[step.id] = ReWOOStepResult(
             step_id=step.id,
             tool=step.tool,
-            output=str(tool_result.output),
+            output=render_tool_output(tool_result.output),
         )
     else:
         out_results[step.id] = ReWOOStepResult(
@@ -656,4 +702,7 @@ def _parse_rewoo_plan(text: str) -> ReWOOPlan:
         used.add(sid)
         steps.append(ReWOOStep(id=sid, tool=tool, args=args))
 
+    ids = frozenset(used)
+    for step in steps:
+        step._plan_ids = ids
     return ReWOOPlan(steps=steps)

@@ -140,7 +140,10 @@ def _inline_pieces(node: Any, out: list[str]) -> None:
         return
     lead = text[: len(text) - len(text.lstrip())]
     tail = text[len(text.rstrip()) :]
-    if name == "a":
+    if name in _BLOCK_TAGS or name in ("td", "th", "tr"):
+        # Two blocks flattened onto one line are still two words.
+        out.append(f" {text} ")
+    elif name == "a":
         target = _link_target(node.get("href"))
         out.append(f"{lead}[{core}]({target}){tail}" if target else text)
     else:
@@ -247,14 +250,18 @@ def _walk(node: object, parts: list[str]) -> None:
     if name in ("table",):
         rows: list[list[str]] = []
         for tr in node.find_all("tr"):  # type: ignore[attr-defined]
+            if tr.find_parent("table") is not node:
+                continue  # a nested table's row: read as part of its cell
             cells = [
-_inline_text(td).replace("\n", " ").replace("|", "\\|")
+                " ".join(_inline_text(td).split()).replace("|", "\\|")
                 for td in tr.find_all(["th", "td"])
+                if td.find_parent("table") is node
             ]
             if cells:
                 rows.append(cells)
         if rows:
-            header = rows[0]
+            # A header cell spanning columns leaves the first row short.
+            header = rows[0] + [""] * (max(map(len, rows)) - len(rows[0]))
             parts.append(
                 "\n\n| "
                 + " | ".join(header)
@@ -331,16 +338,27 @@ def _walk_list(node: object, parts: list[str], depth: int) -> None:
     parent's text."""
     ordered = getattr(node, "name", None) == "ol"
     indent = "  " * depth
-    for i, li in enumerate(
-        node.find_all("li", recursive=False),  # type: ignore[attr-defined]
-        start=1,
-    ):
+    i = 0
+    for li in node.children:  # type: ignore[attr-defined]
+        li_name = getattr(li, "name", None)
+        if li_name in ("ul", "ol"):  # invalid but common: a list right in a list
+            _walk_list(li, parts, depth + 1)
+            continue
+        if li_name != "li":  # stray content between the items: keep it
+            text = _inline_text(li) if li_name not in _SKIP_TAGS else ""
+            if text:
+                parts.append(f"{indent}- {text}\n")
+            continue
+        i += 1
         own: list[str] = []
         nested: list[object] = []
+        code: list[str] = []
         for child in li.children:
             child_name = getattr(child, "name", None)
             if child_name in ("ul", "ol"):
                 nested.append(child)
+            elif child_name == "pre":
+                code.append(_code_block(child))
             elif child_name is None:
                 text = str(child).strip() if _is_content_text(child) else ""
                 if text:
@@ -353,6 +371,7 @@ def _walk_list(node: object, parts: list[str], depth: int) -> None:
         if text:
             marker = f"{i}." if ordered else "-"
             parts.append(f"{indent}{marker} {text}\n")
+        parts.extend(code)
         for sub in nested:
             _walk_list(sub, parts, depth + 1)
 
@@ -409,7 +428,11 @@ def load_html(
     else:
         body = soup.find("body") or soup
     parts: list[str] = [f"# {title}\n"]
-    _walk(body, parts)
+    try:
+        _walk(body, parts)
+    except RecursionError:
+        # Nested too deep to walk: keep the text, without its structure.
+        parts = [f"# {title}\n\n", body.get_text("\n", strip=True)]
 
     # Collapse runs of blank lines and strip trailing whitespace.
     text = "".join(parts)

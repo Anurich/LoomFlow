@@ -9,7 +9,9 @@ agent has learned, with when they were true and when it learned them.
 """
 
 from .base import (
+    SINGLE_VALUED_PREDICATES,
     FactStore,
+    ReplacingFact,
     as_utc,
     count_facts,
     delete_blocks,
@@ -24,12 +26,14 @@ from .redis import RedisFactStore
 from .sqlite import SqliteFactStore
 
 __all__ = [
+    "SINGLE_VALUED_PREDICATES",
     "ChromaFactStore",
     "FactStore",
     "InMemoryFactStore",
     "Neo4jFactStore",
     "PostgresFactStore",
     "RedisFactStore",
+    "ReplacingFact",
     "SqliteFactStore",
     "as_utc",
     "count_facts",

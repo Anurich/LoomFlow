@@ -370,6 +370,7 @@ class _Builder:
         from .architecture.react import ReAct
         from .architecture.reflexion import Reflexion
         from .architecture.router import Router
+        from .architecture.self_refine import SelfRefine
         from .architecture.supervisor import Supervisor
         from .architecture.swarm import Swarm
 
@@ -387,6 +388,9 @@ class _Builder:
             await self._visit_blackboard(arch, parent_id)
         elif isinstance(arch, Reflexion):
             await self._visit_reflexion(arch, parent_id)
+        elif isinstance(arch, SelfRefine):
+            # Same agent, so no nodes of its own: draw what it wraps.
+            await self._visit_architecture(arch._base, parent_id=parent_id)
         elif isinstance(arch, ReAct):
             # Single-agent default; no extra structure beyond tools.
             return

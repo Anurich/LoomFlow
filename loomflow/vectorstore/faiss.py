@@ -10,8 +10,10 @@ https://github.com/facebookresearch/faiss/wiki/The-index-factory).
 
 FAISS doesn't natively support metadata filtering — we apply the
 ``filter`` argument by post-filtering the candidate set after the
-ANN search returns. For tight filters with large ``k``, we
-internally over-fetch so enough candidates survive the filter.
+ANN search returns, over-fetching so enough candidates survive. When a
+tight filter still leaves fewer than ``k``, the matching chunks are
+scored exactly from the cached vectors instead, so a filter never hides
+results that exist.
 
 We also keep a parallel in-process vector list to support MMR
 diversity reranking (some FAISS index types can't reconstruct
@@ -32,7 +34,9 @@ id is an upsert: the old row is masked the same way.
 Writes (``add`` / ``delete`` / compaction) are serialised by a lock:
 the index is filled in a worker thread, and without it two concurrent
 ``add`` calls could interleave so that index rows and ids no longer
-line up.
+line up. A search holds the same lock while it reads the index and
+looks its rows up: compaction renumbers the rows, so a search running
+across one returned other documents under the right-looking ids.
 """
 
 from __future__ import annotations
@@ -333,6 +337,16 @@ class FAISSVectorStore:
             vector,
             dimensions=self._dimension if self._index is not None else None,
         )
+        async with self._write_lock:
+            return await self._search_locked(vector, k, filter, diversity)
+
+    async def _search_locked(
+        self,
+        vector: list[float],
+        k: int,
+        filter: Mapping[str, Any] | None,
+        diversity: float | None,
+    ) -> list[SearchResult]:
         if self._index is None or not self._row_for_id:
             return []
 
@@ -388,8 +402,36 @@ class FAISSVectorStore:
             )
             cand_vecs.append(self._vectors[idx])
 
+        if filter and len(candidates) < k:
+            candidates, cand_vecs = self._exact_matches(q[0], filter, n_fetch)
+
         return rerank_tail(
             list(q[0]), candidates, cand_vecs, k, diversity
+        )
+
+    def _exact_matches(
+        self, query: Any, filter: Mapping[str, Any], limit: int
+    ) -> tuple[list[SearchResult], list[list[float]]]:
+        """The ``limit`` best chunks matching ``filter``, scored one by
+        one: few enough matched that the index search missed some."""
+        import numpy as np
+
+        rows = [
+            row
+            for row in self._row_for_id.values()
+            if evaluate_filter(filter, self._chunks[row].metadata)
+        ]
+        if not rows:
+            return [], []
+        # Stored and query vectors are normalised, so dot is cosine.
+        scores = np.asarray([self._vectors[row] for row in rows], dtype="float32") @ query
+        best = [(rows[i], float(scores[i])) for i in np.argsort(-scores, kind="stable")[:limit]]
+        return (
+            [
+                SearchResult(chunk=self._chunks[row], score=score, id=self._ids[row])
+                for row, score in best
+            ],
+            [self._vectors[row] for row, _ in best],
         )
 
     async def count(self) -> int:

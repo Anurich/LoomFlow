@@ -63,8 +63,13 @@ from ...vectorstore.pgvector import (
 )
 from .._user_key import ANON_USER_ID, decode_user_id, encode_user_id
 from ..extraction import _tracking as _extractions
-from ..facts.base import count_facts, delete_facts
-from ._bounds import DEFAULT_MAX_BLOCK_CHARS, resolve_max_block_chars, validate_limit
+from ..facts.base import as_utc, count_facts, delete_facts
+from ._bounds import (
+    DEFAULT_MAX_BLOCK_CHARS,
+    resolve_max_block_chars,
+    utc_range,
+    validate_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +167,7 @@ class PostgresMemory:
         table_prefix: str = "",
         schema: str | None = None,
         max_block_chars: int | None = DEFAULT_MAX_BLOCK_CHARS,
+        shared_facts: bool = False,
     ) -> PostgresMemory:
         """Open an asyncpg pool and register the pgvector codec.
 
@@ -180,7 +186,11 @@ class PostgresMemory:
         exist (idempotent): the default when the store comes from a
         ``memory="postgres://..."`` URL.
 
-        ``table_prefix`` / ``schema`` apply to the fact store too.
+        ``table_prefix`` / ``schema`` apply to the fact store too, and
+        so does ``namespace``. ``init_schema`` adds the facts table's
+        ``namespace`` column; facts written before it existed belong to
+        the ``"default"`` namespace. On a table without the column, or
+        with ``shared_facts=True``, every namespace shares its facts.
         """
         # Bad identifiers fail here, before any connection is opened.
         validate_table_prefix(table_prefix)
@@ -218,11 +228,15 @@ class PostgresMemory:
         if with_facts:
             from ..facts.postgres import PostgresFactStore
 
+            separate = not shared_facts and (
+                init_schema or await instance._facts_have_namespace()
+            )
             instance.facts = PostgresFactStore(
                 pool,
                 embedder=embedder,
                 table_prefix=table_prefix,
                 schema=schema,
+                namespace=namespace if separate else None,
             )
         if init_schema:
             await instance.init_schema()
@@ -388,6 +402,28 @@ class PostgresMemory:
                 await conn.execute(stmt)
         if self.facts is not None and hasattr(self.facts, "init_schema"):
             await self.facts.init_schema()
+
+    async def _facts_have_namespace(self) -> bool:
+        """Whether the facts table can keep namespaces apart: it has the
+        column, or doesn't exist yet (``init_schema`` creates both)."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema::text = "
+                "COALESCE($1::text, current_schema()::text) "
+                "AND table_name::text = $2::text",
+                self._schema,
+                f"{self._table_prefix}facts",
+            )
+        columns = {str(row["column_name"]) for row in rows}
+        if columns and "namespace" not in columns:
+            logger.warning(
+                "PostgresMemory: the facts table has no namespace column, so "
+                "facts are shared between namespaces. Call init_schema() once "
+                "and reconnect to separate them."
+            )
+            return False
+        return True
 
     async def _refuse_foreign_tables(self, conn: Any) -> None:
         """Raise if ``episodes`` / ``memory_blocks`` exist with a shape
@@ -578,6 +614,7 @@ class PostgresMemory:
         user_id: str | None = None,
     ) -> list[Episode]:
         validate_limit(limit)
+        time_range = utc_range(time_range)
         if not query.strip():
             return await self._recall_recent(limit, time_range, user_id)
 
@@ -636,6 +673,7 @@ class PostgresMemory:
         from ..hybrid import hybrid_rank_episodes
 
         validate_limit(limit)
+        time_range = utc_range(time_range)
         if not query.strip():
             recent = await self._recall_recent(limit, time_range, user_id)
             return [EpisodeMatch(episode=e, score=1.0) for e in recent]
@@ -751,23 +789,7 @@ class PostgresMemory:
             # an empty dict when no episodes have transcripts —
             # the typical case for users without
             # ``persist_tool_transcripts=True``.
-            transcripts: dict[str, list[Message]] = {}
-            if episodes:
-                ep_ids = [ep.id for ep in episodes]
-                ts_rows = await conn.fetch(
-                    "SELECT episode_id, sequence, message_json "
-                    f"FROM {self._transcripts_table} "
-                    "WHERE episode_id = ANY($1::TEXT[]) "
-                    "ORDER BY episode_id, sequence",
-                    ep_ids,
-                )
-                for ts_row in ts_rows:
-                    ep_id = ts_row["episode_id"]
-                    transcripts.setdefault(ep_id, []).append(
-                        Message.model_validate_json(
-                            ts_row["message_json"]
-                        )
-                    )
+            transcripts = await self._fetch_transcripts(conn, episodes)
         out: list[Message] = []
         for ep in episodes:
             if ep.input:
@@ -780,6 +802,26 @@ class PostgresMemory:
             if ep.output:
                 out.append(Message(role=Role.ASSISTANT, content=ep.output))
         return out
+
+    async def _fetch_transcripts(
+        self, conn: Any, episodes: list[Episode]
+    ) -> dict[str, list[Message]]:
+        """``{episode id: tool transcript}`` for those that have one."""
+        transcripts: dict[str, list[Message]] = {}
+        if not episodes:
+            return transcripts
+        rows = await conn.fetch(
+            "SELECT episode_id, sequence, message_json "
+            f"FROM {self._transcripts_table} "
+            "WHERE episode_id = ANY($1::TEXT[]) "
+            "ORDER BY episode_id, sequence",
+            [ep.id for ep in episodes],
+        )
+        for row in rows:
+            transcripts.setdefault(row["episode_id"], []).append(
+                Message.model_validate_json(row["message_json"])
+            )
+        return transcripts
 
     # ---- profile / forget / export (GDPR) -------------------------------
 
@@ -830,6 +872,8 @@ class PostgresMemory:
         session_id: str | None = None,
         before: datetime | None = None,
     ) -> int:
+        if before is not None:
+            before = as_utc(before)
         # A background extraction of an erased episode would write
         # its facts back after this returns.
         await _extractions.stop_extractions(
@@ -891,7 +935,10 @@ class PostgresMemory:
                 self._namespace,
                 user_id,
             )
-        episodes = _rows_to_episodes(_rows(rows))
+            episodes = _rows_to_episodes(_rows(rows))
+            transcripts = await self._fetch_transcripts(conn, episodes)
+        for ep in episodes:
+            ep.tool_transcript = transcripts.get(ep.id)
         facts: list[Fact] = []
         if self.facts is not None:
             facts = list(

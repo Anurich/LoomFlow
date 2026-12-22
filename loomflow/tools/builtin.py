@@ -10,15 +10,17 @@ gain the canonical "Claude-Code-shaped" capability set:
 
 All four are **factory functions**: they take a ``workdir`` (and
 in the case of ``bash_tool`` a few safety knobs) and return a
-ready-to-register :class:`Tool` instance. The closure captures the
-workdir, so the resulting tool is workdir-scoped — the model can't
-escape it via ``../`` traversal or absolute paths.
+ready-to-register :class:`Tool` instance bound to that workdir, so
+the resulting tool is workdir-scoped — the model can't escape it via
+``../`` traversal or absolute paths. They also run under
+:class:`~loomflow.security.sandbox.SubprocessSandbox` and
+:class:`~loomflow.security.sandbox.OSSandbox`; for the latter the
+workdir must be inside one of the sandbox's ``roots``.
 
 Usage::
 
-    from loomflow import (
-        Agent, read_tool, write_tool, edit_tool, bash_tool,
-    )
+    from loomflow import Agent
+    from loomflow.tools import read_tool, write_tool, edit_tool, bash_tool
 
     agent = Agent(
         "You are a research agent.",
@@ -33,7 +35,7 @@ Usage::
 
 Or as a bundle::
 
-    from loomflow import filesystem_tools, bash_tool
+    from loomflow.tools import filesystem_tools, bash_tool
 
     agent = Agent(
         "...",
@@ -77,13 +79,17 @@ import fnmatch
 import os
 import re
 import shutil
+import sys
 import tempfile
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, ClassVar
 
 import anyio
 
+from ._process import run_bounded
 from .registry import Tool
 
 if TYPE_CHECKING:
@@ -157,6 +163,56 @@ class PathEscapeError(ValueError):
 _DEFAULT_READ_LINE_LIMIT = 2000
 
 
+# The tools' callables are module-level classes, not closures, so the
+# sandboxes can pickle them for the child process they run in.
+
+
+@dataclass(frozen=True, eq=False)
+class _Read:
+    workdir: Path
+    line_limit: int
+
+    async def __call__(
+        self,
+        path: str,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> str:
+        try:
+            target = _resolve_within(self.workdir, path)
+        except PathEscapeError as exc:
+            return f"ERROR: {exc}"
+        if not target.exists():
+            return f"ERROR: file not found: {path}"
+        if not target.is_file():
+            return f"ERROR: not a regular file: {path}"
+
+        try:
+            raw = await anyio.to_thread.run_sync(target.read_bytes)
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"ERROR: {path} is not a UTF-8 text file ({len(raw)} bytes)"
+        except OSError as exc:
+            return f"ERROR: cannot read {path}: {exc.strerror or exc}"
+        lines = text.splitlines()
+        end = (
+            min(offset + limit, len(lines))
+            if limit is not None
+            else min(offset + self.line_limit, len(lines))
+        )
+        chunk = lines[offset:end]
+        numbered = "\n".join(
+            f"{offset + i + 1:6d}\t{line}"
+            for i, line in enumerate(chunk)
+        )
+        if end < len(lines):
+            numbered += (
+                f"\n... ({len(lines) - end} more line(s); "
+                f"call read() again with offset={end})"
+            )
+        return numbered or "(empty file)"
+
+
 def read_tool(
     workdir: Path | str | None = None,
     *,
@@ -174,7 +230,8 @@ def read_tool(
     later. Long files are truncated to ``line_limit`` lines per
     call; pass ``offset`` / ``limit`` to read further chunks.
 
-    Errors (file-not-found, path-escape) are returned as a string
+    Errors (file-not-found, path-escape, a binary or otherwise
+    non-UTF-8 file, a file that can't be opened) are returned as a string
     starting with ``"ERROR: "`` rather than raising — the model
     sees them as a tool result and can adjust.
 
@@ -183,39 +240,6 @@ def read_tool(
     a workdir).
     """
     workdir_path = _resolve_workdir(workdir)
-
-    async def _read(
-        path: str,
-        offset: int = 0,
-        limit: int | None = None,
-    ) -> str:
-        try:
-            target = _resolve_within(workdir_path, path)
-        except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-        if not target.exists():
-            return f"ERROR: file not found: {path}"
-        if not target.is_file():
-            return f"ERROR: not a regular file: {path}"
-
-        text = await anyio.to_thread.run_sync(target.read_text)
-        lines = text.splitlines()
-        end = (
-            min(offset + limit, len(lines))
-            if limit is not None
-            else min(offset + line_limit, len(lines))
-        )
-        chunk = lines[offset:end]
-        numbered = "\n".join(
-            f"{offset + i + 1:6d}\t{line}"
-            for i, line in enumerate(chunk)
-        )
-        if end < len(lines):
-            numbered += (
-                f"\n... ({len(lines) - end} more line(s); "
-                f"call read() again with offset={end})"
-            )
-        return numbered or "(empty file)"
 
     return Tool(
         name=name,
@@ -227,7 +251,7 @@ def read_tool(
             "offset (default 0) and limit (default "
             f"{_DEFAULT_READ_LINE_LIMIT}) to page through."
         ),
-        fn=_read,
+        fn=_Read(workdir_path, line_limit),
         input_schema={
             "type": "object",
             "properties": {
@@ -264,6 +288,52 @@ def read_tool(
 # ---------------------------------------------------------------------------
 
 
+# One lock per file (by hash), so two write / edit calls running in
+# parallel on the same file apply one after the other instead of the
+# second one saving over the first one's change.
+_FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _file_lock(target: Path) -> threading.Lock:
+    return _FILE_LOCKS[hash(str(target)) % len(_FILE_LOCKS)]
+
+
+@dataclass(frozen=True, eq=False)
+class _Write:
+    workdir: Path
+    create_parents: bool
+
+    async def __call__(self, path: str, content: str) -> str:
+        try:
+            target = _resolve_within(self.workdir, path)
+        except PathEscapeError as exc:
+            return f"ERROR: {exc}"
+
+        if self.create_parents:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        elif not target.parent.exists():
+            return (
+                f"ERROR: parent directory does not exist: "
+                f"{target.parent.relative_to(self.workdir)}"
+            )
+
+        try:
+            # Before opening the file, which empties it.
+            content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            return f"ERROR: content is not valid Unicode text: {exc}"
+
+        def _save() -> None:
+            with _file_lock(target):
+                target.write_text(content, encoding="utf-8")
+
+        await anyio.to_thread.run_sync(_save)
+        return (
+            f"wrote {len(content)} bytes to {path} "
+            f"({content.count(chr(10)) + 1} line(s))"
+        )
+
+
 def write_tool(
     workdir: Path | str | None = None,
     *,
@@ -287,26 +357,6 @@ def write_tool(
     """
     workdir_path = _resolve_workdir(workdir)
 
-    async def _write(path: str, content: str) -> str:
-        try:
-            target = _resolve_within(workdir_path, path)
-        except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-
-        if create_parents:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        elif not target.parent.exists():
-            return (
-                f"ERROR: parent directory does not exist: "
-                f"{target.parent.relative_to(workdir_path)}"
-            )
-
-        await anyio.to_thread.run_sync(target.write_text, content)
-        return (
-            f"wrote {len(content)} bytes to {path} "
-            f"({content.count(chr(10)) + 1} line(s))"
-        )
-
     return Tool(
         name=name,
         description=(
@@ -316,7 +366,7 @@ def write_tool(
             "are created automatically. Returns byte count + line "
             "count on success."
         ),
-        fn=_write,
+        fn=_Write(workdir_path, create_parents),
         input_schema={
             "type": "object",
             "properties": {
@@ -343,6 +393,103 @@ def write_tool(
 # ---------------------------------------------------------------------------
 
 
+# A line break as ``old_string``'s "\n" matches it: the file's own may
+# be any of these, and a "\r\n" pair never counts as two.
+_ANY_NEWLINE = r"(?:\r\n|(?<!\r)\n|\r(?!\n))"
+
+
+def _main_newline(text: str) -> str:
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    if crlf and crlf >= max(lf, cr):
+        return "\r\n"
+    return "\r" if cr > lf else "\n"
+
+
+def _to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+@contextlib.contextmanager
+def _exclusive(target: Path) -> Iterator[None]:
+    """Hold ``target`` for a read-modify-write: against other threads,
+    and (POSIX, where the filesystem supports it) other processes, since
+    a sandbox runs each call in its own."""
+    with _file_lock(target):
+        if sys.platform == "win32":
+            yield
+            return
+        import fcntl
+
+        fd = os.open(target, os.O_RDONLY)
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+@dataclass(frozen=True, eq=False)
+class _Edit:
+    workdir: Path
+
+    async def __call__(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> str:
+        try:
+            target = _resolve_within(self.workdir, path)
+        except PathEscapeError as exc:
+            return f"ERROR: {exc}"
+        if not target.exists():
+            return f"ERROR: file not found: {path}"
+        if not target.is_file():
+            return f"ERROR: not a regular file: {path}"
+        try:
+            old_string.encode("utf-8")
+            new_string.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            return f"ERROR: old_string / new_string is not valid Unicode text: {exc}"
+        return await anyio.to_thread.run_sync(
+            self._apply, target, path, old_string, new_string, replace_all
+        )
+
+    def _apply(
+        self, target: Path, path: str, old: str, new: str, replace_all: bool
+    ) -> str:
+        with _exclusive(target):
+            # Bytes that aren't UTF-8 survive the round trip, and line
+            # endings are matched and written as the file has them.
+            text = target.read_bytes().decode("utf-8", "surrogateescape")
+            pattern = _ANY_NEWLINE.join(re.escape(p) for p in _to_lf(old).split("\n"))
+            count = len(re.findall(pattern, text))
+            if count == 0:
+                return (
+                    f"ERROR: old_string not found in {path}. "
+                    "It must match EXACTLY (whitespace, indentation, "
+                    "line breaks)."
+                )
+            if count > 1 and not replace_all:
+                return (
+                    f"ERROR: old_string appears {count} times in "
+                    f"{path}; pass replace_all=True or provide more "
+                    "surrounding context to make the match unique."
+                )
+            replaced = count if replace_all else 1
+            replacement = _to_lf(new).replace("\n", _main_newline(text))
+            new_text = re.sub(pattern, lambda _m: replacement, text, count=replaced)
+            target.write_bytes(new_text.encode("utf-8", "surrogateescape"))
+        return (
+            f"edited {path}: replaced {replaced} occurrence(s) "
+            f"({len(text)} → {len(new_text)} bytes)"
+        )
+
+
 def edit_tool(
     workdir: Path | str | None = None,
     *,
@@ -364,54 +511,14 @@ def edit_tool(
       enough surrounding context for unambiguous matches.
     * ``new_string`` replaces ``old_string`` (or every occurrence
       if ``replace_all=True``).
+    * A line break in ``old_string`` matches the file's line endings,
+      and the edit keeps them (a CRLF file stays CRLF), as well as any
+      bytes that aren't UTF-8.
 
     ``workdir`` is optional; ``None`` uses the framework's default
     tempdir (shared with the other built-in tools).
     """
     workdir_path = _resolve_workdir(workdir)
-
-    async def _edit(
-        path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> str:
-        try:
-            target = _resolve_within(workdir_path, path)
-        except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-        if not target.exists():
-            return f"ERROR: file not found: {path}"
-        if not target.is_file():
-            return f"ERROR: not a regular file: {path}"
-
-        text = await anyio.to_thread.run_sync(target.read_text)
-        count = text.count(old_string)
-        if count == 0:
-            return (
-                f"ERROR: old_string not found in {path}. "
-                "It must match EXACTLY (whitespace, indentation, "
-                "line breaks)."
-            )
-        if count > 1 and not replace_all:
-            return (
-                f"ERROR: old_string appears {count} times in "
-                f"{path}; pass replace_all=True or provide more "
-                "surrounding context to make the match unique."
-            )
-
-        if replace_all:
-            new_text = text.replace(old_string, new_string)
-            replaced = count
-        else:
-            new_text = text.replace(old_string, new_string, 1)
-            replaced = 1
-
-        await anyio.to_thread.run_sync(target.write_text, new_text)
-        return (
-            f"edited {path}: replaced {replaced} occurrence(s) "
-            f"({len(text)} → {len(new_text)} bytes)"
-        )
 
     return Tool(
         name=name,
@@ -424,7 +531,7 @@ def edit_tool(
             "read the file first to grab surrounding lines. Returns "
             "the number of replacements + new byte count on success."
         ),
-        fn=_edit,
+        fn=_Edit(workdir_path),
         input_schema={
             "type": "object",
             "properties": {
@@ -514,106 +621,148 @@ _DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
 )
 
 
-def _kill_process_tree(pid: int) -> None:
-    """SIGKILL the command's whole process group (best effort).
+# Characters of each output stream shown to the model.
+_BASH_OUTPUT_CHARS = 10_000
 
-    The command is started as the leader of its own session, so its
-    pgid is its pid and ``killpg`` reaches every descendant that
-    didn't deliberately move itself to another session — including
-    ``sleep 600 &`` children that outlive the shell. Windows has no
-    process groups in that sense; ``taskkill /T`` walks the tree.
-    """
-    import signal
-    import subprocess
-    import sys
 
-    if sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            subprocess.run(  # noqa: S603
-                ["taskkill", "/F", "/T", "/PID", str(pid)],  # noqa: S607
-                capture_output=True,
-                check=False,
-                timeout=10,
+def _clip(text: str, dropped: int = 0) -> str:
+    """``text`` cut to what the model is shown. ``dropped`` bytes of the
+    stream followed it and were not kept."""
+    if len(text) <= _BASH_OUTPUT_CHARS:
+        return text
+    more = len(text) - _BASH_OUTPUT_CHARS + dropped
+    return text[:_BASH_OUTPUT_CHARS] + f"\n... (truncated, {more} more bytes)"
+
+
+@dataclass(frozen=True, eq=False)
+class _Bash:
+    workdir: Path
+    timeout: float
+    allow_pattern: Callable[[str], bool] | None
+    extra_env: dict[str, str] | None
+    env_names: tuple[str, ...]
+    inherit_env: bool
+    executor: CodeExecutor | None
+
+    # Marker read by ``FilesystemSandbox``: this tool runs arbitrary
+    # commands, which a path-argument check cannot contain.
+    __loomflow_shell__: ClassVar[bool] = True
+
+    def _is_allowed(self, command: str) -> tuple[bool, str | None]:
+        if self.allow_pattern is not None:
+            if self.allow_pattern(command):
+                return True, None
+            return False, "blocked by user-supplied allow_pattern"
+        for pat in _DEFAULT_DENY_PATTERNS:
+            if pat.search(command):
+                return (
+                    False,
+                    f"blocked: matches denylist pattern {pat.pattern!r}",
+                )
+        return True, None
+
+    async def __call__(self, command: str, timeout_sec: float | None = None) -> str:
+        ok, reason = self._is_allowed(command)
+        if not ok:
+            return f"ERROR: {reason}"
+
+        # ``timeout_sec`` comes from the MODEL; ``timeout`` is the
+        # operator's ceiling. The model may shorten a call, never
+        # extend it (a non-numeric / non-positive / NaN value falls
+        # back to the ceiling).
+        effective_timeout = self.timeout
+        if timeout_sec is not None:
+            try:
+                requested = float(timeout_sec)
+            except (TypeError, ValueError):
+                requested = self.timeout
+            if 0 < requested < self.timeout:
+                effective_timeout = requested
+
+        # Build env. Default: the minimal allowlist (or the caller's
+        # replacement) — never the full parent environment unless
+        # ``inherit_env=True`` was passed explicitly. ``extra_env``
+        # is merged last in every mode.
+        if self.inherit_env:
+            env = dict(os.environ)
+        else:
+            env = {
+                key: val
+                for key in self.env_names
+                if (val := os.environ.get(key)) is not None
+            }
+        if self.extra_env:
+            env.update(self.extra_env)
+
+        if self.executor is not None:
+            # Executor seam: delegate the spawn to the configured
+            # CodeExecutor (SubprocessExecutor / Docker / remote).
+            # The deny check ran above and the computed env is
+            # forwarded; timeout + output caps + formatting below
+            # stay identical to the host path.
+            try:
+                exec_result = await self.executor.run(
+                    command,
+                    language="bash",
+                    timeout_s=effective_timeout,
+                    env=env,
+                )
+            except Exception as exc:  # noqa: BLE001 — surface as tool text
+                return f"ERROR: executor failed: {type(exc).__name__}: {exc}"
+            if exec_result.timed_out:
+                return (
+                    f"ERROR: command timed out after "
+                    f"{effective_timeout:.1f}s: {command!r}"
+                )
+            stdout = _clip(exec_result.stdout)
+            stderr = _clip(exec_result.stderr)
+            rc: int | None = exec_result.returncode
+        else:
+            # Pick the host shell. ``/bin/sh`` doesn't exist on Windows
+            # — invoking it there raises ``FileNotFoundError`` with the
+            # confusing "[WinError 2] system cannot find the file
+            # specified" message. ``cmd.exe`` is the cross-version
+            # Windows fallback (PowerShell would also work but quoting
+            # rules diverge more from sh, so cmd is the safer default).
+            if sys.platform == "win32":
+                argv = ["cmd.exe", "/c", command]
+            else:
+                argv = ["/bin/sh", "-c", command]
+
+            # Own process group + kill-the-group on timeout, so the
+            # timeout bounds the command AND everything it spawned.
+            completed = await run_bounded(
+                argv,
+                cwd=str(self.workdir),
+                env=env,
+                limit_s=effective_timeout,
+                # Up to 4 bytes per character shown, plus one so a
+                # longer stream is seen to be longer.
+                max_bytes=4 * (_BASH_OUTPUT_CHARS + 1),
             )
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, signal.SIGKILL)
+            if completed is None:
+                return (
+                    f"ERROR: command timed out after "
+                    f"{effective_timeout:.1f}s: {command!r}"
+                )
+            rc = completed.returncode
+            stdout = _clip(
+                completed.stdout.decode("utf-8", errors="replace"),
+                completed.stdout_total - len(completed.stdout),
+            )
+            stderr = _clip(
+                completed.stderr.decode("utf-8", errors="replace"),
+                completed.stderr_total - len(completed.stderr),
+            )
 
-
-async def _run_shell_bounded(
-    argv: list[str],
-    *,
-    cwd: str,
-    env: dict[str, str],
-    limit_s: float,
-) -> tuple[bytes, bytes, int | None] | None:
-    """Run ``argv`` with a timeout that actually bounds it.
-
-    Returns ``(stdout, stderr, returncode)``, or ``None`` on timeout.
-
-    ``anyio.run_process`` under ``fail_after`` is not enough: on
-    timeout it kills only the shell, then keeps reading the output
-    pipes until EOF — and any child of the shell (``sleep 6; echo x``
-    forks ``sleep``) still holds them open, so the call returns when
-    the CHILD finishes, not at the timeout, and backgrounded children
-    are never killed at all. Here the command gets its own session /
-    process group and the whole group is killed on timeout (and on
-    cancellation), and the output readers are cancelled rather than
-    awaited.
-    """
-    import subprocess
-    import sys
-
-    spawn_kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        spawn_kwargs["creationflags"] = getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-    else:
-        spawn_kwargs["start_new_session"] = True
-
-    process = await anyio.open_process(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=cwd,
-        env=env,
-        **spawn_kwargs,
-    )
-    out = bytearray()
-    err = bytearray()
-
-    async def _drain(stream: Any, sink: bytearray) -> None:
-        if stream is None:
-            return
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-            async for chunk in stream:
-                sink.extend(chunk)
-
-    finished = False
-    try:
-        with anyio.move_on_after(limit_s):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(_drain, process.stdout, out)
-                tg.start_soon(_drain, process.stderr, err)
-                await process.wait()
-            # Reached only when the shell exited AND both pipes hit
-            # EOF (no descendant still holds them) inside the budget.
-            finished = True
-    finally:
-        with anyio.CancelScope(shield=True):
-            if not finished:
-                # Timeout, cancellation or an error: nothing this
-                # command started may outlive it.
-                _kill_process_tree(process.pid)
-                with contextlib.suppress(Exception):
-                    process.kill()
-            with anyio.move_on_after(5):
-                await process.aclose()
-    if not finished:
-        return None
-    return bytes(out), bytes(err), process.returncode
+        sections = [f"$ {command}\n[exit={rc}]"]
+        if stdout:
+            sections.append("--- stdout ---\n" + stdout.rstrip())
+        if stderr:
+            sections.append("--- stderr ---\n" + stderr.rstrip())
+        if not stdout and not stderr:
+            sections.append("(no output)")
+        return "\n".join(sections)
 
 
 def bash_tool(
@@ -686,6 +835,13 @@ def bash_tool(
       this tool's workdir-cwd semantics (remote executors have their
       own filesystem). Default ``None`` = run on the host directly.
 
+    Under a ``SubprocessSandbox`` / ``OSSandbox`` the command runs in
+    the sandbox's child process: ``allow_pattern`` and ``executor`` must
+    then be picklable (a module-level function, not a lambda), the
+    sandbox's own ``timeout_seconds`` also applies, and under
+    ``OSSandbox`` the forwarded environment is the sandbox's minimal
+    one (add to it with its ``env=``).
+
     ``workdir`` is optional; ``None`` uses the framework's default
     tempdir (shared with the other built-in tools).
     """
@@ -696,133 +852,7 @@ def bash_tool(
         else tuple(env_allowlist)
     )
 
-    def _is_allowed(command: str) -> tuple[bool, str | None]:
-        if allow_pattern is not None:
-            if allow_pattern(command):
-                return True, None
-            return False, "blocked by user-supplied allow_pattern"
-        for pat in _DEFAULT_DENY_PATTERNS:
-            if pat.search(command):
-                return (
-                    False,
-                    f"blocked: matches denylist pattern {pat.pattern!r}",
-                )
-        return True, None
-
-    async def _bash(command: str, timeout_sec: float | None = None) -> str:
-        ok, reason = _is_allowed(command)
-        if not ok:
-            return f"ERROR: {reason}"
-
-        # ``timeout_sec`` comes from the MODEL; ``timeout`` is the
-        # operator's ceiling. The model may shorten a call, never
-        # extend it (a non-numeric / non-positive / NaN value falls
-        # back to the ceiling).
-        effective_timeout = timeout
-        if timeout_sec is not None:
-            try:
-                requested = float(timeout_sec)
-            except (TypeError, ValueError):
-                requested = timeout
-            if 0 < requested < timeout:
-                effective_timeout = requested
-
-        # Build env. Default: the minimal allowlist (or the caller's
-        # replacement) — never the full parent environment unless
-        # ``inherit_env=True`` was passed explicitly. ``extra_env``
-        # is merged last in every mode.
-        if inherit_env:
-            env = dict(os.environ)
-        else:
-            env = {
-                key: val
-                for key in allowed_env_names
-                if (val := os.environ.get(key)) is not None
-            }
-        if extra_env:
-            env.update(extra_env)
-
-        if executor is not None:
-            # Executor seam: delegate the spawn to the configured
-            # CodeExecutor (SubprocessExecutor / Docker / remote).
-            # The deny check ran above and the computed env is
-            # forwarded; timeout + output caps + formatting below
-            # stay identical to the host path.
-            try:
-                exec_result = await executor.run(
-                    command,
-                    language="bash",
-                    timeout_s=effective_timeout,
-                    env=env,
-                )
-            except Exception as exc:  # noqa: BLE001 — surface as tool text
-                return f"ERROR: executor failed: {type(exc).__name__}: {exc}"
-            if exec_result.timed_out:
-                return (
-                    f"ERROR: command timed out after "
-                    f"{effective_timeout:.1f}s: {command!r}"
-                )
-            stdout = exec_result.stdout
-            stderr = exec_result.stderr
-            rc: int | None = exec_result.returncode
-        else:
-            # Pick the host shell. ``/bin/sh`` doesn't exist on Windows
-            # — invoking it there raises ``FileNotFoundError`` with the
-            # confusing "[WinError 2] system cannot find the file
-            # specified" message. ``cmd.exe`` is the cross-version
-            # Windows fallback (PowerShell would also work but quoting
-            # rules diverge more from sh, so cmd is the safer default).
-            import sys as _sys
-            if _sys.platform == "win32":
-                argv = ["cmd.exe", "/c", command]
-            else:
-                argv = ["/bin/sh", "-c", command]
-
-            # Own process group + kill-the-group on timeout, so the
-            # timeout bounds the command AND everything it spawned.
-            completed = await _run_shell_bounded(
-                argv,
-                cwd=str(workdir_path),
-                env=env,
-                limit_s=effective_timeout,
-            )
-            if completed is None:
-                return (
-                    f"ERROR: command timed out after "
-                    f"{effective_timeout:.1f}s: {command!r}"
-                )
-            raw_out, raw_err, rc = completed
-            stdout = raw_out.decode("utf-8", errors="replace")
-            stderr = raw_err.decode("utf-8", errors="replace")
-
-        # Truncate huge outputs so the model isn't blown up
-        max_len = 10_000
-        if len(stdout) > max_len:
-            stdout = (
-                stdout[:max_len]
-                + f"\n... (truncated, {len(stdout) - max_len} more bytes)"
-            )
-        if len(stderr) > max_len:
-            stderr = (
-                stderr[:max_len]
-                + f"\n... (truncated, {len(stderr) - max_len} more bytes)"
-            )
-
-        sections = [f"$ {command}\n[exit={rc}]"]
-        if stdout:
-            sections.append("--- stdout ---\n" + stdout.rstrip())
-        if stderr:
-            sections.append("--- stderr ---\n" + stderr.rstrip())
-        if not stdout and not stderr:
-            sections.append("(no output)")
-        return "\n".join(sections)
-
-    # Marker read by ``FilesystemSandbox``: this tool runs arbitrary
-    # commands, which a path-argument check cannot contain.
-    _bash.__loomflow_shell__ = True  # type: ignore[attr-defined]
-
-    import sys as _sys_for_desc
-    host_shell = "cmd.exe" if _sys_for_desc.platform == "win32" else "/bin/sh"
+    host_shell = "cmd.exe" if sys.platform == "win32" else "/bin/sh"
     return Tool(
         name=name,
         description=(
@@ -837,7 +867,15 @@ def bash_tool(
             "timeout_sec to give a call LESS time; it cannot exceed "
             "the timeout above."
         ),
-        fn=_bash,
+        fn=_Bash(
+            workdir=workdir_path,
+            timeout=timeout,
+            allow_pattern=allow_pattern,
+            extra_env=extra_env,
+            env_names=allowed_env_names,
+            inherit_env=inherit_env,
+            executor=executor,
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -893,38 +931,20 @@ def _matches_glob(rel_posix: str, name: str, glob: str) -> bool:
     return glob.startswith("**/") and fnmatch.fnmatch(rel_posix, glob[3:])
 
 
-def grep_tool(
-    workdir: Path | str | None = None,
-    *,
-    name: str = "grep",
-    max_results: int = 200,
-) -> Tool:
-    """Build a :class:`Tool` that searches file contents for a
-    regex under ``workdir`` — the read-only "find me where X is"
-    tool every coding agent needs.
+@dataclass(frozen=True, eq=False)
+class _Grep:
+    workdir: Path
+    max_results: int
 
-    The tool's signature seen by the model:
-        ``grep(pattern: str, path: str = ".", glob: str = "*",
-               ignore_case: bool = False)``
-
-    Returns matching lines prefixed ``relpath:lineno: content``,
-    capped at ``max_results``. Skips noise dirs (``.git``,
-    ``node_modules``, ``__pycache__``, ...) so output stays
-    relevant in real repos. Non-text files are skipped silently.
-
-    ``workdir`` is optional; ``None`` uses the framework's default
-    tempdir.
-    """
-    workdir_path = _resolve_workdir(workdir)
-
-    async def _grep(
+    async def __call__(
+        self,
         pattern: str,
         path: str = ".",
         glob: str = "*",
         ignore_case: bool = False,
     ) -> str:
         try:
-            root = _resolve_within(workdir_path, path)
+            root = _resolve_within(self.workdir, path)
         except PathEscapeError as exc:
             return f"ERROR: {exc}"
         if not root.exists():
@@ -935,7 +955,7 @@ def grep_tool(
         except re.error as exc:
             return f"ERROR: invalid regex {pattern!r}: {exc}"
 
-        workdir_real = workdir_path.resolve()
+        workdir_real = self.workdir.resolve()
 
         def _grep_file(fp: Path, hits: list[str]) -> bool:
             """Append matches from one file; True when capped."""
@@ -949,11 +969,11 @@ def grep_tool(
                 text = fp.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 return False  # binary / unreadable — skip
-            rel = fp.relative_to(workdir_path)
+            rel = fp.relative_to(self.workdir)
             for i, line in enumerate(text.splitlines(), 1):
                 if rx.search(line):
                     hits.append(f"{rel}:{i}: {line.rstrip()}")
-                    if len(hits) >= max_results:
+                    if len(hits) >= self.max_results:
                         return True
             return False
 
@@ -989,9 +1009,34 @@ def grep_tool(
         if not hits:
             return f"No matches for {pattern!r} under {path}"
         out = "\n".join(hits)
-        if len(hits) >= max_results:
-            out += f"\n... (capped at {max_results} matches)"
+        if len(hits) >= self.max_results:
+            out += f"\n... (capped at {self.max_results} matches)"
         return out
+
+
+def grep_tool(
+    workdir: Path | str | None = None,
+    *,
+    name: str = "grep",
+    max_results: int = 200,
+) -> Tool:
+    """Build a :class:`Tool` that searches file contents for a
+    regex under ``workdir`` — the read-only "find me where X is"
+    tool every coding agent needs.
+
+    The tool's signature seen by the model:
+        ``grep(pattern: str, path: str = ".", glob: str = "*",
+               ignore_case: bool = False)``
+
+    Returns matching lines prefixed ``relpath:lineno: content``,
+    capped at ``max_results``. Skips noise dirs (``.git``,
+    ``node_modules``, ``__pycache__``, ...) so output stays
+    relevant in real repos. Non-text files are skipped silently.
+
+    ``workdir`` is optional; ``None`` uses the framework's default
+    tempdir.
+    """
+    workdir_path = _resolve_workdir(workdir)
 
     return Tool(
         name=name,
@@ -1002,7 +1047,7 @@ def grep_tool(
             "dirs. Use this to locate where a symbol / string / "
             "pattern lives before reading or editing."
         ),
-        fn=_grep,
+        fn=_Grep(workdir_path, max_results),
         input_schema={
             "type": "object",
             "properties": {
@@ -1039,6 +1084,59 @@ def grep_tool(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, eq=False)
+class _Find:
+    workdir: Path
+    max_results: int
+
+    async def __call__(self, glob: str, path: str = ".") -> str:
+        try:
+            root = _resolve_within(self.workdir, path)
+        except PathEscapeError as exc:
+            return f"ERROR: {exc}"
+        if not root.exists():
+            return f"ERROR: path not found: {path}"
+
+        def _walk() -> list[str]:
+            # os.walk with in-place noise-dir pruning + early exit
+            # once max_results paths matched (the old
+            # ``sorted(root.rglob(glob))`` walked the entire tree
+            # — node_modules and all — before the cap applied).
+            # Sorted dirnames / filenames keep traversal
+            # deterministic; the collected slice is sorted again
+            # before returning for stable output.
+            out: list[str] = []
+            if root.is_file():
+                rel_root = root.name
+                if _matches_glob(rel_root, root.name, glob):
+                    out.append(str(root.relative_to(self.workdir)))
+                return out
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in _NOISE_DIRS
+                )
+                base = Path(dirpath)
+                # rglob matched directories too — keep that.
+                for entry in sorted(dirnames + filenames):
+                    fp = base / entry
+                    rel_root = fp.relative_to(root).as_posix()
+                    if not _matches_glob(rel_root, entry, glob):
+                        continue
+                    out.append(str(fp.relative_to(self.workdir)))
+                    if len(out) >= self.max_results:
+                        return out
+            return out
+
+        matches = await anyio.to_thread.run_sync(_walk)
+        matches.sort()
+        if not matches:
+            return f"No files matching {glob!r} under {path}"
+        result = "\n".join(matches)
+        if len(matches) >= self.max_results:
+            result += f"\n... (capped at {self.max_results})"
+        return result
+
+
 def find_tool(
     workdir: Path | str | None = None,
     *,
@@ -1061,53 +1159,6 @@ def find_tool(
     """
     workdir_path = _resolve_workdir(workdir)
 
-    async def _find(glob: str, path: str = ".") -> str:
-        try:
-            root = _resolve_within(workdir_path, path)
-        except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-        if not root.exists():
-            return f"ERROR: path not found: {path}"
-
-        def _walk() -> list[str]:
-            # os.walk with in-place noise-dir pruning + early exit
-            # once max_results paths matched (the old
-            # ``sorted(root.rglob(glob))`` walked the entire tree
-            # — node_modules and all — before the cap applied).
-            # Sorted dirnames / filenames keep traversal
-            # deterministic; the collected slice is sorted again
-            # before returning for stable output.
-            out: list[str] = []
-            if root.is_file():
-                rel_root = root.name
-                if _matches_glob(rel_root, root.name, glob):
-                    out.append(str(root.relative_to(workdir_path)))
-                return out
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(
-                    d for d in dirnames if d not in _NOISE_DIRS
-                )
-                base = Path(dirpath)
-                # rglob matched directories too — keep that.
-                for entry in sorted(dirnames + filenames):
-                    fp = base / entry
-                    rel_root = fp.relative_to(root).as_posix()
-                    if not _matches_glob(rel_root, entry, glob):
-                        continue
-                    out.append(str(fp.relative_to(workdir_path)))
-                    if len(out) >= max_results:
-                        return out
-            return out
-
-        matches = await anyio.to_thread.run_sync(_walk)
-        matches.sort()
-        if not matches:
-            return f"No files matching {glob!r} under {path}"
-        result = "\n".join(matches)
-        if len(matches) >= max_results:
-            result += f"\n... (capped at {max_results})"
-        return result
-
     return Tool(
         name=name,
         description=(
@@ -1116,7 +1167,7 @@ def find_tool(
             ".git / node_modules / build dirs. Example globs: "
             "'*.py', 'test_*.py', '**/config.*'."
         ),
-        fn=_find,
+        fn=_Find(workdir_path, max_results),
         input_schema={
             "type": "object",
             "properties": {
@@ -1145,30 +1196,13 @@ def find_tool(
 # ---------------------------------------------------------------------------
 
 
-def ls_tool(
-    workdir: Path | str | None = None,
-    *,
-    name: str = "ls",
-) -> Tool:
-    """Build a :class:`Tool` that lists a directory's entries
-    under ``workdir``.
+@dataclass(frozen=True, eq=False)
+class _Ls:
+    workdir: Path
 
-    The tool's signature seen by the model:
-        ``ls(path: str = ".")``
-
-    Returns one entry per line, directories suffixed with ``/``,
-    sorted dirs-first then files. Noise dirs are listed but not
-    recursed (this is a single-level listing). Use this to orient
-    in an unfamiliar part of the tree.
-
-    ``workdir`` is optional; ``None`` uses the framework's default
-    tempdir.
-    """
-    workdir_path = _resolve_workdir(workdir)
-
-    async def _ls(path: str = ".") -> str:
+    async def __call__(self, path: str = ".") -> str:
         try:
-            target = _resolve_within(workdir_path, path)
+            target = _resolve_within(self.workdir, path)
         except PathEscapeError as exc:
             return f"ERROR: {exc}"
         if not target.exists():
@@ -1195,6 +1229,28 @@ def ls_tool(
 
         return await anyio.to_thread.run_sync(_list)
 
+
+def ls_tool(
+    workdir: Path | str | None = None,
+    *,
+    name: str = "ls",
+) -> Tool:
+    """Build a :class:`Tool` that lists a directory's entries
+    under ``workdir``.
+
+    The tool's signature seen by the model:
+        ``ls(path: str = ".")``
+
+    Returns one entry per line, directories suffixed with ``/``,
+    sorted dirs-first then files. Noise dirs are listed but not
+    recursed (this is a single-level listing). Use this to orient
+    in an unfamiliar part of the tree.
+
+    ``workdir`` is optional; ``None`` uses the framework's default
+    tempdir.
+    """
+    workdir_path = _resolve_workdir(workdir)
+
     return Tool(
         name=name,
         description=(
@@ -1203,7 +1259,7 @@ def ls_tool(
             "Directories are suffixed '/', files show their byte "
             "size. Sorted dirs-first."
         ),
-        fn=_ls,
+        fn=_Ls(workdir_path),
         input_schema={
             "type": "object",
             "properties": {

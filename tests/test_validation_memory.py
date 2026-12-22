@@ -292,7 +292,10 @@ async def test_seed_injection_keeps_cross_session_hits_and_ranks_facts_fairly() 
     from loomflow.embeddings import HashEmbedder
     from loomflow.memory import VectorMemory
 
-    embedder = HashEmbedder()
+    class Vectors(HashEmbedder):
+        """Not the hash embedder itself, which recalls by keyword."""
+
+    embedder = Vectors()
     memory = VectorMemory(embedder=embedder)
     query = "what is my locker code"
     q = await embedder.embed(query)

@@ -54,6 +54,7 @@ tools that run untrusted code; never wrap fast pure-Python tools.
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import shutil
 import sys
@@ -64,10 +65,13 @@ from typing import Any, Literal
 
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
-from ...tools.registry import InProcessToolHost
+from ...tools._process import run_bounded
+from ...tools.registry import InProcessToolHost, ToolArgumentError
 from .base import register_inside
 from .filesystem import FilesystemSandbox
 from .subprocess_ import SubprocessSandbox
+
+_log = logging.getLogger(__name__)
 
 # The isolation mode actually in force, surfaced so callers + tests can
 # assert what they got instead of assuming kernel isolation silently
@@ -107,8 +111,14 @@ def _validate_seatbelt_root(root: Path) -> None:
 
 
 #: System locations a Python child needs to read on macOS: dyld's
-#: shared cache, system libraries, devices, time zone data.
+#: shared cache, system libraries, devices, time zone data, and the
+#: system's commands (as Bubblewrap mounts them on Linux).
 _SEATBELT_SYSTEM_READS = (
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/libexec",
     "/usr/lib",
     "/usr/share",
     "/System",
@@ -243,7 +253,8 @@ def _seatbelt_profile(
         "(allow process-exec)",
         "(allow sysctl-read)",
         "(allow mach-lookup)",
-        "(allow signal (target self))",
+        ";; its own processes only: a shell tool kills what it started.",
+        "(allow signal (target same-sandbox))",
         ";; stat() anywhere (realpath, import machinery); no contents.",
         "(allow file-read-metadata)",
         ";; dyld reads the root directory entry itself at startup.",
@@ -390,6 +401,12 @@ class OSSandbox:
         # non-InProcess host) fails fast at construction, same as the
         # kernel path's requirement below.
         if self._mode == "degraded":
+            _log.warning(
+                "OSSandbox: no kernel sandbox is available on this host "
+                "(Seatbelt on macOS, the 'bubblewrap' package on Linux). "
+                "Falling back to a child process with path-argument checks: "
+                "file and network access are NOT blocked by the OS."
+            )
             self._fallback: ToolHost | None = FilesystemSandbox(
                 SubprocessSandbox(inner, timeout_seconds=timeout_seconds),
                 roots=roots_list,
@@ -450,15 +467,21 @@ class OSSandbox:
             )
 
         try:
+            registered = await registered.for_call()
+        except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            return ToolResult.from_exception(call_id, exc)
+        try:
             output = await _run_in_os_sandbox(
                 registered.fn,
-                dict(args),
+                registered.prepare_args(args),
                 mode=self._mode,
                 roots=self._roots,
                 allow_network=self._allow_network,
                 timeout=self._timeout,
                 env=self._env,
             )
+        except ToolArgumentError as exc:
+            return ToolResult.from_exception(call_id, exc)
         except _OSSandboxTimeout as exc:
             return ToolResult.error_(call_id=call_id, message=str(exc))
         except _OSSandboxError as exc:
@@ -612,27 +635,24 @@ async def _run_in_os_sandbox(
             wrapper = _seatbelt_argv(str(profile))
         argv = [*wrapper, "-c", _CHILD_SOURCE, str(in_path), str(out_path)]
 
-        try:
-            with anyio.fail_after(timeout):
-                # The child starts in the first root, as under
-                # Bubblewrap's ``--chdir``: the parent's directory may
-                # be unreadable under the profile, and Python's import
-                # system fails on an unreadable working directory.
-                proc = await anyio.run_process(
-                    argv,
-                    check=False,
-                    env=_child_env(io_dir, roots, env),
-                    cwd=roots[0],
-                )
-        except TimeoutError as exc:
-            raise _OSSandboxTimeout(
-                f"OSSandbox: tool exceeded {timeout}s"
-            ) from exc
+        # The child starts in the first root, as under Bubblewrap's
+        # ``--chdir``: the parent's directory may be unreadable under
+        # the profile, and Python's import system fails on an
+        # unreadable working directory.
+        proc = await run_bounded(
+            argv,
+            env=_child_env(io_dir, roots, env),
+            cwd=str(roots[0]),
+            limit_s=timeout,
+            max_bytes=1_000_000,  # only its stderr is read, for errors
+        )
+        if proc is None:
+            raise _OSSandboxTimeout(f"OSSandbox: tool exceeded {timeout}s")
 
         try:
             outcome = json.loads(await anyio.Path(out_path).read_text("utf-8"))
         except (OSError, ValueError) as exc:
-            stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
+            stderr = proc.stderr.decode("utf-8", "replace").strip()
             raise _OSSandboxError(
                 f"OSSandbox: sandboxed child exited {proc.returncode} "
                 "without a result" + (f": {stderr[-2000:]}" if stderr else "")

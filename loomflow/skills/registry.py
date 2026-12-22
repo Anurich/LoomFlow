@@ -184,9 +184,17 @@ class SkillRegistry:
         for dep_name in order:
             if dep_name in self._loaded:
                 continue
-            self._loaded.add(dep_name)
+            # Marked only once its tools exist: a failed import is
+            # tried (and reported) again on the next load.
             new_tools.extend(self._skills[dep_name].materialize_tools(ctx))
+            self._loaded.add(dep_name)
         return body, new_tools
+
+    def resolve(self, name: str) -> list[Skill]:
+        """The skills loading ``name`` loads: the ones it requires
+        (dependencies first), then itself. Raises :class:`SkillError`
+        for an unknown name or a cycle."""
+        return [self._skills[n] for n in self._resolve_deps(name)]
 
     def is_loaded(self, name: str) -> bool:
         """Whether the skill's pending tools have been registered."""

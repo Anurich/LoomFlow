@@ -47,14 +47,17 @@ For each attempt up to ``max_attempts``:
    ``max_lessons``) or add to ``lesson_store`` (selective-recall) —
    keyed by the failing prompt so future recall can find it.
 8. **Reset.** Clear ``session.messages`` so the base re-seeds its
-   context. Cumulative usage carries across attempts. The TURN
-   COUNTER does not: each attempt gets a fresh per-attempt turn
-   budget (``session.turns`` is reset to 0 before the base runs),
-   because the base architecture terminates at ``max_turns`` —
-   carrying the count across attempts would starve attempt 2+ down
-   to a couple of turns. The cumulative total across all attempts
-   is restored onto ``session.turns`` when the run finishes, so
-   ``RunResult.turns`` still reports the true overall count.
+   context. Cumulative usage and the turn counter carry across
+   attempts, but each attempt gets a fresh turn ALLOWANCE
+   (``session.turns_at_start`` moves up to the current count before
+   the base runs): the base terminates at ``max_turns``, and a shared
+   allowance would starve attempt 2+ down to a couple of turns. The
+   counter itself is never reset, because a durable runtime names its
+   journal steps by turn: attempt 2 must not be given attempt 1's
+   recorded tool results.
+
+When no attempt reaches the threshold, the run returns the attempt
+that scored highest (the latest one on a tie), not simply the last.
 
 Strengths
 ---------
@@ -202,7 +205,7 @@ class Reflexion:
         self._reflector_model = resolve_role_model(reflector_model)
 
     def declared_workers(self) -> dict[str, Agent]:
-        return {}
+        return self._base.declared_workers()
 
     async def run(
         self,
@@ -211,21 +214,16 @@ class Reflexion:
         prompt: str,
     ) -> AsyncIterator[Event]:
         # Per-attempt turn budget. The base architecture terminates
-        # at ``max_turns``; if the counter carried across attempts
-        # (the pre-fix behaviour), attempt 2+ would inherit attempt
-        # 1's near-exhausted count and get starved down to a turn or
-        # two. Each attempt starts from 0; ``prior_turns`` tracks
-        # what completed attempts consumed, and the ``finally`` block
-        # restores the true cumulative total (baseline from any
-        # stop-hook re-invocation + completed attempts + the current
-        # attempt) onto ``session.turns`` for RunResult reporting.
-        turns_baseline = session.turns
-        prior_turns = 0
+        # ``max_turns`` after ``turns_at_start``: moving that up gives
+        # every attempt a full allowance while ``session.turns`` keeps
+        # counting, so turn numbers — which name the journal steps of a
+        # durable run — are never reused by a later attempt.
+        turns_at_start = session.turns_at_start
+        # The best scored attempt: (score, attempt, output, finish_reason).
+        best: tuple[float, int, str, str | None] | None = None
         try:
             for attempt in range(1, self._max_attempts + 1):
-                if attempt > 1:
-                    prior_turns += session.turns
-                session.turns = 0
+                session.turns_at_start = session.turns
                 # Budget gate — one check per attempt, covering the
                 # base run AND the evaluator / reflector helper
                 # calls that follow. Mirrors SelfRefine (per round)
@@ -301,6 +299,13 @@ class Reflexion:
                 if session.interrupted and not (ran_out and attempt < self._max_attempts):
                     # Stopped by the budget, a guardrail, ... — or out
                     # of turns on the last attempt: nothing to retry.
+                    # A finished earlier attempt beats one that the
+                    # budget or the turn cap cut short.
+                    if best is not None and (
+                        ran_out
+                        or str(session.interruption_reason).startswith("budget:")
+                    ):
+                        _, _, session.output, session.finish_reason = best
                     return
 
                 # --- Evaluate ---
@@ -314,6 +319,8 @@ class Reflexion:
                     score = await self._evaluate(
                         deps, session, prompt, attempt
                     )
+                if not ran_out and (best is None or score >= best[0]):
+                    best = (score, attempt, session.output, session.finish_reason)
                 yield Event.architecture_event(
                     session.id,
                     "reflexion.evaluated",
@@ -332,11 +339,15 @@ class Reflexion:
                     return
 
                 if attempt >= self._max_attempts:
+                    if best is not None:
+                        _, _, session.output, session.finish_reason = best
                     yield Event.architecture_event(
                         session.id,
                         "reflexion.max_attempts_reached",
                         final_score=score,
                         attempts=attempt,
+                        best_attempt=best[1] if best is not None else attempt,
+                        best_score=best[0] if best is not None else score,
                     )
                     return
 
@@ -384,11 +395,7 @@ class Reflexion:
                     block=persist_target,
                 )
         finally:
-            # Restore the true cumulative turn count for reporting:
-            # whatever the session started with (stop-hook
-            # re-invocation baseline) + completed attempts + the
-            # attempt in flight when we exited.
-            session.turns += turns_baseline + prior_turns
+            session.turns_at_start = turns_at_start
 
     # ---- helpers ---------------------------------------------------------
 

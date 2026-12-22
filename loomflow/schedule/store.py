@@ -11,9 +11,10 @@ servers poll the same table without running a job twice.
 from __future__ import annotations
 
 import builtins
+import logging
 import sqlite3
 import threading
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -28,6 +29,9 @@ __all__ = [
     "ScheduleStore",
     "SqliteScheduleStore",
 ]
+
+
+_log = logging.getLogger("loomflow.schedule")
 
 
 def _user_key(user_id: str | None) -> str:
@@ -46,6 +50,42 @@ def _load(payload: str, rev: int) -> ScheduledJob:
     job = ScheduledJob.model_validate_json(payload)
     job.rev = rev
     return job
+
+
+#: Payloads already reported as unreadable, so a poll every second
+#: doesn't log each of them every second.
+_reported: set[int] = set()
+
+
+def _load_readable(rows: Iterable[tuple[str, int]]) -> builtins.list[ScheduledJob]:
+    """The jobs in ``rows``, leaving out any that can't be read (a newer
+    loomflow's format, a hand-edited row): one must not stop the rest."""
+    jobs: builtins.list[ScheduledJob] = []
+    for payload, rev in rows:
+        try:
+            jobs.append(_load(payload, rev))
+        except ValueError as exc:
+            mark = hash(payload)
+            if mark not in _reported:
+                if len(_reported) >= 10_000:
+                    _reported.clear()
+                _reported.add(mark)
+                _log.error("skipping a scheduled job that can't be read: %s", exc)
+    return jobs
+
+
+async def _due_readable(
+    fetch: Callable[[int], Awaitable[builtins.list[tuple[str, int]]]], limit: int
+) -> builtins.list[ScheduledJob]:
+    """Up to ``limit`` readable jobs. ``fetch(n)`` returns the first
+    ``n`` due rows; unreadable ones stay due, so look past them."""
+    count = limit
+    while True:
+        rows = await fetch(count)
+        jobs = _load_readable(rows)
+        if len(jobs) >= limit or len(rows) < count:
+            return jobs[:limit]
+        count *= 2
 
 
 @runtime_checkable
@@ -129,12 +169,12 @@ class InMemoryScheduleStore:
         self, *, user_id: str | None = None, all_users: bool = True, target: str | None = None
     ) -> builtins.list[ScheduledJob]:
         rows = sorted(self._rows.items(), key=lambda kv: (kv[1][4], kv[0]))
-        return [
-            _load(payload, rev)
+        return _load_readable(
+            (payload, rev)
             for (user_key, _), (payload, rev, row_target, _, _) in rows
             if (all_users or user_key == _user_key(user_id))
             and (target is None or row_target == target)
-        ]
+        )
 
     async def due(
         self, *, now: datetime, targets: Collection[str], limit: int
@@ -145,7 +185,7 @@ class InMemoryScheduleStore:
              if row[3] is not None and row[3] <= cutoff and row[2] in targets),
             key=lambda row: row[3] or 0.0,
         )
-        return [_load(row[0], row[1]) for row in ready[:limit]]
+        return _load_readable((row[0], row[1]) for row in ready)[:limit]
 
     async def aclose(self) -> None:
         return None
@@ -271,7 +311,7 @@ class SqliteScheduleStore:
             f"SELECT payload, rev FROM schedule_jobs{clause} ORDER BY created_at, user_key, job_id",
             tuple(params),
         )
-        return [_load(payload, rev) for payload, rev in rows]
+        return _load_readable((payload, rev) for payload, rev in rows)
 
     async def due(
         self, *, now: datetime, targets: Collection[str], limit: int
@@ -280,13 +320,17 @@ class SqliteScheduleStore:
         if not names or limit < 1:
             return []
         marks = ", ".join("?" for _ in names)
-        rows = await anyio.to_thread.run_sync(
-            self._query,
-            "SELECT payload, rev FROM schedule_jobs WHERE wake_at IS NOT NULL AND wake_at <= ? "
-            f"AND target IN ({marks}) ORDER BY wake_at LIMIT ?",
-            (now.timestamp(), *names, limit),
-        )
-        return [_load(payload, rev) for payload, rev in rows]
+
+        async def _fetch(count: int) -> builtins.list[tuple[str, int]]:
+            rows = await anyio.to_thread.run_sync(
+                self._query,
+                "SELECT payload, rev FROM schedule_jobs WHERE wake_at IS NOT NULL AND wake_at <= ? "
+                f"AND target IN ({marks}) ORDER BY wake_at LIMIT ?",
+                (now.timestamp(), *names, count),
+            )
+            return [(payload, rev) for payload, rev in rows]
+
+        return await _due_readable(_fetch, limit)
 
     async def aclose(self) -> None:
         with self._lock:
@@ -417,7 +461,7 @@ class PostgresScheduleStore:
                 "ORDER BY created_at, user_key, job_id",
                 *params,
             )
-        return [_load(row["payload"], row["rev"]) for row in rows]
+        return _load_readable((row["payload"], row["rev"]) for row in rows)
 
     async def due(
         self, *, now: datetime, targets: Collection[str], limit: int
@@ -426,13 +470,17 @@ class PostgresScheduleStore:
         if not names or limit < 1:
             return []
         await self._ensure()
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT payload, rev FROM schedule_jobs WHERE wake_at IS NOT NULL "
-                "AND wake_at <= $1 AND target = ANY($2::text[]) ORDER BY wake_at LIMIT $3",
-                now.timestamp(), names, limit,
-            )
-        return [_load(row["payload"], row["rev"]) for row in rows]
+
+        async def _fetch(count: int) -> builtins.list[tuple[str, int]]:
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT payload, rev FROM schedule_jobs WHERE wake_at IS NOT NULL "
+                    "AND wake_at <= $1 AND target = ANY($2::text[]) ORDER BY wake_at LIMIT $3",
+                    now.timestamp(), names, count,
+                )
+            return [(row["payload"], row["rev"]) for row in rows]
+
+        return await _due_readable(_fetch, limit)
 
     async def aclose(self) -> None:
         if self._owns_pool and hasattr(self._pool, "close"):

@@ -710,9 +710,13 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _strip_pydantic_metadata(schema: dict[str, Any]) -> dict[str, Any]:
-    """Remove ``$defs``, ``title``, and other pydantic-isms that
-    aren't required (or accepted) by every tool-calling model API."""
+    """Remove ``title`` and other pydantic-isms that aren't required
+    (or accepted) by every tool-calling model API. ``$defs`` goes too,
+    unless the schema refers to it: a nested model is a ``$ref`` into
+    ``$defs``, and without them the model can't see its fields."""
     out = {k: v for k, v in schema.items() if k not in {"$defs", "title"}}
+    if "$defs" in schema and '"#/$defs/' in json.dumps(out, default=str):
+        out["$defs"] = schema["$defs"]
     props = out.get("properties")
     if isinstance(props, dict):
         out["properties"] = {

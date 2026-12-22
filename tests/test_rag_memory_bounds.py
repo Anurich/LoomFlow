@@ -469,7 +469,10 @@ async def test_recall_rejects_non_positive_limits(tmp_path: Path, limit: int) ->
 async def test_sqlite_recall_results_unchanged_and_scan_is_narrow(
     tmp_path: Path,
 ) -> None:
-    embedder = HashEmbedder(8)
+    class Vectors(HashEmbedder):
+        """Not the hash embedder itself, which recalls by keyword."""
+
+    embedder = Vectors(8)
     memory = SqliteMemory(tmp_path / "scan.db", embedder=embedder)
     episodes = [_ep(i, "alice", f"topic number {i}") for i in range(30)]
     for episode in episodes:

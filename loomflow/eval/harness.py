@@ -130,8 +130,9 @@ class EvalReport(BaseModel):
     def passed(self) -> bool:
         """True when every case ran to completion (no exception,
         timeout or disallowed interruption) and every metric gave it a
-        valid score."""
-        return not self.skipped and all(r.error is None and not r.metric_errors for r in self.results)
+        valid score. False when no case ran: an empty dataset proves
+        nothing."""
+        return bool(self.results) and not self.skipped and all(r.error is None and not r.metric_errors for r in self.results)
 
     def scores_for(self, metric: str) -> list[float]:
         return [r.scores[metric] for r in self.results if metric in r.scores]

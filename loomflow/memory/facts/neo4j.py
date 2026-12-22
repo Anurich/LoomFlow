@@ -67,7 +67,16 @@ from ...graphdb._cypher import quote, validate_identifier
 from ...graphdb.neo4j import Neo4jGraph
 from .._user_key import encode_user_id
 from ..graph import Edge, Path, _normalize_entity
-from .base import _tokenize, _triple_text, as_utc, plan_supersession
+from .base import (
+    SingleValued,
+    _tokenize,
+    _triple_text,
+    as_utc,
+    fetch_unique,
+    plan_supersession,
+    resolve_single_valued,
+    unique_facts,
+)
 
 __all__ = ["Neo4jFactStore"]
 
@@ -141,9 +150,11 @@ class Neo4jFactStore:
         embedder: Embedder | None = None,
         entity_label: str = "Entity",
         relationship_type: str = "FACT",
+        single_valued_predicates: SingleValued = None,
     ) -> None:
         self._graph = graph
         self._owns_graph = False
+        self._single_valued = resolve_single_valued(single_valued_predicates)
         self._embedder = embedder
         self._entity_label = validate_identifier(entity_label, "entity_label")
         self._rel_type = validate_identifier(relationship_type, "relationship_type")
@@ -308,7 +319,9 @@ class Neo4jFactStore:
                 "object": fact.object,
             },
         )
-        closes, until = plan_supersession(fact, [_to_fact(r["fact"]) for r in candidates])
+        closes, until = plan_supersession(
+            fact, [_to_fact(r["fact"]) for r in candidates], self._single_valued
+        )
         if closes:
             await _rows(
                 tx,
@@ -417,12 +430,15 @@ class Neo4jFactStore:
             # Exact ranking over the partition, like the in-memory
             # store. The size test keeps facts embedded by a different
             # embedder from failing the similarity call.
-            return await self._facts(
-                f"{match} AND f.embedding IS NOT NULL AND size(f.embedding) = $dimension"
-                f"{valid} WITH f, vector.similarity.cosine(f.embedding, $q) AS score "
-                f"ORDER BY score DESC, f.id LIMIT $limit RETURN {_projection('f')} AS fact",
-                {**params, "q": vector, "dimension": len(vector)},
-            )
+            async def fetch(size: int) -> list[Fact]:
+                return await self._facts(
+                    f"{match} AND f.embedding IS NOT NULL AND size(f.embedding) = $dimension"
+                    f"{valid} WITH f, vector.similarity.cosine(f.embedding, $q) AS score "
+                    f"ORDER BY score DESC, f.id LIMIT $limit RETURN {_projection('f')} AS fact",
+                    {**params, "limit": size, "q": vector, "dimension": len(vector)},
+                )
+
+            return await fetch_unique(fetch, limit)
 
         params.pop("limit")
         facts = await self._facts(
@@ -431,7 +447,7 @@ class Neo4jFactStore:
         )
         query_tokens = _tokenize(query)
         if not query_tokens:
-            return facts[:limit]
+            return unique_facts(facts, limit)
         scored: list[tuple[int, int, Fact]] = []
         for fact in facts:
             haystack = _triple_text(fact)
@@ -441,7 +457,7 @@ class Neo4jFactStore:
                 scored.append((-overlap, len(haystack), fact))
         # Higher overlap first; shorter haystack second.
         scored.sort(key=lambda item: (item[0], item[1]))
-        return [fact for _, _, fact in scored[:limit]]
+        return unique_facts((fact for _, _, fact in scored), limit)
 
     async def all_facts(self) -> list[Fact]:
         """Every fact of every user, most recently recorded first."""

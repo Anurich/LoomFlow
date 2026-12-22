@@ -49,6 +49,7 @@ from ...core.types import (
     MemoryProfile,
     Message,
 )
+from ..facts.base import as_utc
 from ..hybrid import default_recall_scored
 from . import _tracking as _extractions
 from .consolidator import Consolidator
@@ -141,6 +142,8 @@ class AutoExtractMemory:
         # Which episode each pending task is extracting, so ``forget``
         # can stop the ones it erases before they write facts back.
         self._pending_episodes: dict[asyncio.Task[None], Episode] = {}
+        # The ones ``forget`` stopped: a cancellation that lost nothing.
+        self._stopped: set[asyncio.Task[None]] = set()
         # So the backend's own ``forget`` can stop them too.
         _extractions.track(self)
         if auto_picked:
@@ -205,9 +208,7 @@ class AutoExtractMemory:
                 # lived processes (REPL sessions accumulate
                 # hundreds of episodes).
                 task.add_done_callback(self._pending.discard)
-                task.add_done_callback(
-                    lambda t: self._pending_episodes.pop(t, None)
-                )
+                task.add_done_callback(self._extraction_done)
             except RuntimeError:
                 # No running loop (defensive — we're inside an
                 # async method so this shouldn't happen, but if
@@ -218,6 +219,18 @@ class AutoExtractMemory:
         else:
             await self._maybe_extract(episode)
         return result
+
+    def _extraction_done(self, task: asyncio.Task[None]) -> None:
+        episode = self._pending_episodes.pop(task, None)
+        stopped = task in self._stopped
+        self._stopped.discard(task)
+        if task.cancelled() and not stopped:
+            _log.warning(
+                "fact extraction for episode %s was cancelled before it finished, "
+                "so its facts were not stored: the event loop closed first. "
+                "Await agent.aclose() before the loop ends.",
+                episode.id if episode is not None else "?",
+            )
 
     async def aclose(
         self,
@@ -266,11 +279,11 @@ class AutoExtractMemory:
 
         Emits two telemetry signals when telemetry is configured:
 
-        * ``jeeves.auto_extract.duration_ms`` (histogram) — wall time
+        * ``loom.auto_extract.duration_ms`` (histogram) — wall time
           spent inside the consolidator, in milliseconds. Tagged with
           ``status`` (ok / error). (Not ``user_id``: per-user metric
           series would be unbounded cardinality.)
-        * ``jeeves.auto_extract.invocations`` (counter) — incremented
+        * ``loom.auto_extract.invocations`` (counter) — incremented
           once per extraction attempt, with the same tags.
         """
         store = self.facts
@@ -428,6 +441,7 @@ class AutoExtractMemory:
     ) -> None:
         """Cancel, and wait out, the background extractions of the
         episodes a ``forget`` with these arguments erases."""
+        before = as_utc(before) if before is not None else None
         doomed = [
             task
             for task, ep in list(self._pending_episodes.items())
@@ -437,6 +451,7 @@ class AutoExtractMemory:
             and (before is None or ep.occurred_at < before)
         ]
         for task in doomed:
+            self._stopped.add(task)
             task.cancel()
         if doomed:
             await asyncio.wait(doomed)

@@ -17,9 +17,16 @@ mixable in one skill:
   subprocess and returns stdout. Works for ANY language — Python,
   bash, Node, Go.
 * **Mode B** (``tools.py`` auto-discovery): if a ``tools.py`` file
-  sits in the skill folder, it's imported at construction. Any
-  callable decorated with ``@tool`` becomes a registered Tool when
-  the skill is loaded. In-process, Python-only.
+  sits in the skill folder, it's imported when the skill is first
+  loaded. Any callable decorated with ``@tool`` becomes a registered
+  Tool. In-process, Python-only.
+
+Importing ``tools.py`` runs its code, so an agent whose permissions ask
+before destructive tools asks before that import too. A script (Mode C)
+gets the minimal environment ``bash_tool`` gives its commands, without
+your API keys; name the variables it needs with ``pass_env=``. A
+skill's ``allowed-tools`` is read but not enforced: it doesn't limit
+what the agent can call.
 
 Every Tool ships from a skill is **prefixed with the skill name**
 (``web_research__fetch`` rather than ``fetch``) so multiple skills
@@ -29,18 +36,25 @@ loaded simultaneously don't collide.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shlex
-import subprocess
 import sys
 import textwrap
+import threading
 import warnings
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
-import anyio
+import anyio.to_thread
 
+from ..core.types import ToolDef
+from ..tools._process import run_bounded
+from ..tools.builtin import _DEFAULT_ENV_ALLOWLIST
 from ..tools.registry import Tool
 from ._frontmatter import FrontmatterError, parse_frontmatter
 
@@ -58,6 +72,11 @@ _XML_TAG_RE = re.compile(r"</?[A-Za-z!?][^<>]*>")
 #: it exists to stop a wedged script from hanging the agent loop forever,
 #: not to police normal runtimes.
 _SUBPROCESS_TIMEOUT_S = 300.0
+#: Bytes of a script's output kept; the rest is read and dropped.
+_MAX_SCRIPT_OUTPUT_BYTES = 10_000_000
+#: Runs whose ``build_tools(ctx)`` tools a skill keeps at a time. An
+#: evicted run gets them built again on its next call.
+_MAX_BUILT_RUNS = 256
 
 
 class SkillError(ValueError):
@@ -116,14 +135,22 @@ class ToolSpec:
 
 
 class Skill:
-    """A loadable agent skill."""
+    """A loadable agent skill.
+
+    ``pass_env`` names environment variables of this process to give
+    the skill's script tools, on top of the minimal set they get
+    (``PATH``, ``HOME``, locale, ...); ``("*",)`` passes them all.
+    """
 
     def __init__(
         self,
         path: str | Path,
         *,
         source_label: str | None = None,
+        pass_env: Sequence[str] = (),
     ) -> None:
+        if isinstance(pass_env, str):
+            raise SkillError("pass_env must be a list of variable names, not a string")
         self.path = Path(path).expanduser().resolve()
         if self.path.is_file():
             skill_md = self.path
@@ -156,7 +183,9 @@ class Skill:
         # subprocesses at call time, which is fine in any context).
         self._pending_tools: list[Tool] = []
         self._pending_tools.extend(
-            _build_subprocess_tools(tool_specs, self.path, self.name)
+            _build_subprocess_tools(
+                tool_specs, self.path, self.name, tuple(pass_env)
+            )
         )
         # Mode B (Python ``tools.py``) is detected here but NOT
         # imported — the import is deferred to first use via
@@ -175,8 +204,7 @@ class Skill:
         #    it. If we never load it, we never pay the cost of
         #    parsing / importing its tools.
         self._tools_py_path: Path | None = None
-        # Cache: filled on first materialize_tools() call.
-        self._materialized_python_tools: list[Tool] | None = None
+        self._reset_python_tools()
         if str(self.path) != "<inline>":
             tools_py = self.path / "tools.py"
             if tools_py.exists():
@@ -221,8 +249,30 @@ class Skill:
         # Inline skills have no on-disk ``tools.py`` to import, so
         # the lazy-import slots stay empty.
         instance._tools_py_path = None
-        instance._materialized_python_tools = []
+        instance._reset_python_tools()
         return instance
+
+    def _reset_python_tools(self) -> None:
+        # Filled on the first materialize_tools() call.
+        self._materialized_python_tools: list[Tool] | None = None
+        self._factory: Callable[[Any], list[Tool]] | None = None
+        # build_tools(ctx) results by run: ``(ctx, tools)``. Keeping the
+        # ctx keeps an ``id()`` used in the key from being reused.
+        self._built: OrderedDict[tuple[Any, ...], tuple[Any, list[Tool]]] = (
+            OrderedDict()
+        )
+        self._per_run_tools: dict[str, _PerRunTool] = {}
+        self._lock = threading.RLock()
+
+    @property
+    def needs_import(self) -> bool:
+        """Whether loading this skill's tools will run its
+        ``tools.py`` (which it does once)."""
+        return (
+            self._tools_py_path is not None
+            and self._materialized_python_tools is None
+            and self._factory is None
+        )
 
     @property
     def name(self) -> str:
@@ -286,19 +336,57 @@ class Skill:
         framework falls back to discovering module-level
         ``@tool``-decorated globals (back-compat behaviour).
 
-        Idempotent: subsequent calls reuse the cached result. Pass
-        a different ``ctx`` and it's ignored — re-import the skill
-        registry if you need a fresh build.
+        ``tools.py`` is imported once. ``build_tools`` runs once per
+        run (``ctx.run_id``), so each run gets tools bound to its own
+        user and metadata, and the same ones for as long as it lasts.
         """
-        if self._materialized_python_tools is None and self._tools_py_path is not None:
-            self._materialized_python_tools = _import_python_tools(
-                self._tools_py_path, self.name, ctx
-            )
-        if self._materialized_python_tools is None:
-            self._materialized_python_tools = []
-        return list(self._pending_tools) + list(
-            self._materialized_python_tools
-        )
+        return list(self._pending_tools) + self._python_tools(ctx)
+
+    def _python_tools(self, ctx: Any | None) -> list[Tool]:
+        with self._lock:
+            if self.needs_import:
+                assert self._tools_py_path is not None
+                found = _import_python_tools(self._tools_py_path, self.name)
+                if callable(found):
+                    self._factory = found
+                else:
+                    self._materialized_python_tools = found
+            if self._factory is None:
+                if self._materialized_python_tools is None:
+                    self._materialized_python_tools = []
+                return list(self._materialized_python_tools)
+            key = _run_key(ctx)
+            entry = self._built.get(key)
+            if entry is None:
+                entry = (ctx, self._factory(ctx))
+                self._built[key] = entry
+                if len(self._built) > _MAX_BUILT_RUNS:
+                    self._built.popitem(last=False)
+                if self._materialized_python_tools is None:
+                    self._materialized_python_tools = entry[1]
+            else:
+                self._built.move_to_end(key)
+            return list(entry[1])
+
+    def shared_tools(self, ctx: Any | None = None) -> list[Tool]:
+        """:meth:`materialize_tools` for a tool host that several runs
+        share: a tool from ``build_tools(ctx)`` is wrapped so that each
+        call goes to the one built for the run making it."""
+        with self._lock:
+            python_tools = self._python_tools(ctx)
+            if self._factory is None:
+                return list(self._pending_tools) + python_tools
+            shared: list[Tool] = list(self._pending_tools)
+            for built in python_tools:
+                wrapper = self._per_run_tools.get(built.name)
+                if wrapper is None:
+                    wrapper = _PerRunTool.wrap(self, built)
+                    self._per_run_tools[built.name] = wrapper
+                elif built.destructive:
+                    # Some run's version needs approval: ask for all.
+                    wrapper.destructive = True
+                shared.append(wrapper)
+            return shared
 
     def load_body(self) -> str:
         """Return the full SKILL.md body (without frontmatter)."""
@@ -317,6 +405,66 @@ class Skill:
             f"label={self.metadata.source_label!r}, "
             f"pending_tools={len(self._pending_tools)})"
         )
+
+
+def _run_key(ctx: Any | None) -> tuple[Any, ...]:
+    """What identifies the run ``ctx`` belongs to. Outside an agent run
+    there is no run id; the metadata object stands in for it."""
+    if ctx is None:
+        return ()
+    run_id = getattr(ctx, "run_id", "")
+    return (
+        getattr(ctx, "user_id", None),
+        getattr(ctx, "session_id", None),
+        run_id or id(getattr(ctx, "metadata", None)),
+    )
+
+
+@dataclass
+class _PerRunTool(Tool):
+    """A ``build_tools(ctx)`` tool on a host that several runs share.
+    Its definition is the first run's; each call runs the tool built
+    for the calling run, never another user's."""
+
+    skill: Skill | None = field(default=None, repr=False)
+    cancellable: bool = True
+
+    @classmethod
+    def wrap(cls, skill: Skill, built: Tool) -> _PerRunTool:
+        fields = {f.name: getattr(built, f.name) for f in dataclass_fields(Tool)}
+        wrapper = cls(**fields, skill=skill, cancellable=built.to_def().cancellable)
+
+        async def call_this_runs_tool(**kwargs: Any) -> Any:
+            return await wrapper.execute(kwargs)
+
+        wrapper.fn = call_this_runs_tool
+        return wrapper
+
+    def to_def(self) -> ToolDef:
+        return super().to_def().model_copy(update={"cancellable": self.cancellable})
+
+    async def for_call(self) -> Tool:
+        from ..core.context import get_run_context
+
+        assert self.skill is not None
+        # In a worker thread, as at load time: the factory is user code.
+        tools = await anyio.to_thread.run_sync(
+            self.skill._python_tools, get_run_context()
+        )
+        for built in tools:
+            if built.name == self.name:
+                if built.destructive and not self.destructive:
+                    raise SkillError(
+                        f"tool {self.name!r} is destructive in this run; call "
+                        f"load_skill({self.skill.name!r}) first"
+                    )
+                return built
+        raise SkillError(
+            f"skill {self.skill.name!r} does not provide {self.name!r} in this run"
+        )
+
+    async def execute(self, args: Mapping[str, Any]) -> Any:
+        return await (await self.for_call()).execute(args)
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +675,7 @@ def _build_subprocess_tools(
     specs: list[ToolSpec],
     skill_path: Path,
     skill_name: str,
+    pass_env: tuple[str, ...] = (),
 ) -> list[Tool]:
     """Build one Tool per ToolSpec, wrapping its script in a
     subprocess invocation.
@@ -538,7 +687,8 @@ def _build_subprocess_tools(
     failures surface in the model's tool result."""
     prefix = f"{_normalize_skill_name(skill_name)}__"
     return [
-        _make_subprocess_tool(spec, skill_path, prefix) for spec in specs
+        _make_subprocess_tool(spec, skill_path, prefix, pass_env)
+        for spec in specs
     ]
 
 
@@ -555,6 +705,16 @@ class _SkillScript:
     script: str
     arg_order: tuple[str, ...]
     skill_dir: str = ""
+    pass_env: tuple[str, ...] = ()
+
+    def _env(self) -> dict[str, str]:
+        if "*" in self.pass_env:
+            return dict(os.environ)
+        return {
+            name: os.environ[name]
+            for name in (*_DEFAULT_ENV_ALLOWLIST, *self.pass_env)
+            if name in os.environ
+        }
 
     @property
     def sandbox_paths(self) -> tuple[str, ...]:
@@ -565,32 +725,35 @@ class _SkillScript:
         # Convert kwargs to positional argv in declaration order.
         argv = [str(kwargs.get(arg_name, "")) for arg_name in self.arg_order]
         cmd = [*self.interpreter, self.script, *argv]
-        # anyio.run_process (not asyncio.create_subprocess_exec) so
-        # subprocess tools work on any anyio backend, including trio.
-        # The fail_after guard kills a wedged script instead of
-        # hanging the agent loop forever.
+        # The time limit kills a wedged script, and anything it
+        # started, instead of hanging the agent loop forever.
         try:
-            with anyio.fail_after(_SUBPROCESS_TIMEOUT_S):
-                completed = await anyio.run_process(
-                    cmd,
-                    check=False,
-                    stderr=subprocess.STDOUT,
-                )
+            completed = await run_bounded(
+                cmd,
+                cwd=None,
+                env=self._env(),
+                limit_s=_SUBPROCESS_TIMEOUT_S,
+                max_bytes=_MAX_SCRIPT_OUTPUT_BYTES,
+                merge_stderr=True,
+            )
         except FileNotFoundError as exc:
             return f"Error: failed to launch {shlex.join(cmd)}: {exc}"
-        except TimeoutError:
+        if completed is None:
             return (
                 f"Error: {shlex.join(cmd)} timed out after "
                 f"{_SUBPROCESS_TIMEOUT_S:.0f}s and was killed."
             )
         out = completed.stdout.decode("utf-8", errors="replace")
+        dropped = completed.stdout_total - len(completed.stdout)
+        if dropped:
+            out += f"\n... (truncated, {dropped} more bytes)"
         if completed.returncode != 0:
             return f"Error (exit={completed.returncode}):\n{out}"
         return out
 
 
 def _make_subprocess_tool(
-    spec: ToolSpec, skill_path: Path, prefix: str
+    spec: ToolSpec, skill_path: Path, prefix: str, pass_env: tuple[str, ...] = ()
 ) -> Tool:
     skill_root = skill_path.resolve()
     script_full = (skill_path / spec.script).resolve()
@@ -620,6 +783,7 @@ def _make_subprocess_tool(
             script=str(script_full),
             arg_order=tuple(spec.args.keys()),
             skill_dir=str(skill_path.resolve()),
+            pass_env=pass_env,
         ),
         input_schema={
             "type": "object",
@@ -660,10 +824,9 @@ def _interpreter_for(script: Path) -> list[str]:
 def _import_python_tools(
     tools_py: Path,
     skill_name: str,
-    ctx: Any | None = None,
-) -> list[Tool]:
+) -> list[Tool] | Callable[[Any], list[Tool]]:
     """Import a skill's ``tools.py`` and collect its :class:`Tool`
-    instances.
+    instances, or return the function that builds them for a run.
 
     Two ways to expose tools, in priority order:
 
@@ -737,25 +900,29 @@ def _import_python_tools(
     # 1. Factory protocol — preferred when state is needed.
     factory = getattr(module, "build_tools", None)
     if callable(factory):
-        try:
-            built = factory(ctx)
-        except Exception as exc:  # noqa: BLE001
-            raise SkillError(
-                f"Error calling build_tools(ctx) in {tools_py}: "
-                f"{exc}"
-            ) from exc
-        if not isinstance(built, list) or not all(
-            isinstance(t, Tool) for t in built
-        ):
-            raise SkillError(
-                f"build_tools(ctx) in {tools_py} must return a "
-                f"list[Tool]; got {type(built).__name__}."
-            )
-        # dataclasses.replace keeps EVERY other field intact —
-        # rebuilding the Tool by hand silently dropped ``destructive``
-        # (laundering destructive tools past the permission gate) and
-        # ``param_adapters`` (disabling complex-arg coercion).
-        return [replace(t, name=f"{prefix}{t.name}") for t in built]
+
+        def build(ctx: Any) -> list[Tool]:
+            try:
+                built = factory(ctx)
+            except Exception as exc:  # noqa: BLE001
+                raise SkillError(
+                    f"Error calling build_tools(ctx) in {tools_py}: "
+                    f"{exc}"
+                ) from exc
+            if not isinstance(built, list) or not all(
+                isinstance(t, Tool) for t in built
+            ):
+                raise SkillError(
+                    f"build_tools(ctx) in {tools_py} must return a "
+                    f"list[Tool]; got {type(built).__name__}."
+                )
+            # dataclasses.replace keeps EVERY other field intact —
+            # rebuilding the Tool by hand silently dropped ``destructive``
+            # (laundering destructive tools past the permission gate) and
+            # ``param_adapters`` (disabling complex-arg coercion).
+            return [replace(t, name=f"{prefix}{t.name}") for t in built]
+
+        return build
 
     # 2. Back-compat — module-level @tool discovery.
     tools: list[Tool] = []

@@ -360,6 +360,9 @@ class Supervisor:
                 session=session,
                 memory=deps.memory,
                 event_sink=send_chan,
+                deps=deps,
+                last_outputs=last_outputs,
+                max_depth=self._max_delegation_depth,
             )
             # A message to a worker runs that worker: same cap as
             # ``delegate``, not the ordinary tool timeout.
@@ -718,6 +721,7 @@ def _make_delegate_tool(
             # loomflow.agent at architecture import time.
             from ..agent.worker_registry import (
                 CrossUserWorkerError,
+                WorkerCycleError,
                 acquire_worker_session,
             )
             try:
@@ -737,7 +741,7 @@ def _make_delegate_tool(
                         output = await _run_worker(
                             agent, instructions, worker_session_id
                         )
-            except CrossUserWorkerError as exc:
+            except (CrossUserWorkerError, WorkerCycleError) as exc:
                 return f"Error: {exc}"
             if last_outputs is not None:
                 last_outputs[worker] = output

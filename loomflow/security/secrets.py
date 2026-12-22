@@ -21,8 +21,12 @@ inside Agent / model-adapter constructors); ``resolve()`` /
 
 Redaction lives here too. :func:`redact_secrets` scrubs (a) every
 secret VALUE a :class:`Secrets` backend in this process has stored
-or handed out, and (b) common key shapes (``sk-...``, ``Bearer
-...``, AWS / GitHub / Slack / Google keys, ``FOO_API_KEY=...``).
+or handed out, and (b) common credential shapes: provider keys
+(``sk-...``, AWS / GitHub / GitLab / Slack / Google / Stripe / Hugging
+Face), JWTs, private key blocks, ``Authorization`` headers, passwords
+in URLs, and values given to a secret's name (``FOO_API_KEY=...``,
+``"password": "..."``). :func:`redact_payload` also scrubs whatever a
+dict holds under such a name.
 The shipped audit logs (:mod:`loomflow.security.audit`) run every
 payload through it before the entry is signed and written, so
 callers who don't wire a vault still get safe-by-default audit log
@@ -79,6 +83,16 @@ def _known_values_pattern() -> re.Pattern[str] | None:
         return _known_pattern
 
 
+# Names whose value is a credential, as the end of a longer one too
+# (``DB_PASSWORD``, ``openaiApiKey``). A bare "token" isn't one: page
+# tokens and token counts are ordinary data.
+_SECRET_NAME: Final = (
+    r"(?:api[_-]?key|passw(?:or)?d|passphrase|secret"
+    r"|(?:secret|access|private|signing|encryption)[_-]?key"
+    r"|(?:access|auth|refresh|session|bearer|id|bot|api)[_-]?token)"
+)
+_SECRET_KEY: Final = re.compile(rf"(?i:{_SECRET_NAME}|^authorization|^token)$|_TOKEN$")
+
 # Patterns we redact by default, as (pattern, replacement) pairs.
 # Conservative — anchored to well-known key prefixes / shapes so
 # ordinary prose doesn't match, but false-positives are preferable
@@ -90,7 +104,29 @@ _REDACTION_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     # AWS access key ids — long-lived (AKIA) and session / temporary
     # (ASIA) credentials share the 16-char uppercase suffix shape.
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (re.compile(r"\bghp_[A-Za-z0-9]{36}\b"), "[REDACTED]"),  # GitHub PAT
+    # GitHub: personal (ghp_, github_pat_), OAuth (gho_), app user /
+    # server (ghu_, ghs_) and refresh (ghr_) tokens; GitLab's glpat-.
+    (re.compile(r"\bgh[opusr]_[A-Za-z0-9]{36,}"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), "[REDACTED]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    # Stripe secret / restricted keys and webhook secrets.
+    (re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bwhsec_[A-Za-z0-9+/=]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), "[REDACTED]"),  # Hugging Face
+    # JSON Web Tokens: two base64 JSON objects and a signature.
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
+        "[REDACTED]",
+    ),
+    # Private key blocks, whole; to the end of a text cut before END.
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?"
+            r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)",
+            re.DOTALL,
+        ),
+        "[REDACTED]",
+    ),
     # Slack tokens: xoxb- (bot), xoxa-, xoxp- (user), xoxr-, xoxs-.
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
     # Google API keys — fixed "AIza" prefix + 35 more chars.
@@ -100,6 +136,38 @@ _REDACTION_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (
         re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
         "Bearer [REDACTED]",
+    ),
+    # The other header schemes ("Basic" alone is an ordinary word).
+    (
+        re.compile(
+            r"(?i)\b(Authorization\\*[\"']?\s*[:=]\s*\\*[\"']?"
+            r"(?:Basic|Bearer|Token|ApiKey)\s+)[^\s\"'\\]{8,}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # The password in scheme://user:password@host.
+    (
+        re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s:/@]{0,256}:)[^\s/@]{1,256}@"),
+        r"\1[REDACTED]@",
+    ),
+    # A value given to a secret's name: quoted (JSON, code), after "="
+    # (env files, query strings), or after ":" (YAML), where it needs a
+    # digit so that "password: required" stays readable.
+    (
+        re.compile(
+            rf"(?i)({_SECRET_NAME}\\*[\"']?\s*[:=]\s*(\\*[\"']))(?:(?!\2)[^\n]){{8,}}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(rf"(?i)({_SECRET_NAME}\s*=\s*)[^\s\"']{{8,}}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            rf"(?i)({_SECRET_NAME}\\*[\"']?\s*:\s*)(?=[^\s\"']{{0,64}}[0-9])[^\s\"']{{8,}}"
+        ),
+        r"\1[REDACTED]",
     ),
     # Generic env-style assignments: FOO_API_KEY=..., BAR_TOKEN=....
     # Anchored on the =-assignment shape + a minimum value length so
@@ -151,14 +219,17 @@ def redact_secrets(text: str) -> str:
     """Scrub secrets from ``text``: every value a :class:`Secrets`
     backend in this process has stored or handed out, plus common
     credential shapes (``sk-...``, ``Bearer <token>``, AWS / GitHub /
-    Slack / Google keys, ``NAME_API_KEY=...`` assignments)."""
+    Slack / Google / Stripe keys, JWTs, private keys, URL passwords,
+    ``NAME_API_KEY=...`` and ``"password": "..."`` values)."""
     return _apply_redaction(text)
 
 
 def redact_payload(value: Any, redact: Any = redact_secrets) -> Any:
     """Apply ``redact`` to every string inside a JSON-like value
     (dict values AND keys, list items, nested to any depth); other
-    scalars pass through. Returns a new structure.
+    scalars pass through. Returns a new structure. With the default
+    ``redact``, a string stored under a secret's name (``password``,
+    ``api_key``, ``client_secret``, ...) is replaced whole.
 
     This is what the shipped audit logs run on a payload before
     signing it — call it from a custom :class:`AuditLog` to get the
@@ -168,7 +239,15 @@ def redact_payload(value: Any, redact: Any = redact_secrets) -> Any:
         return redact(value)
     if isinstance(value, dict):
         return {
-            (redact(k) if isinstance(k, str) else k): redact_payload(v, redact)
+            (redact(k) if isinstance(k, str) else k): (
+                REDACTED
+                if redact is redact_secrets
+                and isinstance(k, str)
+                and isinstance(v, str)
+                and v
+                and _SECRET_KEY.search(k)
+                else redact_payload(v, redact)
+            )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
