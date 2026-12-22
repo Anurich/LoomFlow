@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import platform
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -33,7 +34,7 @@ def _process_table() -> list[tuple[int, int, int]]:
     """``(pid, parent pid, process group)`` of every visible process;
     empty when that can't be read (as inside a sandbox)."""
     table: list[tuple[int, int, int]] = []
-    if sys.platform.startswith("linux"):
+    if platform.system() == "Linux":  # not sys.platform: mypy narrows on it
         # Not ``ps``: slim container images don't have it.
         with contextlib.suppress(OSError):
             for entry in os.scandir("/proc"):
