@@ -35,8 +35,8 @@ once real people use it: memory for each user, answers in the shape
 you ask for, retries when the model's API fails, spending limits, and
 a record of everything that happened.
 
-It works with Claude, GPT, DeepSeek, Mistral and about 100 other
-models. Switching models means changing one string.
+It works with Claude, GPT, Gemini, DeepSeek, Mistral and about 100 other
+providers. Switching models means changing one string.
 
 ## Install
 

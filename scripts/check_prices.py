@@ -3,10 +3,9 @@
     python scripts/check_prices.py
 
 Reads the public pricing pages of Anthropic, OpenAI, DeepSeek, Google
-Gemini and Mistral, prices the same models with ``estimate_cost`` and
+Gemini, Mistral and Cohere, prices the same models with ``estimate_cost`` and
 lists every difference, including models the table doesn't know. Exits 1
-if anything differs or a page can't be read. Needs no API key. Cohere
-has no single price page, so its prices are checked by hand.
+if anything differs or a page can't be read. Needs no API key.
 """
 
 from __future__ import annotations
@@ -171,6 +170,25 @@ def mistral() -> Iterator[Row]:
             )
 
 
+def cohere() -> Iterator[Row]:
+    page = fetch("https://cohere.com/pricing").replace('\\"', '"')
+    # The cards name a model, not its API id.
+    for name, model in (("Command R", "command-r-08-2024"), ("Command R7B", "command-r7b-12-2024")):
+        card = page[page.index(f'"modelName":"{name}"') :]
+        price = re.search(r'"inputPrice":([\d.]+).{0,80}?"outputPrice":([\d.]+)', card)
+        if price is not None:
+            yield model, 1_000, rates(input=f"${price[1]}", output=f"${price[2]}")
+    for name, month, cost_in, cost_out in re.findall(
+        r"Command (R\+?) (\d\d-\d{4}) pricing is \$([\d.]+)/1M tokens for input"
+        r" and \$([\d.]+)/1M tokens for output",
+        page,
+    ):
+        model = f"command-{name.lower().replace('+', '-plus')}"
+        if month == "08-2024":
+            model += "-08-2024"
+        yield model, 1_000, rates(input=f"${cost_in}", output=f"${cost_out}")
+
+
 def ours(model: str, prompt: int, kind: str) -> float:
     """loomflow's USD per 1M tokens of ``kind`` at this prompt size."""
     if kind == "output":
@@ -189,6 +207,7 @@ SOURCES: dict[str, tuple[Callable[[], Iterator[Row]], int]] = {
     "DeepSeek": (deepseek, 2),
     "Gemini": (gemini, 6),
     "Mistral": (mistral, 6),
+    "Cohere": (cohere, 5),
 }
 
 

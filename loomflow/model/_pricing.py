@@ -59,6 +59,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gpt-6.1-sol":      (2.00,   10.00, 0.10),
     "gpt-6-sol":        (2.00,   10.00, 0.20),
     "gpt-6-luna":       (0.10,    0.50, 0.01),
+    "gpt-5.6":          (5.00,   30.00, 0.50),  # alias of gpt-5.6-sol
     "gpt-5.6-sol":      (5.00,   30.00, 0.50),
     "gpt-5.6-terra":    (2.00,   12.00, 0.20),
     "gpt-5.6-luna":     (0.20,    1.20, 0.02),
@@ -68,6 +69,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gpt-5.4-mini":     (0.75,    4.50, 0.075),
     "gpt-5.4-nano":     (0.20,    1.25, 0.02),
     "gpt-5.4-pro":      (30.00, 180.00, 30.00),
+    "gpt-5.3":          (1.75,   14.00, 0.175),
     "gpt-5.3-codex":    (1.75,   14.00, 0.175),
     "gpt-5.2":          (1.75,   14.00, 0.175),
     "gpt-5.2-pro":      (21.00, 168.00, 21.00),
@@ -117,6 +119,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "claude-mythos-5":   (10.00, 50.00),
     "claude-fable":      (10.00, 50.00),
     "claude-mythos":     (10.00, 50.00),
+    "claude-mythos-preview": (25.00, 125.00),
     "claude-opus-5-6":  (4.00,  20.00, 0.20),
     "claude-opus-5-5":  (4.00,  20.00, 0.20),
     "claude-opus-5":    (5.00,  25.00),
@@ -163,8 +166,9 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     # ----- Gemini ---------------------------------------------------------
     # Text, image and video input; a few models charge more for audio.
     # 3.8 / 3.6 Flash are at their price from 1 January 2027 (half until
-    # then), an upper bound. Google serves and bills the retired 2.5 Pro,
-    # 3.7 Flash, 3.5 Flash and 2.5 Flash as their replacements.
+    # then), an upper bound. The Gemini API serves and bills the retired
+    # 2.5 Pro, 3.7 Flash, 3.5 Flash and 2.5 Flash as their replacements;
+    # where Vertex AI still charges the old price, the higher one is here.
     "gemini-4-carbon":   (4.00,  20.00, 0.20),
     "gemini-4-neon":     (3.00,  15.00, 0.15),
     "gemini-4-hydrogen": (1.50,   7.50, 0.075),
@@ -172,12 +176,12 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "gemini-3.8-flash":  (1.50,   7.50, 0.15),
     "gemini-3.7-flash":  (1.50,   7.50, 0.15),
     "gemini-3.6-flash":  (1.50,   7.50, 0.15),
-    "gemini-3.5-flash":  (1.50,   7.50, 0.15),
+    "gemini-3.5-flash":  (1.50,   9.00, 0.15),
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
     "gemini-3.1-flash-lite": (0.25, 1.50, 0.025),
     "gemini-3.1-pro-preview": (2.00, 12.00, 0.20),
     "gemini-3-flash-preview": (0.50, 3.00, 0.05),
-    "gemini-2.5-pro":    (1.50,   7.50, 0.15),
+    "gemini-2.5-pro":    (1.50,  10.00, 0.15),
     "gemini-2.5-flash":  (0.30,   2.50, 0.03),
     "gemini-2.5-flash-lite": (0.10, 0.40, 0.01),
     "gemini-2.0-flash":  (0.10,   0.40),
@@ -204,6 +208,7 @@ PRICING_PER_MTOKEN: dict[str, tuple[float, float] | tuple[float, float, float]] 
     "command-r-plus":    (3.00,  15.00),
     "command-r-08-2024": (0.15,   0.60),
     "command-r":         (0.50,   1.50),
+    "command-r7b":       (0.0375, 0.15),
 }
 
 # Long-context tiers: ``model prefix -> (prompt token threshold,
@@ -220,6 +225,7 @@ LONG_CONTEXT_PER_MTOKEN: dict[str, tuple[int, tuple[float, float, float]]] = {
     "gpt-6.1-sol":      (272_000, (4.00, 15.00, 0.20)),
     "gpt-6-sol":        (272_000, (4.00, 15.00, 0.40)),
     "gpt-6-luna":       (272_000, (0.20, 0.75, 0.02)),
+    "gpt-5.6":          (272_000, (10.00, 45.00, 1.00)),
     "gpt-5.6-sol":      (272_000, (10.00, 45.00, 1.00)),
     "gpt-5.6-terra":    (272_000, (4.00, 18.00, 0.40)),
     "gpt-5.6-luna":     (272_000, (0.40, 1.80, 0.04)),
@@ -231,10 +237,11 @@ LONG_CONTEXT_PER_MTOKEN: dict[str, tuple[int, tuple[float, float, float]]] = {
     "gpt-6-cyber":      (272_000, (40.00, 150.00, 4.00)),
     "gpt-6-rosalind":   (272_000, (20.00, 75.00, 2.00)),
     "gemini-3.1-pro-preview": (200_000, (4.00, 18.00, 0.40)),
+    "gemini-2.5-pro":   (200_000, (2.50, 15.00, 0.25)),
 }
 
 # Models of a long-context family that have no tier themselves.
-_NO_LONG_CONTEXT = ("gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5-cyber")
+_NO_LONG_CONTEXT = ("gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5-cyber", "gpt-5.6-cyber")
 
 
 # Track models we've already warned about so the log isn't flooded.

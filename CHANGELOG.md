@@ -28,6 +28,14 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
   ($4 in, $20 out; it is $5 and $30). `gpt-6.3-astra`, `gpt-6.2-astra`,
   `gpt-6.2-sol` and `gpt-6.1-terra` had no price and counted as free, so
   a budget couldn't stop them.
+- **`model="mistral-large"` works.** LiteLLM rejects Mistral names
+  without a provider ("LLM Provider NOT provided"), and `command-r` and
+  `command-r-plus` too, so every `mistral-...` name in the docs failed.
+  LoomFlow now adds the provider, and sends `mistral-large`, `-medium`
+  and `-small` as Mistral's `-latest` names.
+- **Context sizes for Gemini 3 and 4, Mistral and Cohere.**
+  `context_window_for` said 8,192 tokens for them, and
+  `auto_compact_at_tokens="auto"` stayed off.
 - **Costs when a model runs through a cloud.** Claude and GPT through
   Amazon Bedrock, Claude and Gemini through Google Vertex AI, GPT
   through Azure, and `gemini/...` or `mistral/...` names counted as $0,
@@ -43,12 +51,13 @@ counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 - **Cache writes for Claude behind a gateway** (Bedrock, Vertex AI,
   OpenRouter) cost 1.25x the input price, not 1x.
 - **OpenAI's limited-access models** (`gpt-6.2-cyber`, `gpt-6-cyber`,
-  `gpt-6-rosalind` and similar) have a price.
+  `gpt-6-rosalind` and similar) have a price, and `gpt-5.6` and
+  `claude-mythos-preview` no longer cost too little.
 
 ### Added
 
 - `scripts/check_prices.py` compares LoomFlow's prices with the official
-  pages of Anthropic, OpenAI, DeepSeek, Google and Mistral.
+  pages of Anthropic, OpenAI, DeepSeek, Google, Mistral and Cohere.
 
 ### Changed
 

@@ -169,6 +169,10 @@ def test_table_covers_currently_used_models() -> None:
         ("mistral/mistral-large-latest", (0.70, 2.10)),
         ("command-a-03-2025", (2.50, 10.0)),
         ("command-r-plus-08-2024", (2.50, 10.0)),
+        ("command-r7b-12-2024", (0.0375, 0.15)),
+        ("vertex_ai/gemini-2.5-pro", (1.50, 10.0)),
+        ("gpt-5.6", (5.0, 30.0)),
+        ("claude-mythos-preview", (25.0, 125.0)),
         # Bedrock: vendor price on global endpoints, +10% regional, +20% GovCloud.
         ("bedrock/global.anthropic.claude-opus-5-6", (4.0, 20.0)),
         ("bedrock/us.anthropic.claude-opus-5-6", (4.4, 22.0)),
@@ -219,6 +223,7 @@ def test_long_prompts_and_cache_hits_behind_a_cloud() -> None:
 
 def test_limited_access_models_do_not_take_the_base_models_price() -> None:
     assert estimate_cost("gpt-5.5-cyber-preview", 300_000, 0) == pytest.approx(0.3 * 12.50)
+    assert estimate_cost("gpt-5.6-cyber", 300_000, 0) == pytest.approx(0.3 * 12.50)
     assert estimate_cost("gpt-6.2-cyber", 1_000, 0) == pytest.approx(0.04)
 
 
