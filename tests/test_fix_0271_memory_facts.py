@@ -200,6 +200,7 @@ async def test_chroma_namespaces_do_not_share_facts(tmp_path: Path) -> None:
 async def test_chroma_default_namespace_keeps_its_existing_facts(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    pytest.importorskip("chromadb")
     # What an earlier version left behind.
     await ChromaFactStore.local(str(tmp_path)).append(_fact("owns", "a boat"))
     assert len(await _chroma(tmp_path).recall_facts("boat", user_id="u")) == 1
