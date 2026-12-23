@@ -16,13 +16,15 @@
   <a href="https://pypi.org/project/loomflow/"><img src="https://img.shields.io/pypi/v/loomflow.svg" alt="PyPI version"></a>
   <a href="https://pypi.org/project/loomflow/"><img src="https://img.shields.io/pypi/pyversions/loomflow.svg" alt="Python versions"></a>
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <a href="https://discord.gg/62bZrjpnFY"><img src="https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
   <a href="https://loomflow.app/docs">Docs</a> ·
   <a href="https://github.com/Anurich/LoomFlow/tree/main/examples">Examples</a> ·
   <a href="https://github.com/Anurich/LoomFlow/blob/main/CHANGELOG.md">Changelog</a> ·
-  <a href="https://github.com/Anurich/LoomFlow/discussions">Discussions</a>
+  <a href="https://github.com/Anurich/LoomFlow/discussions">Discussions</a> ·
+  <a href="https://discord.gg/62bZrjpnFY">Discord</a>
 </p>
 
 ---
@@ -286,7 +288,8 @@ change.
 Bug reports, questions and pull requests are welcome. See
 [CONTRIBUTING.md](https://github.com/Anurich/LoomFlow/blob/main/CONTRIBUTING.md)
 to set up the project and run the checks, or ask in
-[Discussions](https://github.com/Anurich/LoomFlow/discussions).
+[Discussions](https://github.com/Anurich/LoomFlow/discussions) or on
+[Discord](https://discord.gg/62bZrjpnFY).
 To report a security problem privately, see
 [SECURITY.md](https://github.com/Anurich/LoomFlow/blob/main/SECURITY.md).
 
