@@ -16,14 +16,13 @@
   <a href="https://pypi.org/project/loomflow/"><img src="https://img.shields.io/pypi/v/loomflow.svg" alt="PyPI version"></a>
   <a href="https://pypi.org/project/loomflow/"><img src="https://img.shields.io/pypi/pyversions/loomflow.svg" alt="Python versions"></a>
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
-  <a href="https://discord.gg/X6njWztQ"><img src="https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
   <a href="https://loomflow.app/docs">Docs</a> ·
   <a href="https://github.com/Anurich/LoomFlow/tree/main/examples">Examples</a> ·
   <a href="https://github.com/Anurich/LoomFlow/blob/main/CHANGELOG.md">Changelog</a> ·
-  <a href="https://discord.gg/X6njWztQ">Discord</a>
+  <a href="https://github.com/Anurich/LoomFlow/discussions">Discussions</a>
 </p>
 
 ---
@@ -37,6 +36,13 @@ a record of everything that happened.
 
 It works with Claude, GPT, Gemini, DeepSeek, Mistral and about 100 other
 providers. Switching models means changing one string.
+
+<p align="center">
+  <a href="https://loomflow.app/docs/studio">
+    <img alt="Loomflow Studio showing one run: each model call and tool call on a timeline, with the details of the selected step." src="https://raw.githubusercontent.com/Anurich/LoomFlow/main/.github/assets/studio-trace.png" width="820">
+  </a>
+</p>
+<p align="center"><em>Loomflow Studio: open any run and see every step. It runs on your own computer, with no account.</em></p>
 
 ## Install
 
@@ -260,6 +266,8 @@ loom studio        # opens http://127.0.0.1:7600
 
 - [Documentation](https://loomflow.app/docs): guides for every part
   of the library
+- [LangGraph vs Pydantic AI vs LoomFlow](https://medium.com/@nautiyalanupam98/langgraph-vs-pydantic-ai-vs-loomflow-the-same-ai-agent-in-all-three-3f606acbb390):
+  the same agent built in all three, 20 runs each
 - [Examples](https://github.com/Anurich/LoomFlow/tree/main/examples):
   35 scripts you can run, from a basic agent to RAG and teams
 - [API reference](https://loomflow.app/docs/api-reference)
@@ -277,8 +285,8 @@ change.
 
 Bug reports, questions and pull requests are welcome. See
 [CONTRIBUTING.md](https://github.com/Anurich/LoomFlow/blob/main/CONTRIBUTING.md)
-to set up the project and run the checks, or come and talk on
-[Discord](https://discord.gg/X6njWztQ).
+to set up the project and run the checks, or ask in
+[Discussions](https://github.com/Anurich/LoomFlow/discussions).
 To report a security problem privately, see
 [SECURITY.md](https://github.com/Anurich/LoomFlow/blob/main/SECURITY.md).
 
