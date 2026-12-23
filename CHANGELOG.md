@@ -7,6 +7,23 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [0.28.3] — 2026-12-23
+
+No changes to the code. This release updates the project's PyPI page.
+
+### Fixed
+
+- **The Discord link works again.** The old invite no longer
+  worked; the new one doesn't expire.
+- **The licence file has the official Apache 2.0 text.** Its wording had
+  small differences, so GitHub didn't recognise it. The licence itself
+  is the same.
+
+### Added
+
+- A picture of LoomFlow Studio in the README, and search keywords on
+  PyPI.
+
 ## [0.28.2] — 2026-12-22
 
 ### Fixed
