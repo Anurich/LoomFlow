@@ -5,6 +5,12 @@
 blank_issues_enabled: false
 
 contact_links:
+  - name: 🟣 Discord — quick questions and chat
+    url: https://discord.gg/62bZrjpnFY
+    about: |
+      For short questions. For bugs and features, please still open
+      a GitHub issue.
+
   - name: 💬 GitHub Discussions — long-form Q&A
     url: https://github.com/Anurich/LoomFlow/discussions
     about: |

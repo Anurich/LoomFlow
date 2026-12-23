@@ -259,6 +259,7 @@ the email in `CODE_OF_CONDUCT.md`.
 
 ## Asking for help
 
+- **For a quick chat**, join the Discord server: <https://discord.gg/62bZrjpnFY>
 - **For questions and design ideas**, open a GitHub Discussion:
   <https://github.com/Anurich/LoomFlow/discussions>
 - **For bugs**: open an issue with the bug-report template.
