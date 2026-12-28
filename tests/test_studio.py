@@ -605,7 +605,7 @@ async def test_the_web_app_pages(tmp_path: Path) -> None:
         assert status == 200, path
     exps = [dict(r) for r in _db(db).execute("SELECT id, name FROM experiments ORDER BY started_at")]
     status, _, body = await _get(app, f"/experiments/compare?a={exps[0]['id']}&b={exps[1]['id']}&show=regressed")
-    assert status == 200 and "1 improved, 1 regressed" in body
+    assert status == 200 and "two did better on 1 case and worse on 1." in body
     status, _, body = await _get(app, f"/experiments/{exps[1]['id']}")
     assert status == 200 and "two" in body
 
@@ -973,7 +973,7 @@ async def test_running_an_eval_from_the_page(tmp_path: Path) -> None:
     _, _, body = await _get(app, f"/datasets/{dataset_id}")
     assert f'/evals/new?dataset={dataset_id}' in body and "Run eval" in body
     status, _, body = await _get(app, f"/evals/new?dataset={dataset_id}")
-    assert status == 200 and '<option value="billing">billing' in body and "refunds, 2 cases (p)" in body
+    assert status == 200 and '<option value="billing"' in body and "refunds, 2 cases (p)" in body
     form = {"token": _token(body), "agent": "billing", "dataset": dataset_id, "metrics": ["contains"],
             "concurrency": "1", "max_cost_usd": "", "name": "first try"}
     status, headers, _ = await _get(app, "/evals", "POST", form=form)
@@ -992,7 +992,7 @@ async def test_running_an_eval_from_the_page(tmp_path: Path) -> None:
     _, _, body = await _get(app, f"/experiments/{second}")
     assert f"/experiments/compare?a={exp_id}&amp;b={second}" in body and "Compare with first try" in body
     status, _, body = await _get(app, f"/experiments/compare?a={exp_id}&b={second}")
-    assert status == 200 and "1 improved, 0 regressed" in body
+    assert status == 200 and "second try did better on 1 case and worse on none. 1 scored the same." in body
 
 
 async def test_a_running_eval_shows_progress_and_can_be_cancelled(tmp_path: Path) -> None:
@@ -1062,13 +1062,15 @@ async def test_an_unfinished_experiment_page_refreshes_until_the_file_says_it_en
         conn.execute("UPDATE experiments SET ended_at = NULL WHERE id = ?", (exp_id,))
     _, _, body = await _get(app, f"/experiments/{exp_id}")
     assert 'http-equiv="refresh" content="1"' in body and "refreshes itself" in body
-    # One started elsewhere refreshes for an hour, then asks for a reload.
+    # One started elsewhere refreshes too, until its process has been
+    # quiet for so long that it must have ended.
     other = create_app(db)
     assert 'content="5"' in (await _get(other, f"/experiments/{exp_id}"))[2]
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE experiments SET started_at = ? WHERE id = ?", (exp["started_at"] - 7200, exp_id))
+        conn.execute("UPDATE traces SET started_at = started_at - 7200, ended_at = ended_at - 7200")
     _, _, body = await _get(other, f"/experiments/{exp_id}")
-    assert 'http-equiv="refresh"' not in body and "Reload the page" in body
+    assert 'http-equiv="refresh"' not in body and "Stopped: The process running it ended" in body
 
 
 async def test_eval_forms_are_checked(tmp_path: Path) -> None:

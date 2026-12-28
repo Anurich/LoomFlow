@@ -7,6 +7,7 @@ Stdlib ``argparse`` only; no click/typer dependency. Wired up via
     loom serve my_service:agent --port 8000
     LOOM_SERVE_TOKEN=... loom serve my_service:agent --host 0.0.0.0
     loom eval cases.jsonl --agent my_service:agent --threshold exact_match=0.9
+    loom eval cases.jsonl --agent my_service:agent --repeats 5
     loom studio                      # browse recorded runs at http://127.0.0.1:7600
     loom version
 
@@ -19,6 +20,7 @@ extra::
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -238,7 +240,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     metric = ExactMatch() if args.metric == "exact" else Contains()
     harness = EvalHarness(agent, metrics=[metric])
     try:
-        report = anyio.run(harness.run, dataset)
+        report = anyio.run(functools.partial(harness.run, dataset, repeats=args.repeats))
     except Exception as exc:  # noqa: BLE001 — CLI boundary: message, not traceback
         return _fail(f"{type(exc).__name__}: {exc}")
     if args.studio is not None:
@@ -246,7 +248,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
         studio.flush()
 
-    print(json.dumps({"passed": report.passed, "metrics": report.summary()}, indent=2))
+    printed: dict[str, Any] = {"passed": report.passed, "metrics": report.summary()}
+    if args.repeats > 1:
+        # Each case's score in every run, so an unsteady case shows.
+        printed["repeats"] = args.repeats
+        printed["cases"] = {r.case_id: r.trial_scores(metric.name) for r in report.results}
+    print(json.dumps(printed, indent=2))
     if not report.results:
         return _fail(f"{args.dataset} has no cases")
     if not report.summary() and report.passed:
@@ -265,6 +272,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Parser + entry point
 # ---------------------------------------------------------------------------
+
+
+def _positive_int(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"expected a whole number, 1 or more, got {text!r}")
+    return int(text)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -331,6 +344,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME=MIN",
         help="CI gate, e.g. exact_match=0.9 (repeatable); exit 1 when unmet",
+    )
+    p_eval.add_argument(
+        "--repeats",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="run each case N times and score it by the mean, to see how steady the answers are (default: 1)",
     )
     p_eval.add_argument(
         "--studio",

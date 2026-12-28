@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
@@ -68,6 +69,124 @@ def targets(agents: Iterable[Any] | Mapping[str, Any]) -> dict[str, Target]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# What an agent can do
+# ---------------------------------------------------------------------------
+
+LIST_TOOLS_TIMEOUT = 8.0
+
+ToolCheck = Literal["runs", "asks", "refused", "policy"]
+
+
+@dataclass(frozen=True)
+class ToolUse:
+    """A tool an eval may call, and what the agent's permissions make
+    of a call: it ``runs``, ``asks`` the approval handler, is
+    ``refused``, or a ``policy`` of the user's own decides."""
+
+    name: str
+    destructive: bool
+    check: ToolCheck
+
+
+@dataclass(frozen=True)
+class AgentTools:
+    """One agent's tools. ``problem`` says why the list may be
+    incomplete (an MCP server that can't be reached, say)."""
+
+    agent: str
+    tools: tuple[ToolUse, ...] = ()
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class Abilities:
+    """The tools of an agent and of every agent under it."""
+
+    agents: tuple[AgentTools, ...]
+
+    @property
+    def tools(self) -> list[ToolUse]:
+        return [t for a in self.agents for t in a.tools]
+
+    @property
+    def dangerous(self) -> list[ToolUse]:
+        """The destructive tools that an eval could really call."""
+        return [t for t in self.tools if t.destructive and t.check != "refused"]
+
+    @property
+    def problems(self) -> list[AgentTools]:
+        return [a for a in self.agents if a.problem]
+
+    @property
+    def needs_ok(self) -> bool:
+        return bool(self.dangerous or self.problems)
+
+
+async def abilities(agent: Any) -> Abilities:
+    """What an eval of ``agent`` may call, its sub-agents included."""
+    found: list[AgentTools] = []
+    seen: set[int] = set()
+    queue = [agent]
+    while queue:
+        current = queue.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        found.append(await _tools_of(current))
+        declared = getattr(getattr(current, "_architecture", None), "declared_workers", None)
+        if callable(declared):
+            queue.extend(declared().values())
+    return Abilities(tuple(found))
+
+
+async def _tools_of(agent: Any) -> AgentTools:
+    _, name = agent_identity(agent)
+    host = getattr(agent, "_tool_host", None)
+    if host is None:
+        return AgentTools(name)
+    problem: str | None = None
+    defs: list[Any] = []
+    try:
+        with anyio.fail_after(LIST_TOOLS_TIMEOUT):
+            defs = await host.list_tools()
+    except TimeoutError:
+        problem = f"listing them took longer than {LIST_TOOLS_TIMEOUT:g} seconds"
+    except Exception as exc:  # noqa: BLE001 — shown on the page
+        problem = f"{type(exc).__name__}: {exc}"
+    # An MCP registry leaves out the servers it can't reach.
+    inner = host
+    while problem is None and inner is not None:
+        if down := getattr(inner, "unavailable", None):
+            problem = f"can't reach {', '.join(sorted(down))}"
+        inner = getattr(inner, "_base", None)
+    tools = [
+        ToolUse(d.name, bool(getattr(d, "destructive", False)), await _check(agent, d))
+        for d in sorted(defs, key=lambda d: (not getattr(d, "destructive", False), d.name))
+    ]
+    return AgentTools(name, tuple(tools), problem)
+
+
+async def _check(agent: Any, tool: Any) -> ToolCheck:
+    from ..core.types import ToolCall
+    from ..eval import EVAL_USER_ID
+    from ..security.permissions import AllowAll, PerUserPermissions, StandardPermissions
+
+    policy = getattr(agent, "_permissions", None)
+    # Loomflow's own policies only look at the call; another's might do more.
+    if type(policy) is PerUserPermissions:
+        policy = policy._policies.get(EVAL_USER_ID, policy._default)
+    if policy is None or type(policy) not in (AllowAll, StandardPermissions):
+        return "policy"
+    destructive = bool(getattr(tool, "destructive", False))
+    decision = await policy.check(ToolCall(tool=tool.name, destructive=destructive), context={}, user_id=EVAL_USER_ID)
+    if decision.allow:
+        return "runs"
+    if decision.ask and getattr(agent, "_approval_handler", None) is not None:
+        return "asks"
+    return "refused"
+
+
 def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
     """The metrics the form picked. Raises ``ValueError`` with a message
     for the page when a choice can't be used."""
@@ -94,6 +213,34 @@ def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
     return metrics
 
 
+def read_cases(text: str) -> list[Any]:
+    """The cases in pasted JSONL. Raises ``ValueError`` naming the first
+    line that isn't one, in words for the page."""
+    from pydantic import ValidationError
+
+    from ..eval.dataset import Case
+
+    cases = []
+    for number, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Line {number} isn't valid JSON: {exc.msg}, at character {exc.pos + 1}.") from None
+        if not isinstance(data, dict) or not isinstance(data.get("input"), str) or not data["input"].strip():
+            raise ValueError(f'Line {number} has no "input" text. A case looks like {{"input": "...", "expected": "..."}}.')
+        try:
+            cases.append(Case.model_validate(data))
+        except ValidationError as exc:
+            problem = exc.errors()[0]
+            where = ".".join(str(p) for p in problem["loc"])
+            raise ValueError(f'Line {number}: "{where}" is wrong: {problem["msg"]}.') from None
+    if not cases:
+        raise ValueError("There are no cases in that text.")
+    return cases
+
+
 @dataclass
 class Run:
     """An eval the web app started."""
@@ -103,6 +250,7 @@ class Run:
     target: Target
     dataset: str
     total: int
+    repeats: int = 1
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Why it was cancelled, for its page.
     stop_reason: str = "Cancelled"
@@ -136,10 +284,12 @@ class Runner:
         name: str,
         concurrency: int,
         max_cost_usd: float | None,
+        repeats: int = 1,
     ) -> Run:
         """Start an eval on the running event loop; returns at once."""
         run = Run(
             id="exp_" + uuid.uuid4().hex[:20], name=name, target=target, dataset=dataset, total=total, project=project,
+            repeats=repeats,
         )
         self.runs[run.id] = run
         run.task = asyncio.get_running_loop().create_task(
@@ -162,7 +312,7 @@ class Runner:
             # page still needs a row to say so.
             recorder.submit(("experiment_start", {
                 "id": run.id, "project": run.project, "name": run.name, "dataset": run.dataset, "agent": None,
-                "started_at": time.time(), "metadata": {"cases": run.total},
+                "started_at": time.time(), "metadata": {"cases": run.total, "repeats": run.repeats},
             }))
         recorder.submit(("experiment_finish", run.id, time.time(), {"stopped": reason}))
 
@@ -193,7 +343,7 @@ class Runner:
         try:
             cases = load_dataset(run.dataset, project=project, path=self.db_path)
             harness = EvalHarness(run.target.agent, metrics, concurrency=concurrency)
-            await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd)
+            await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
         except asyncio.CancelledError:
             stopped(run.stop_reason)
             raise
@@ -210,6 +360,12 @@ class Runner:
             return False
         run.task.cancel()
         return True
+
+    def forget(self, run_id: str) -> None:
+        """Its experiment was deleted."""
+        run = self.runs.get(run_id)
+        if run is not None and not run.running:
+            del self.runs[run_id]
 
     async def aclose(self) -> None:
         """Cancel the running eval (the server is stopping)."""
