@@ -600,6 +600,7 @@ async def experiment_start(
     metrics: Sequence[str],
     *,
     name: str | None = None,
+    repeats: int = 1,
 ) -> ExperimentHandle | None:
     if _state.trace_var.get() is not None:
         return None  # an eval inside a recorded run: just record the runs
@@ -607,14 +608,15 @@ async def experiment_start(
         recorder = _state.active_recorder()
         if recorder is None:
             return None
-        return await _experiment(recorder, agent, dataset, cases, metrics, name)
+        return await _experiment(recorder, agent, dataset, cases, metrics, name, repeats)
     except Exception as exc:  # noqa: BLE001
         _state.warn_once(f"Studio can't record this eval: {type(exc).__name__}")
         return None
 
 
 async def _experiment(
-    recorder: Any, agent: Any, dataset: Any, cases: Sequence[Any], metrics: Sequence[str], name: str | None
+    recorder: Any, agent: Any, dataset: Any, cases: Sequence[Any], metrics: Sequence[str],
+    name: str | None, repeats: int,
 ) -> ExperimentHandle:
     from ._catalog import describe_agent
     from ._trace import new_id
@@ -636,15 +638,17 @@ async def _experiment(
             "dataset": dataset_name(dataset, cases),
             "agent": agent_record,
             "started_at": time.time(),
-            "metadata": {"metrics": list(metrics), "cases": len(cases)},
+            "metadata": {"metrics": list(metrics), "cases": len(cases),
+                         **({"repeats": repeats} if repeats > 1 else {})},
         },
     ))
     return ExperimentHandle(recorder=recorder, id=exp_id, project=project, metrics=list(metrics))
 
 
 @contextlib.contextmanager
-def experiment_case(handle: ExperimentHandle | None, key: str) -> Iterator[None]:
-    """Runs inside are recorded as this experiment's case ``key``."""
+def experiment_case(handle: ExperimentHandle | None, key: str, *, trial: int | None = None) -> Iterator[None]:
+    """Runs inside are recorded as this experiment's case ``key``;
+    ``trial`` counts them (from 0) when each case runs several times."""
     if handle is None:
         yield
         return
@@ -653,7 +657,8 @@ def experiment_case(handle: ExperimentHandle | None, key: str) -> Iterator[None]
         enabled=True,
         project=handle.project,
         tags=outer.tags if outer else (),
-        metadata=dict(outer.metadata) if outer else {},
+        # The trial is how the store finds the trace of a run that raised.
+        metadata={**(outer.metadata if outer else {}), **({"eval.trial": trial} if trial is not None else {})},
         experiment_id=handle.id,
         case_key=key,
         settings=outer.settings if outer else None,
@@ -675,7 +680,10 @@ def experiment_record_case(
     output: str | None,
     scores: Mapping[str, float],
     error: str | None,
+    trial: int | None = None,
 ) -> None:
+    """Record a case's result; with ``trial``, one of its runs, which
+    the store adds to the ones already recorded."""
     if handle is None:
         return
     recorder = handle.recorder
@@ -691,6 +699,7 @@ def experiment_record_case(
             "run_id": run_id,
             "scores": {k: v for k, v in scores.items() if _finite(v)},
             "error": recorder.content.error_text(error),
+            "trial": trial,
         },
     ))
     for metric, value in scores.items():
@@ -699,6 +708,10 @@ def experiment_record_case(
 
 def experiment_finish(handle: ExperimentHandle | None, summary: Any) -> None:
     if handle is not None:
+        stopped = summary.get("stopped") if isinstance(summary, Mapping) else None
+        if stopped and stopped.startswith("Failed: "):
+            error = handle.recorder.content.error_text(stopped.removeprefix("Failed: "))
+            summary = {**summary, "stopped": f"Failed: {error}"}
         handle.recorder.submit(("experiment_finish", handle.id, time.time(), summary))
 
 

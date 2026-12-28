@@ -182,11 +182,20 @@ class Recorder:
             trace_id=new_id(),
             project=project,
             tags=[content.label(t) or "" for t in scope.tags] if scope is not None else [],
-            metadata=content.labels(scope.metadata) if scope is not None and scope.metadata else {},
+            metadata=self._metadata(scope.metadata, content) if scope is not None else {},
             content=content,
             experiment_id=scope.experiment_id if scope is not None else None,
             case_key=scope.case_key if scope is not None else None,
         )
+
+    @staticmethod
+    def _metadata(given: dict[str, Any], content: Content) -> dict[str, Any]:
+        kept: dict[str, Any] = content.labels(given) if given else {}
+        if "eval.trial" in given:  # ours: the store looks runs up by it
+            if content.redact is not None:
+                kept = content.labels({k: v for k, v in given.items() if k != "eval.trial"})
+            kept["eval.trial"] = given["eval.trial"]
+        return kept
 
     def start(self, state: TraceState) -> None:
         """The trace knows whose run it is: write it as it goes."""

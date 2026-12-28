@@ -366,6 +366,42 @@ async def test_heartbeat_during_one_long_model_call(tmp_path: Path, monkeypatch:
         gate.set()
 
 
+async def test_an_eval_shows_life_while_its_judge_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_writer, "HEARTBEAT", 0.1)
+    db = tmp_path / "s.db"
+    studio.enable(db)
+    gate = anyio.Event()
+
+    class SlowJudge(ScriptedModel):
+        async def complete(self, messages: Any, **kwargs: Any) -> Any:
+            await gate.wait()
+            return await super().complete(messages, **kwargs)
+
+    harness = EvalHarness(_agent([_say("x")]), [LLMJudge(SlowJudge([_say("score: 1")]))])
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(harness.run, Dataset([Case(input="q")]))
+        await _until(lambda: [r["status"] for r in _rows(db, "SELECT status FROM traces")] == ["ok"])
+        [ended] = _rows(db, "SELECT ended_at FROM traces")
+
+        def alive() -> bool:
+            [exp] = StudioStore(db, readonly=True).list_experiments(None)
+            return bool(exp["activity"]["heartbeat_at"] > ended["ended_at"] + 0.3)
+
+        await _until(alive)
+        gate.set()
+
+
+async def test_repeats_find_their_traces_whatever_is_redacted(tmp_path: Path) -> None:
+    db = tmp_path / "s.db"
+    studio.enable(db, redact=lambda text: "x")
+    await EvalHarness(_agent([], model=ScriptedModel([])), []).run(Dataset([Case(input="q")]), repeats=3)
+    assert studio.flush()
+    [case] = _rows(db, "SELECT trials FROM experiment_cases")
+    assert len({t["trace_id"] for t in json.loads(case["trials"])} - {None}) == 3
+
+
 def test_a_process_that_exits_marks_its_runs_as_stopped(tmp_path: Path) -> None:
     db = tmp_path / "s.db"
     code = f"""
@@ -575,8 +611,11 @@ async def test_a_judges_call_is_a_step_of_the_run_it_judged(tmp_path: Path) -> N
     db = tmp_path / "s.db"
     studio.enable(db)
     judge = LLMJudge(ScriptedModel([_say("score: 1")]))
-    await EvalHarness(_agent([_say("x")]), [judge]).run(Dataset([Case(input="q")]))
+    report = await EvalHarness(_agent([_say("x")]), [judge]).run(Dataset([Case(input="q")]))
+    assert report.cost_usd == pytest.approx(0.002)  # the run and its judge
     [trace] = _traces(db)
+    [exp] = _rows(db, "SELECT summary FROM experiments")
+    assert json.loads(exp["summary"])["cost_usd"] == pytest.approx(0.002)
     [step] = [s for s in _spans(db, "model") if s["name"] == "LLM judge llm_judge"]
     assert step["trace_id"] == trace["trace_id"] and step["content"]["reply"] == "score: 1"
     assert step["attributes"]["after_run"] is True and step["attributes"]["cost_usd"] == 0.001
@@ -755,6 +794,32 @@ async def test_paused_workflow(tmp_path: Path) -> None:
     await flow.resume("yes", session_id="s", checkpointer=checkpointer)
     again = _traces(db)[1]
     assert (again["status"], again["input"]) == ("ok", "in")
+
+
+async def test_a_run_waiting_for_approval_is_paused(tmp_path: Path) -> None:
+    from loomflow import Mode, StandardPermissions
+    from loomflow.runtime import SqliteRuntime
+    from loomflow.workflow import pause_for_approval
+
+    @tool(name="echo", destructive=True)
+    def ask_first(x: str) -> str:
+        """Ask first."""
+        return x
+
+    db = tmp_path / "s.db"
+    studio.enable(db)
+    agent = _agent([_call("echo", x="1")], tools=[ask_first], permissions=StandardPermissions(mode=Mode.DEFAULT),
+                   runtime=SqliteRuntime(tmp_path / "j.db"), approval_handler=pause_for_approval)
+    result = await agent.run("go", session_id="s")
+    assert result.paused
+    [trace] = _traces(db)
+    assert trace["status"] == "paused" and trace["error"] is None and trace["tokens_in"] == 100
+    # The first call comes back from the journal: shown, not paid again.
+    agent = _agent([_say("end")], tools=[ask_first], permissions=StandardPermissions(mode=Mode.DEFAULT),
+                   runtime=SqliteRuntime(tmp_path / "j.db"), approval_handler=pause_for_approval)
+    assert (await agent.resume(session_id="s", answer=True)).output == "end"
+    again = _traces(db)[1]
+    assert again["status"] == "ok" and _totals(again) == (100, 10, 7, 0.001)
 
 
 async def test_a_stream_closed_early_and_a_cancelled_run(tmp_path: Path) -> None:

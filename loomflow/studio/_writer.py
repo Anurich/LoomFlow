@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import _state
+from . import _state, _store
 from ._content import plain
 from ._store import StudioStore, _Connection
 
@@ -96,7 +96,8 @@ class Writer:
         self._warned: set[str] = set()
         self._given_up_at: float | None = None
         self._last_prune: float | None = None
-        self._forking = False
+        # The thread that is forking the process, while it holds ``_io``.
+        self._forked_by: int | None = None
         self._reset()
 
     def _reset(self) -> None:
@@ -107,6 +108,10 @@ class Writer:
         self._live: dict[str, TraceState] = {}
         # Traces that ended with steps still going in the background.
         self._late: dict[str, TraceState] = {}
+        # Evals going on: they show signs of life while a judge scores
+        # a run that has ended, too.
+        self._evals: set[str] = set()
+        self._evals_beat = 0.0
         self._unfinished = 0
         self._idle = False
         self._tick_at = 0.0
@@ -120,20 +125,22 @@ class Writer:
         """A child mustn't inherit an open SQLite connection, nor one
         of SQLite's locks held by the writer thread it doesn't get.
         Close ours; the writer opens it again."""
-        self._forking = self._io.acquire(timeout=2.0)
-        if self._forking:
+        if self._io.acquire(timeout=2.0):
+            self._forked_by = threading.get_ident()
             self._disconnect()
 
     def after_fork(self, *, child: bool) -> None:
         """In a child (a gunicorn or multiprocessing worker) what was
         waiting is the parent's to write: start over."""
         if not child:
-            if self._forking:
+            if self._forked_by == threading.get_ident():
+                self._forked_by = None
                 self._io.release()
             return
         if self._conn is not None:
             _leaked.append(self._conn)  # not ours to close
             self._conn = None
+        self._forked_by = None
         self._last_prune = None
         self._reset()
 
@@ -147,6 +154,12 @@ class Writer:
                 full = True
             else:
                 full = False
+                if op[0] == "experiment_start":
+                    if not self._live and not self._evals:
+                        self._tick_at = time.monotonic() + LIVE_FIRST
+                    self._evals.add(op[1]["id"])
+                elif op[0] == "experiment_finish":
+                    self._evals.discard(op[1])
                 self._items.append(op)
                 self._unfinished += 1
                 self._cond.notify_all()
@@ -161,7 +174,7 @@ class Writer:
     def watch(self, state: TraceState) -> None:
         """Write ``state``'s steps as they happen, until :meth:`finish`."""
         with self._cond:
-            if not self._live:
+            if not self._live and not self._evals:
                 self._tick_at = time.monotonic() + LIVE_FIRST
             self._live[state.trace_id] = state
             if self._idle:
@@ -250,7 +263,7 @@ class Writer:
             batch: list[tuple[Any, ...]] = []
             with self._cond:
                 while not (self._items or self._stopping or self._flush_done < self._flush_asked):
-                    wait = self._tick_at - time.monotonic() if self._live else None
+                    wait = self._tick_at - time.monotonic() if self._live or self._evals else None
                     if wait is not None and wait <= 0:
                         break
                     self._idle = wait is None
@@ -265,7 +278,7 @@ class Writer:
                 if batch:
                     self._write(batch)
                 flushing = self._flush_done < asked and not more
-                if self._live and (flushing or time.monotonic() >= self._tick_at):
+                if (self._live or self._evals) and (flushing or time.monotonic() >= self._tick_at):
                     began = time.monotonic()
                     self._write_live(everything=flushing)
                     now = time.monotonic()
@@ -278,7 +291,7 @@ class Writer:
                 if not more:
                     self._flush_done = asked
                 self._cond.notify_all()
-                if stop and not self._items:
+                if stop and not self._items and self._flush_done >= self._flush_asked:
                     with self._io:
                         self._disconnect()
                     self._thread = None
@@ -386,9 +399,24 @@ class Writer:
             state for state in list(self._live.values())
             if everything or now - state.beat >= HEARTBEAT or state.changed()
         ]
-        if due and self._write_all([partial(self._write_trace, state, True) for state in due]):
+        records: list[_Record] = [partial(self._write_trace, state, True) for state in due]
+        evals = list(self._evals) if now - self._evals_beat >= HEARTBEAT else []
+        if evals:
+            records.append(partial(self._beat, evals, now))
+        if records and self._write_all(records):
             for state in due:
                 state.beat = now
+            if evals:
+                self._evals_beat = now
+
+    @staticmethod
+    def _beat(evals: list[str], now: float, conn: _Connection, fix: bool) -> list[tuple[SpanRecord, int]]:
+        conn.executemany(
+            "UPDATE traces SET heartbeat_at = ? WHERE trace_id ="
+            " (SELECT trace_id FROM traces WHERE experiment_id = ? ORDER BY started_at DESC LIMIT 1)",
+            [(now, exp_id) for exp_id in evals],
+        )
+        return []
 
     def _write_all(self, records: list[_Record]) -> bool:
         """Write the records in one transaction. If one can't be stored,
@@ -526,10 +554,26 @@ def _flush_all_at_exit() -> None:
 
 
 _leaked: list[_Connection] = []
+_forking = threading.local()
+
+
+def _before_fork() -> None:
+    _state.before_fork()
+    # The web app's threads open connections too.
+    _forking.held = _store.opening.acquire(timeout=2.0)
+
+
+def _after_fork(child: bool) -> None:
+    if child:
+        _store.opening = threading.Lock()
+    elif getattr(_forking, "held", False):
+        _store.opening.release()
+    _state.after_fork(child=child)
+
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(
-        before=_state.before_fork,
-        after_in_parent=lambda: _state.after_fork(child=False),
-        after_in_child=lambda: _state.after_fork(child=True),
+        before=_before_fork,
+        after_in_parent=lambda: _after_fork(False),
+        after_in_child=lambda: _after_fork(True),
     )

@@ -520,7 +520,9 @@ def _review_bar(
 </section>"""
 
 
-def added_notice(dataset: Mapping[str, Any]) -> str:
+def added_notice(dataset: Mapping[str, Any], *, updated: bool = False) -> str:
+    """``updated``: the run was in the dataset already, so its case changed."""
     count = len(dataset.get("cases") or [])
-    return (f'Added to <a href="/datasets/{e(quote(dataset["id"]))}">{e(dataset["name"])}</a>, '
+    done = "This run was already there; updated its case in" if updated else "Added to"
+    return (f'{done} <a href="/datasets/{e(quote(dataset["id"]))}">{e(dataset["name"])}</a>, '
             f'which has {count} case{"" if count == 1 else "s"}.')

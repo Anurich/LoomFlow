@@ -19,6 +19,11 @@ interrupted (``allow_interrupted=False``, the default), or when a
 metric raised or returned something that is not a score in ``[0, 1]``
 (NaN, infinity, out of range).
 
+Models answer differently from one run to the next, so one run per case
+says little about a case near the edge. ``run(..., repeats=5)`` runs
+each case five times: a :class:`CaseResult` then carries every run as a
+:class:`TrialResult` in ``trials`` and the means of their scores.
+
 Online: :meth:`EvalHarness.online` returns an :class:`OnlineScorer` the
 application calls *after its own runs* — nothing is wrapped or
 monkeypatched. ``maybe_score`` samples via a seeded ``random.Random``
@@ -42,7 +47,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import anyio
 import anyio.abc
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from ..core.ids import new_id
 from ..core.types import Event, RunResult
@@ -51,7 +56,7 @@ from .dataset import Case, Dataset
 from .judge import _metric_usage_var, warn_if_same_model
 from .metrics import Metric
 
-__all__ = ["CaseResult", "EvalHarness", "EvalReport", "OnlineScorer"]
+__all__ = ["CaseResult", "EvalHarness", "EvalReport", "OnlineScorer", "TrialResult"]
 
 EVAL_USER_ID = "__eval__"
 """Prefix of the ``user_id`` every offline eval case runs under. Each
@@ -79,6 +84,24 @@ class _RunnableAgent(Protocol):
     ) -> RunResult: ...
 
 
+class TrialResult(BaseModel):
+    """One run of a case that ran several times (``repeats``): the same
+    fields as :class:`CaseResult`, for that run alone. ``run_id`` is
+    ``None`` when the run raised or timed out."""
+
+    run_id: str | None = None
+    output: str | None = None
+    session_id: str | None = None
+    user_id: str | None = None
+    scores: dict[str, float] = Field(default_factory=dict)
+    error: str | None = None
+    metric_errors: dict[str, str] = Field(default_factory=dict)
+    interrupted: bool = False
+    interruption_reason: str | None = None
+    cost_usd: float = 0.0
+    metric_cost_usd: float = 0.0
+
+
 class CaseResult(BaseModel):
     """Outcome of one case: the agent's output plus per-metric scores.
 
@@ -93,6 +116,13 @@ class CaseResult(BaseModel):
     ``error`` and ``metric_errors`` as failures. ``cost_usd`` is what
     the case cost: the agent's run plus the metrics' own model calls
     (``metric_cost_usd``, e.g. an LLM judge).
+
+    With ``repeats`` above 1, ``trials`` holds each run in order, and
+    the fields sum them up: ``scores`` are the means over the runs that
+    got the score, the costs are totals, ``error`` and
+    ``metric_errors`` are set when *any* run failed that way (they say
+    how many did), and ``output``, ``session_id`` and ``user_id`` are
+    the first run's. ``trials`` is empty when each case ran once.
     """
 
     case_id: str
@@ -107,18 +137,34 @@ class CaseResult(BaseModel):
     interruption_reason: str | None = None
     cost_usd: float = 0.0
     metric_cost_usd: float = 0.0
+    trials: list[TrialResult] = Field(default_factory=list)
+
+    _run_id: str | None = PrivateAttr(default=None)
+
+    def trial_scores(self, metric: str) -> list[float]:
+        """``metric``'s score in each run that got one, in order (one
+        score when the case ran once): their lowest and highest say how
+        steady the case is."""
+        if self.trials:
+            return [t.scores[metric] for t in self.trials if metric in t.scores]
+        return [self.scores[metric]] if metric in self.scores else []
 
 
 class EvalReport(BaseModel):
     """Per-case scores + per-metric aggregates for one eval run.
 
     ``skipped`` lists the ids of the cases that didn't run because the
-    run's ``max_cost_usd`` was reached first."""
+    run's ``max_cost_usd`` was reached first. ``repeats`` is how often
+    each case was to run; ``skipped_runs`` counts the runs the cap
+    stopped, those of skipped cases included. The aggregates count each
+    case once, by the mean of its runs."""
 
     results: list[CaseResult] = Field(default_factory=list)
     started_at: datetime
     finished_at: datetime
     skipped: list[str] = Field(default_factory=list)
+    repeats: int = 1
+    skipped_runs: int = 0
 
     @property
     def cost_usd(self) -> float:
@@ -129,10 +175,15 @@ class EvalReport(BaseModel):
     @property
     def passed(self) -> bool:
         """True when every case ran to completion (no exception,
-        timeout or disallowed interruption) and every metric gave it a
-        valid score. False when no case ran: an empty dataset proves
-        nothing."""
-        return bool(self.results) and not self.skipped and all(r.error is None and not r.metric_errors for r in self.results)
+        timeout or disallowed interruption), as often as it was to run,
+        and every metric gave each run a valid score. False when no
+        case ran: an empty dataset proves nothing."""
+        return (
+            bool(self.results)
+            and not self.skipped
+            and not self.skipped_runs
+            and all(r.error is None and not r.metric_errors for r in self.results)
+        )
 
     def scores_for(self, metric: str) -> list[float]:
         return [r.scores[metric] for r in self.results if metric in r.scores]
@@ -161,19 +212,24 @@ class EvalReport(BaseModel):
         return out
 
     def to_json(self, *, indent: int | None = 2) -> str:
-        """The full report — cases, aggregates, pass flag — as JSON."""
-        return json.dumps(
-            {
-                "passed": self.passed,
-                "started_at": self.started_at.isoformat(),
-                "finished_at": self.finished_at.isoformat(),
-                "metrics": self.summary(),
-                "cost_usd": self.cost_usd,
-                "skipped": self.skipped,
-                "cases": [r.model_dump(mode="json") for r in self.results],
-            },
-            indent=indent,
-        )
+        """The full report — cases, aggregates, pass flag — as JSON.
+        When each case ran more than once it also says how often
+        (``repeats``, ``skipped_runs``) and lists each case's
+        ``trials``."""
+        once = {"trials"} if self.repeats == 1 else set()
+        report: dict[str, Any] = {
+            "passed": self.passed,
+            "started_at": self.started_at.isoformat(),
+            "finished_at": self.finished_at.isoformat(),
+            "metrics": self.summary(),
+            "cost_usd": self.cost_usd,
+            "skipped": self.skipped,
+            "cases": [r.model_dump(mode="json", exclude=once) for r in self.results],
+        }
+        if self.repeats != 1:
+            report["repeats"] = self.repeats
+            report["skipped_runs"] = self.skipped_runs
+        return json.dumps(report, indent=indent)
 
     def assert_thresholds(self, thresholds: Mapping[str, float]) -> None:
         """CI gate: raise :class:`AssertionError` listing every failure.
@@ -184,6 +240,11 @@ class EvalReport(BaseModel):
         on any case — a mean over the cases it managed to score says
         nothing about the rest. Errored, timed-out and interrupted
         cases are failures regardless of thresholds.
+
+        With ``repeats`` the same rules hold: a case counts once, by
+        the mean of its runs, so a threshold of 0.9 on a pass/fail
+        metric asks for nine right answers in ten over the whole
+        dataset, and a single run that errored fails the gate.
         """
         failures: list[str] = []
         for r in self.results:
@@ -209,6 +270,41 @@ class EvalReport(BaseModel):
 
 def _metric_cost(usage: Sequence[Any]) -> float:
     return float(sum(float(getattr(u, "cost_usd", 0.0) or 0.0) for u in usage))
+
+
+def _combine(case: Case, runs: Sequence[CaseResult]) -> CaseResult:
+    """One case's runs as one result (see :class:`CaseResult`)."""
+    total = len(runs)
+    names = dict.fromkeys(name for r in runs for name in r.scores)
+    scores = {name: _mean([r.scores[name] for r in runs if name in r.scores]) for name in names}
+    failed = [r.error for r in runs if r.error is not None]
+    metric_errors: dict[str, str] = {}
+    for name in dict.fromkeys(name for r in runs for name in r.metric_errors):
+        raised = [r.metric_errors[name] for r in runs if name in r.metric_errors]
+        metric_errors[name] = f"{len(raised)} of {total} runs: {raised[0]}"
+    interrupted = [r for r in runs if r.interrupted]
+    first = runs[0]
+    return CaseResult(
+        case_id=case.id,
+        input=case.input,
+        output=first.output,
+        session_id=first.session_id,
+        user_id=first.user_id,
+        scores=scores,
+        error=f"{len(failed)} of {total} runs: {failed[0]}" if failed else None,
+        metric_errors=metric_errors,
+        interrupted=bool(interrupted),
+        interruption_reason=interrupted[0].interruption_reason if interrupted else None,
+        cost_usd=sum(r.cost_usd for r in runs),
+        metric_cost_usd=sum(r.metric_cost_usd for r in runs),
+        trials=[
+            TrialResult(run_id=r._run_id, **r.model_dump(exclude={"case_id", "input", "trials"})) for r in runs
+        ],
+    )
+
+
+def _mean(values: Sequence[float]) -> float:
+    return sum(values) / len(values)
 
 
 def _metric_applies(metric: Metric, case: Case) -> bool:
@@ -304,6 +400,7 @@ class EvalHarness:
         self,
         dataset: Dataset | Sequence[Case],
         *,
+        repeats: int = 1,
         experiment: str | None = None,
         max_cost_usd: float | None = None,
         case_timeout: float | None = None,
@@ -311,14 +408,23 @@ class EvalHarness:
     ) -> EvalReport:
         """Offline eval: run every case, score, aggregate.
 
-        ``max_cost_usd`` stops starting new cases once the cases so far
-        have cost that much — the agent's runs plus the metrics' own
-        model calls, such as an LLM judge (cases already running
-        finish, so it can go over by up to ``concurrency - 1`` cases);
-        the rest are listed in the report's ``skipped``.
+        ``repeats`` runs each case that many times, each run under an
+        identity of its own, to tell an answer the agent always gets
+        right from one it gets right now and then. Every case runs once
+        before any runs a second time. A case's scores are then the
+        means of its runs, which are in its ``trials``; it multiplies
+        what the eval costs.
 
-        ``case_timeout`` is the seconds one case may take, run and
-        scoring together. A case that runs out is cancelled and
+        ``max_cost_usd`` stops starting new runs once the runs so far
+        have cost that much — the agent's runs plus the metrics' own
+        model calls, such as an LLM judge (runs already going
+        finish, so it can go over by up to ``concurrency - 1`` runs).
+        It counts every run of every case. Cases that never ran are
+        listed in the report's ``skipped``; a report with any run
+        missing hasn't ``passed``.
+
+        ``case_timeout`` is the seconds one run of a case may take, run
+        and scoring together. A case that runs out is cancelled and
         recorded as failed (``error`` says it timed out) and the suite
         moves on; what its cancelled agent run had spent is not known,
         so only its metrics' spend is counted.
@@ -339,50 +445,80 @@ class EvalHarness:
             raise ValueError(f"max_cost_usd must be more than 0, got {max_cost_usd!r}")
         if case_timeout is not None and not case_timeout > 0:
             raise ValueError(f"case_timeout must be more than 0, got {case_timeout!r}")
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+            raise ValueError(f"repeats must be a whole number, 1 or more, got {repeats!r}")
         cases = list(dataset)
         started_at = datetime.now(UTC)
-        results: list[CaseResult | None] = [None] * len(cases)
-        skipped = [False] * len(cases)
+        # Each case's runs; ``None`` for one that hasn't run.
+        runs: list[list[CaseResult | None]] = [[None] * repeats for _ in cases]
         spent = 0.0
         limiter = anyio.CapacityLimiter(self._concurrency)
         # Unique to this call: cases of an earlier (or concurrent) run
         # of the same suite on the same agent never share a partition.
         run_token = new_id("run")
         studio = await _studio.experiment_start(
-            self._agent, dataset, cases, [m.name for m in self._metrics], name=experiment
+            self._agent, dataset, cases, [m.name for m in self._metrics], name=experiment, repeats=repeats
         )
 
-        async def _one(index: int, case: Case) -> None:
+        async def _one(index: int, case: Case, trial: int) -> None:
             nonlocal spent
             async with limiter:
                 if max_cost_usd is not None and spent >= max_cost_usd:
-                    skipped[index] = True
                     return
+                user_id = f"{EVAL_USER_ID}:{run_token}:{index}"
                 result = await self._run_case(
                     case,
                     studio=studio,
                     position=index,
-                    user_id=f"{EVAL_USER_ID}:{run_token}:{index}",
+                    trial=trial if repeats > 1 else None,
+                    user_id=user_id if repeats == 1 else f"{user_id}:{trial}",
                     case_timeout=case_timeout,
                     allow_interrupted=allow_interrupted,
                 )
-                results[index] = result
+                runs[index][trial] = result
                 spent += result.cost_usd
 
-        async with anyio.create_task_group() as tg:
-            for index, case in enumerate(cases):
-                tg.start_soon(_one, index, case)
+        def _report() -> EvalReport:
+            results: list[CaseResult] = []
+            skipped: list[str] = []
+            for case, row in zip(cases, runs, strict=True):
+                done = [r for r in row if r is not None]
+                if not done:
+                    skipped.append(case.id)
+                else:
+                    results.append(done[0] if repeats == 1 else _combine(case, done))
+            return EvalReport(
+                results=results,
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                skipped=skipped,
+                repeats=repeats,
+                skipped_runs=sum(r is None for row in runs for r in row),
+            )
 
-        finished_at = datetime.now(UTC)
-        report = EvalReport(
-            results=[r for r in results if r is not None],
-            started_at=started_at,
-            finished_at=finished_at,
-            skipped=[case.id for case, skip in zip(cases, skipped, strict=True) if skip],
-        )
-        summary: dict[str, Any] = {"passed": report.passed, "metrics": report.summary()}
-        if report.skipped:
+        try:
+            async with anyio.create_task_group() as tg:
+                for trial in range(repeats):
+                    for index, case in enumerate(cases):
+                        tg.start_soon(_one, index, case, trial)
+        except BaseException as exc:
+            # Cancelled, or Ctrl-C: say so, or the experiment would look
+            # as if it were still running.
+            cancelled = isinstance(exc, anyio.get_cancelled_exc_class() | KeyboardInterrupt)
+            reason = "Cancelled" if cancelled else f"Failed: {type(exc).__name__}: {exc}"
+            _studio.experiment_finish(
+                studio, {"passed": False, "metrics": _report().summary(), "stopped": reason}
+            )
+            raise
+
+        report = _report()
+        summary: dict[str, Any] = {
+            "passed": report.passed, "metrics": report.summary(), "cost_usd": report.cost_usd,
+        }
+        if report.skipped_runs:
             summary["skipped"] = len(report.skipped)
+            if repeats > 1:
+                summary["skipped_runs"] = report.skipped_runs
             summary["stopped"] = f"Spending cap of ${max_cost_usd:g} reached"
         _studio.experiment_finish(studio, summary)
         return report
@@ -393,6 +529,7 @@ class EvalHarness:
         *,
         studio: _studio.ExperimentHandle | None = None,
         position: int = 0,
+        trial: int | None = None,
         user_id: str | None = None,
         case_timeout: float | None = None,
         allow_interrupted: bool = False,
@@ -411,6 +548,7 @@ class EvalHarness:
                     case,
                     studio=studio,
                     position=position,
+                    trial=trial,
                     key=key,
                     session_id=session_id,
                     user_id=user_id,
@@ -424,7 +562,7 @@ class EvalHarness:
             return outcome
         error = f"TimeoutError: case took longer than case_timeout={case_timeout:g}s"
         _studio.experiment_record_case(
-            studio, position=position, key=key, case=case, run_id=None,
+            studio, position=position, trial=trial, key=key, case=case, run_id=None,
             output=None, scores={}, error=error,
         )
         return CaseResult(
@@ -443,6 +581,7 @@ class EvalHarness:
         *,
         studio: _studio.ExperimentHandle | None,
         position: int,
+        trial: int | None,
         key: str,
         session_id: str,
         user_id: str,
@@ -455,7 +594,7 @@ class EvalHarness:
             events.append(event)
 
         try:
-            with _studio.experiment_case(studio, key):
+            with _studio.experiment_case(studio, key, trial=trial):
                 result = await self._agent.run(
                     case.input,
                     session_id=session_id,
@@ -465,7 +604,7 @@ class EvalHarness:
         except Exception as exc:  # noqa: BLE001 - a crashing case must not abort the suite
             error = f"{type(exc).__name__}: {exc}"
             _studio.experiment_record_case(
-                studio, position=position, key=key, case=case, run_id=None,
+                studio, position=position, trial=trial, key=key, case=case, run_id=None,
                 output=None, scores={}, error=error,
             )
             return CaseResult(
@@ -484,14 +623,14 @@ class EvalHarness:
         if interrupted and not allow_interrupted:
             stopped = f"interrupted: {reason or 'unknown reason'}"
         _studio.experiment_record_case(
-            studio, position=position, key=key, case=case, run_id=result.run_id,
+            studio, position=position, trial=trial, key=key, case=case, run_id=result.run_id,
             output=result.output, scores=scores,
             error="; ".join(
                 [*([stopped] if stopped else []), *(f"{k}: {v}" for k, v in metric_errors.items())]
             )
             or None,
         )
-        return CaseResult(
+        outcome = CaseResult(
             case_id=case.id,
             input=case.input,
             output=result.output,
@@ -505,6 +644,8 @@ class EvalHarness:
             cost_usd=cost,
             metric_cost_usd=metric_cost,
         )
+        outcome._run_id = result.run_id
+        return outcome
 
     async def _forget(self, user_id: str) -> None:
         """Erase what one case wrote to the agent's memory. Best effort:
@@ -533,7 +674,9 @@ class OnlineScorer:
     (fire-and-forget; requires ``async with scorer:`` so the internal
     task group exists) after its own ``agent.run`` / ``agent.stream``
     completes, passing the prompt, the :class:`RunResult`, and the
-    captured events. Metrics gated on ground truth (``applies`` returns
+    captured events. It scores the run it is given, once: a live run
+    can't be repeated, so ``EvalHarness.run``'s ``repeats`` has no
+    counterpart here. Metrics gated on ground truth (``applies`` returns
     False for the unlabelled case) are skipped automatically.
 
     Sampling uses ``random.Random(seed)`` — deterministic for a fixed

@@ -1,9 +1,8 @@
-"""Experiments, their comparison, datasets and the eval form."""
+"""Experiments: the list, one experiment, and the form that starts one.
+(Comparing two is in :mod:`._pages_compare`.)"""
 
 from __future__ import annotations
 
-import json
-import re
 import statistics
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -21,90 +20,358 @@ from ._html import (
     fmt_ms,
     fmt_ts,
     href,
-    trace_link,
     version_tag,
 )
+from ._outcomes import (
+    OUTCOMES,
+    PASS_MARK,
+    TEXT_METRICS,
+    Outcome,
+    State,
+    case_outcome,
+    case_runs,
+    experiment_state,
+    is_long_expected,
+    run_outcome,
+    score_range,
+)
+
+CASES_PER_PAGE = 100
+
 
 # ---------------------------------------------------------------------------
-# Experiments
+# Pieces the experiment and comparison pages share
 # ---------------------------------------------------------------------------
 
 
-def _metric_means(exp: Mapping[str, Any]) -> dict[str, float]:
-    metrics = (exp.get("summary") or {}).get("metrics") or {}
-    means = {name: float(v["mean"]) for name, v in metrics.items() if isinstance(v, Mapping) and "mean" in v}
-    if means or not exp.get("cases"):
-        return means
-    # Running, or stopped before the harness summed up: from the cases.
-    totals: dict[str, list[float]] = defaultdict(list)
-    for case in exp["cases"]:
-        for name, value in (case.get("scores") or {}).items():
-            if isinstance(value, int | float):
-                totals[name].append(float(value))
-    return {name: sum(v) / len(v) for name, v in sorted(totals.items())}
+def plural(count: int, one: str, many: str | None = None) -> str:
+    return f"{fmt_int(count)} {one if count == 1 else many or one + 's'}"
+
+
+def outcome_tag(kind: Outcome, passed: int = 0, runs: int = 1) -> str:
+    """How a case or a run did, as a word (``passed 3 of 5`` over
+    several runs)."""
+    if runs > 1 and kind != "unscored":
+        text = f"passed {passed} of {runs}"
+        if kind == "passed":
+            return f'<span class="status"><span class="dot" aria-hidden="true"></span>{text}</span>'
+        return f'<span class="ev-some">{text}</span>' if kind == "sometimes" else f'<span class="worse">{text}</span>'
+    return {
+        "errored": '<span class="status error">errored</span>',
+        "failed": '<span class="worse">failed</span>',
+        "unscored": '<span class="soft">not scored</span>',
+    }.get(kind, '<span class="status"><span class="dot" aria-hidden="true"></span>passed</span>')
+
+
+def case_tag(case: Mapping[str, Any]) -> str:
+    outcome = case_outcome(case)
+    return outcome_tag(outcome.kind, outcome.passed, outcome.runs)
+
+
+def text_block(title: str, text: Any, *, empty: str = "None") -> str:
+    """Recorded text in full, line breaks kept."""
+    body = f'<div class="ev-text">{e(text)}</div>' if text else f'<p class="soft">{e(empty)}</p>'
+    return f'<div class="ev-block"><h3>{e(title)}</h3>{body}</div>'
+
+
+def run_link(run: Mapping[str, Any], text: str = "Open run") -> str:
+    trace_id = run.get("trace_id")
+    return f'<a href="{href("/traces/" + quote(trace_id))}">{e(text)}</a>' if trace_id else ""
+
+
+def cost_and_time(run: Mapping[str, Any]) -> str:
+    parts = [fmt_cost(run["cost_usd"])] if run.get("cost_usd") else []
+    if run.get("duration_ms") is not None:
+        parts.append(fmt_ms(run["duration_ms"]))
+    return ", ".join(parts)
+
+
+def trial_list(case: Mapping[str, Any]) -> str:
+    """The runs of a case that ran several times. Runs that came out the
+    same are shown once, with a link to each."""
+    groups: dict[tuple[Any, ...], list[tuple[int, Mapping[str, Any]]]] = {}
+    for number, run in enumerate(case_runs(case), 1):
+        same = (run.get("error"), run.get("output"), tuple((run.get("scores") or {}).items()))
+        groups.setdefault(same, []).append((number, run))
+    rows = []
+    for runs in groups.values():
+        run = runs[0][1]
+        links = ", ".join(run_link(r, str(n)) or str(n) for n, r in runs)
+        scores = ", ".join(f"{k} {_num(round(v, 2))}" for k, v in (run.get("scores") or {}).items())
+        body = (f'<p class="ev-error">{e(run["error"])}</p>' if run.get("error") else "") + (
+            f'<div class="ev-text">{e(run["output"])}</div>' if run.get("output") else ""
+        )
+        rows.append(
+            f'<li><div class="ev-trial"><span><strong>{"Run" if len(runs) == 1 else "Runs"}</strong> {links}</span>'
+            f'{outcome_tag(run_outcome(run))}<span class="soft">{e(scores)}</span></div>'
+            f'{body or "<p class=soft>No answer.</p>"}</li>'
+        )
+    return f'<ol class="ev-trials">{"".join(rows)}</ol>'
+
+
+def pager(page: int, total: int, link: Any) -> str:
+    """Previous and next, when ``total`` cases don't fit one page."""
+    if total <= CASES_PER_PAGE:
+        return ""
+    last = (total - 1) // CASES_PER_PAGE
+    start = page * CASES_PER_PAGE
+    before = f'<a href="{link(page - 1)}">Previous</a>' if page > 0 else ""
+    after = f'<a href="{link(page + 1)}">Next</a>' if page < last else ""
+    return (f'<nav class="pager" aria-label="Pages"><span>Cases {start + 1} to {min(start + CASES_PER_PAGE, total)} '
+            f'of {fmt_int(total)}</span><span class="row-gap">{before}{after}</span></nav>')
+
+
+# ---------------------------------------------------------------------------
+# The list
+# ---------------------------------------------------------------------------
+
+
+def _metrics_of(exp: Mapping[str, Any]) -> list[str]:
+    """Its metrics, in the order the eval listed them."""
+    means = exp.get("means") or {}
+    named = [m for m in (exp.get("metadata") or {}).get("metrics") or [] if m in means]
+    return named + [m for m in means if m not in named]
+
+
+def _tally(counts: Mapping[Outcome, int]) -> str:
+    """The share of cases that passed, as a small bar beside the words."""
+    total = sum(counts.values())
+    if not total:
+        return ""
+    parts = (("ok", counts["passed"]), ("some", counts["sometimes"]), ("none", counts["unscored"]),
+             ("bad", counts["failed"] + counts["errored"]))
+    bars = "".join(f'<span class="{name}" style="flex-grow:{n}"></span>' for name, n in parts if n)
+    return f'<span class="ev-tally" aria-hidden="true">{bars}</span>'
+
+
+def _state_cell(exp: Mapping[str, Any], state: State) -> str:
+    counts = exp["outcomes"]
+    scored = sum(counts.values())
+    passed = f"{counts['passed']} of {scored} passed" if scored else "no results yet"
+    unit = "runs" if ((exp.get("metadata") or {}).get("repeats") or 1) > 1 else "cases"
+    if state.key == "running":
+        return (f'<span class="status running">running</span> <span class="ev-note">{state.done} of {state.total} {unit}'
+                f'{", " + passed if scored else ""}</span>')
+    if state.key == "failed":
+        return f'<span class="status error">failed</span> <span class="ev-note">{e(first_line(state.reason, 60))}</span>'
+    if state.key == "stopped":
+        return (f'<span class="status interrupted">stopped</span> <span class="ev-note">after {state.done} of '
+                f'{state.total} {unit}{", " + passed if scored else ""}</span>')
+    return f'{_tally(counts)}<span class="ev-note strong">{passed}</span>'
+
+
+def _first_steps(*, can_run: bool, has_cases: bool, writable: bool) -> str:
+    """What to do when there are no experiments yet."""
+    if has_cases:
+        collect = '<a href="/datasets">Your datasets</a> have cases to run.'
+    elif writable:
+        collect = ('<a href="/datasets/new">Make a dataset</a>: a few questions you care about, each with the answer it '
+                   "should get. Or open a run and use <strong>Add to dataset</strong>.")
+    else:
+        collect = "Write a few questions you care about, each with the answer it should get."
+    run = (
+        '<a href="/evals/new">Run an eval</a>: Studio asks your agent every question and scores the answers.'
+        if can_run
+        else 'Start Studio with your agent to run it from here: <span class="mono">loom studio --agent app:agent</span>. '
+             "Or run it in code:"
+    )
+    code = "" if can_run else (
+        '<pre class="code">import loomflow.studio\nfrom loomflow.eval import Contains, EvalHarness\n\n'
+        'loomflow.studio.enable()\ndataset = loomflow.studio.dataset("my questions")\n'
+        "await EvalHarness(agent, [Contains()]).run(dataset)</pre>")
+    return (f'<div class="panel empty"><h2>No experiments yet</h2><p>An experiment shows how well your agent answers '
+            f'a fixed list of questions, so you can tell whether a change made it better.</p>'
+            f'<ol class="ev-steps"><li>{collect}</li><li>{run}{code}</li>'
+            "<li>Change the agent, run it again, and compare the two here.</li></ol></div>")
 
 
 def experiments_page(
-    experiments: Sequence[Mapping[str, Any]], *, project: str | None, can_run: bool = False
+    experiments: Sequence[Mapping[str, Any]],
+    *,
+    project: str | None,
+    can_run: bool = False,
+    running: str | None = None,
+    has_cases: bool = False,
+    writable: bool = False,
+    notice: str | None = None,
 ) -> str:
+    """``running`` is the id of the eval this app is running, if any."""
     run = f'<div class="row-gap"><a class="btn primary" href="{href("/evals/new")}">Run an eval</a></div>' if can_run else ""
-    intro = ('<div class="head"><div class="row-gap" style="flex-direction:column;align-items:flex-start">'
-             '<h1>Experiments</h1><p class="lede">Each <span class="mono">EvalHarness</span> run, grouped by '
-             f"dataset. Compare two runs on the same dataset to see what improved and what regressed.</p></div>{run}</div>")
+    intro = ('<div class="head"><div class="ev-title"><h1>Experiments</h1><p class="lede">Each one ran an agent over a '
+             "dataset and scored the answers. Compare two to see what a change did.</p>"
+             f"</div>{run}</div>")
+    if notice:
+        intro += f'<div class="notice ok" role="status">{e(notice)}</div>'
     if not experiments:
-        first = ("No experiments yet. Use <strong>Run an eval</strong>, or run one in code with Studio on:"
-                 if can_run else "No experiments yet. Run an eval with Studio on:")
-        return intro + (f'<div class="panel empty"><p>{first}</p>'
-                        '<pre class="code">loomflow.studio.enable()\nreport = await EvalHarness(agent, metrics).run(dataset)</pre>'
-                        '<p class="soft">or <span class="mono">LOOMFLOW_STUDIO=1 loom eval cases.jsonl --agent app:agent</span></p></div>')
+        return intro + _first_steps(can_run=can_run, has_cases=has_cases, writable=writable)
     groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for exp in experiments:
         groups[(exp["project"], exp["dataset"])].append(exp)
-    sections = []
-    for (proj, dataset), exps in groups.items():
-        metric_names = sorted({m for exp in exps for m in _metric_means(exp)})
-        head = "".join(f'<th class="num">{e(m)}</th>' for m in metric_names)
-        rows = "".join(
-            f'<tr class="link"><td><a href="{href("/experiments/" + quote(x["id"]))}"><strong>{e(x["name"])}</strong></a>'
-            f'{version_tag(x.get("agent_version"))}</td>'
-            f'<td class="soft">{e(fmt_ts(x["started_at"]))}</td><td class="num">{fmt_int(x.get("cases"))}</td>'
-            + "".join(
-                f'<td class="num">{e(f"{_metric_means(x)[m]:.2f}" if m in _metric_means(x) else "")}</td>'
-                for m in metric_names
-            )
-            + "</tr>"
-            for x in exps
-        )
-        options_a = "".join(
-            f'<option value="{e(x["id"])}"{" selected" if i == 1 else ""}>{e(x["name"])}, {e(fmt_ts(x["started_at"]))}</option>'
-            for i, x in enumerate(exps)
-        )
-        options_b = "".join(
-            f'<option value="{e(x["id"])}"{" selected" if i == 0 else ""}>{e(x["name"])}, {e(fmt_ts(x["started_at"]))}</option>'
-            for i, x in enumerate(exps)
-        )
-        compare = (
-            f'<form class="filters" method="get" action="/experiments/compare" style="padding:14px 16px">'
-            f'<label class="check" for="a-{e(dataset)}">Baseline</label><select id="a-{e(dataset)}" name="a">{options_a}</select>'
-            f'<label class="check" for="b-{e(dataset)}">Against</label><select id="b-{e(dataset)}" name="b">{options_b}</select>'
-            f'<button class="btn primary" type="submit">Compare</button></form>'
-            if len(exps) > 1
-            else ""
-        )
-        sections.append(
-            f'<section class="panel scroll" aria-label="{e(dataset)}"><div class="panel-head">'
-            f'<h2>Dataset {e(dataset)}</h2><span class="soft" style="font-size:13px">'
-            f'{len(exps)} run{"s" if len(exps) != 1 else ""}{"" if project else ", " + e(proj)}</span></div>'
-            f'<table><thead><tr><th>Experiment</th><th>Started</th><th class="num">Cases</th>{head}</tr></thead>'
-            f"<tbody>{rows}</tbody></table>{compare}</section>"
-        )
+    sections = [
+        _dataset_section(dataset, exps, running=running, project=None if project else proj, number=n)
+        for n, ((proj, dataset), exps) in enumerate(groups.items())
+    ]
     return intro + "".join(sections)
 
 
-def _case_scores(case: Mapping[str, Any]) -> str:
-    if case.get("error"):
-        return f'<span class="status error">error</span> <span class="soft">{e(case["error"])}</span>'
-    return ", ".join(f"{e(k)} {e(_num(v))}" for k, v in (case.get("scores") or {}).items())
+def _dataset_section(
+    dataset: str, exps: Sequence[Mapping[str, Any]], *, running: str | None, project: str | None, number: int
+) -> str:
+    metrics = list(dict.fromkeys(m for x in exps for m in _metrics_of(x)))
+    head = "".join(f'<th class="num">{e(m)}</th>' for m in metrics)
+    states = [experiment_state(x, alive=True if x["id"] == running else None) for x in exps]
+    # Offer the last two that finished.
+    pick = [i for i, s in enumerate(states) if s.key == "finished"]
+    pick = [*pick, *(i for i in range(len(exps)) if i not in pick)][:2]
+    rows = []
+    for x, state in zip(exps, states, strict=True):
+        repeats = (x.get("metadata") or {}).get("repeats") or 1
+        each = f", {repeats} runs per case" if repeats > 1 else ""
+        scores = "".join(
+            f'<td class="num">{format(x["means"][m], ".2f") if m in x["means"] else ""}</td>' for m in metrics
+        )
+        rows.append(
+            f'<tr class="link"><td><a href="{href("/experiments/" + quote(x["id"]))}"><strong>{e(x["name"])}</strong></a>'
+            f'{version_tag(x.get("agent_version"))}<div class="ev-sub">{e(fmt_ts(x["started_at"]))}{each}</div></td>'
+            f"<td>{_state_cell(x, state)}</td>{scores}</tr>"
+        )
+
+    def options(chosen: int) -> str:
+        return "".join(
+            f'<option value="{e(x["id"])}"{" selected" if i == chosen else ""}>{e(x["name"])}, '
+            f'{e(fmt_ts(x["started_at"]))}</option>'
+            for i, x in enumerate(exps)
+        )
+
+    compare = (
+        f'<form class="filters ev-compare" method="get" action="/experiments/compare">'
+        f'<label for="b-{number}">Compare</label><select id="b-{number}" name="b">{options(min(pick))}</select>'
+        f'<label for="a-{number}">with</label><select id="a-{number}" name="a">{options(max(pick))}</select>'
+        f'<button class="btn" type="submit">Compare</button></form>'
+        if len(exps) > 1
+        else ""
+    )
+    return (
+        f'<section class="panel" aria-label="{e(dataset)}"><div class="panel-head"><h2>{e(dataset)}</h2>'
+        f'<span class="soft ev-small">{plural(len(exps), "experiment")}{", " + e(project) if project else ""}</span></div>'
+        f'<div class="scroll"><table class="ev-list"><thead><tr><th>Experiment</th><th>Result</th>{head}</tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>{compare}</section>'
+    )
+
+
+# ---------------------------------------------------------------------------
+# One experiment
+# ---------------------------------------------------------------------------
+
+
+def summary_line(counts: Mapping[Outcome, int], repeats: int) -> str:
+    """How the cases did, in words."""
+    total = sum(counts.values())
+    if not total:
+        return "No case has finished yet."
+    many = repeats > 1
+    parts = [f"{counts['passed']} of {plural(total, 'case')} passed{' every time' if many else ''}"]
+    if counts["sometimes"]:
+        parts.append(f"{counts['sometimes']} passed some of the time")
+    if counts["failed"]:
+        parts.append(f"{counts['failed']} {'never passed' if many else 'failed'}")
+    if counts["errored"]:
+        parts.append(f"{counts['errored']} errored")
+    if counts["unscored"]:
+        parts.append(f"{counts['unscored']} {'was' if counts['unscored'] == 1 else 'were'} not scored")
+    return ", ".join(parts) + "."
+
+
+SHOWN: dict[str, tuple[Outcome, ...]] = {
+    "all": OUTCOMES,
+    "problems": ("errored", "failed", "sometimes"),
+    "errored": ("errored",),
+    "sometimes": ("sometimes",),
+}
+
+
+def _status(exp: Mapping[str, Any], state: State, *, token: str | None, cancellable: bool, refreshing: bool) -> str:
+    unit = "runs" if ((exp.get("metadata") or {}).get("repeats") or 1) > 1 else "cases"
+    if state.key == "running":
+        cancel = (
+            f'<form class="inline" method="post" action="/experiments/{e(quote(exp["id"]))}/cancel">'
+            f'{_token_field(token)}<button class="btn small" type="submit">Cancel</button></form>'
+            if cancellable and token
+            else ""
+        )
+        again = "This page refreshes itself." if refreshing else "Reload the page to see more."
+        return (f'<div class="notice ok ev-running" role="status"><span>Running: {state.done} of {state.total} {unit} '
+                f'done. {again}</span><progress max="{state.total or 1}" value="{state.done}" aria-hidden="true">'
+                f"</progress>{cancel}</div>")
+    if state.key == "stopped":
+        left = state.total - state.done
+        missing = f" {left} of {state.total} {unit} didn't run." if left > 0 else ""
+        return f'<div class="notice" role="status">Stopped: {e(state.reason)}.{missing}</div>'
+    if state.key == "failed":
+        return f'<div class="notice" role="status"><strong>The eval failed.</strong> {e(state.reason)}.</div>'
+    return ""
+
+
+_NO_EXPECTED = "None, so only a judge can score it."
+
+
+def _case_row(case: Mapping[str, Any], *, edit: str | None, open_: bool) -> str:
+    """A case: one line to scan, and everything about it when opened."""
+    outcome = case_outcome(case)
+    expected, output = case.get("expected"), case.get("output")
+    runs = case_runs(case)
+    # What went wrong, readable without opening it.
+    if outcome.kind == "errored":
+        error = next(r["error"] for r in runs if r.get("error"))
+        sub = f'<span class="ev-error">{e(first_line(error, 220))}</span>'
+    elif outcome.kind == "passed":
+        sub = f"<span>{e(first_line(output, 170))}</span>"
+    else:
+        wrong = next((r for r in runs if run_outcome(r) != "passed"), runs[0])
+        answer = first_line(wrong.get("output"), 150)
+        sub = (f'<span>Expected <q>{e(first_line(expected, 80))}</q></span> ' if expected else "") + (
+            f"<span>Got <q>{e(answer)}</q></span>" if answer else "<span>Gave no answer</span>")
+    scores = []
+    for name, value in (case.get("scores") or {}).items():
+        spread = score_range(case, name)
+        steady = spread is None or spread[1] - spread[0] < 1e-9
+        between = "" if steady or spread is None else (
+            f' <span class="faint">({_num(round(spread[0], 2))} to {_num(round(spread[1], 2))})</span>')
+        scores.append(f"<span>{e(name)} <strong>{e(_num(round(value, 2)))}</strong>{between}</span>")
+
+    several = len(runs) > 1
+    hint = ""
+    if is_long_expected(expected) and any(
+        (case.get("scores") or {}).get(m) is not None and case["scores"][m] < 1 for m in TEXT_METRICS
+    ):
+        hint = (f'<p class="ev-hint">{e(_long_reason(len((expected or "").strip())))} Shorten it to the few words the '
+                "answer must have, or score with the LLM judge.</p>")
+    answer = (
+        f'<div class="ev-block"><h3>{len(runs)} runs</h3>{trial_list(case)}</div>'
+        if several
+        else (f'<div class="ev-block"><h3>Error</h3><p class="ev-error">{e(runs[0]["error"])}</p></div>'
+              if runs[0].get("error") else "")
+        + (text_block("Answer", output, empty="It gave no answer.") if output or not case.get("error") else "")
+    )
+    foot = " ".join(x for x in (
+        "" if several else run_link(case),
+        f'<a href="{edit}">Edit this case</a>' if edit else "",
+        f'<span class="soft">{e(cost_and_time(case))}{" per run" if several else ""}</span>' if cost_and_time(case) else "",
+    ) if x)
+    return (
+        f'<details class="ev-case" id="case-{case["position"] + 1}"{" open" if open_ else ""}><summary>'
+        f'<span class="ev-verdict">{outcome_tag(outcome.kind, outcome.passed, outcome.runs)}</span>'
+        f'<span class="ev-main"><span class="ev-input">{e(first_line(case.get("input"), 200)) or "(empty input)"}</span>'
+        f'<span class="ev-sub">{sub}</span></span><span class="ev-scores">{"".join(scores)}</span></summary>'
+        f'<div class="ev-body"><div class="ev-sides">{text_block("Input", case.get("input"))}'
+        f'{text_block("Expected answer", expected, empty=_NO_EXPECTED)}</div>'
+        f'{hint}{answer}<div class="ev-foot">{foot}</div></div></details>'
+    )
+
+
+def _long_reason(length: int) -> str:
+    return (f"The expected answer is {fmt_int(length)} characters long. The text metrics look for exactly that text, "
+            "so an answer that says the same in other words scores 0.")
 
 
 def experiment_page(
@@ -112,299 +379,183 @@ def experiment_page(
     *,
     token: str | None = None,
     cancellable: bool = False,
+    alive: bool | None = None,
     previous: Mapping[str, Any] | None = None,
-    refreshing: bool = False,
+    refresh: int | None = None,
+    show: str = "all",
+    page: int = 0,
+    dataset: Mapping[str, Any] | None = None,
+    run_again: str | None = None,
 ) -> str:
-    """An experiment's cases and scores. While it runs (no ``ended_at``)
-    it shows its progress, and a Cancel button when ``cancellable``
-    (this app started it); ``previous`` is the run to compare it with;
-    ``refreshing`` says the page reloads itself."""
-    means = _metric_means(exp)
-    summary = exp.get("summary") or {}
-    total = (exp.get("metadata") or {}).get("cases") or len(exp["cases"])
-    done = len(exp["cases"])
-    status = ""
-    if exp.get("ended_at") is None:
-        cancel = (
-            f'<form class="inline" method="post" action="/experiments/{e(quote(exp["id"]))}/cancel">'
-            f'{_token_field(token)}<button class="btn small" type="submit">Cancel</button></form>'
-            if cancellable and token
-            else ""
-        )
-        again = " This page refreshes itself." if refreshing else " Reload the page to see more."
-        status = (f'<div class="notice ok row-gap" role="status" style="justify-content:space-between">'
-                  f'<span>Running: {done} of {total} cases done.{again}</span>{cancel}</div>')
-    elif summary.get("stopped"):
-        skipped = f" {summary['skipped']} cases didn't run." if summary.get("skipped") else ""
-        status = f'<div class="notice" role="status">Stopped: {e(summary["stopped"])}.{e(skipped)}</div>'
-    compare = (
-        f'<a class="btn" href="{href("/experiments/compare", a=previous["id"], b=exp["id"])}">'
-        f'Compare with {e(previous["name"])}</a>'
-        if previous and exp.get("ended_at") is not None
-        else ""
-    )
-    metrics = "".join(f"<div><dt>{e(k)}</dt><dd><strong>{e(f'{v:.2f}')}</strong></dd></div>" for k, v in means.items())
+    """An experiment: how it did in a line, then its cases, worst first.
+
+    ``alive`` says whether this app is running it (``None``: it started
+    elsewhere); ``cancellable`` shows a Cancel button. ``previous`` is
+    the experiment to compare it with, ``dataset`` the Studio dataset it
+    ran on, if there is one, and ``run_again`` the form to run it again.
+    ``refresh`` reloads the page every that many seconds."""
+    state = experiment_state(exp, alive=alive)
+    counts, means = exp["outcomes"], exp["means"]
+    repeats = int((exp.get("metadata") or {}).get("repeats") or 1)
+    cases = sorted(exp["cases"], key=lambda c: (OUTCOMES.index(case_outcome(c).kind), c["position"]))
+    base = "/experiments/" + quote(exp["id"])
+    finished = state.key != "running"
+
+    actions = ""
+    if finished and previous:
+        actions += (f'<a class="btn" href="{href("/experiments/compare", a=previous["id"], b=exp["id"])}">'
+                    f'Compare with {e(previous["name"])}</a>')
+    if finished and run_again:
+        actions += f'<a class="btn" href="{run_again}">Run again</a>'
+    if finished and token:
+        actions += f'<a class="btn" href="{href(base + "/delete")}">Delete</a>'
+
+    facts = [(m, format(means[m], ".2f")) for m in _metrics_of(exp)]
+    runs = [r for c in cases for r in case_runs(c)]
+    # What the harness reported includes the judge's calls; the traces don't.
+    cost = (exp.get("summary") or {}).get("cost_usd") or sum(r.get("cost_usd") or 0 for r in runs)
+    times = [r["duration_ms"] for r in runs if r.get("duration_ms") is not None]
+    if cost:
+        facts.append(("cost", fmt_cost(cost)))
+    if times:
+        facts.append(("typical time per run", fmt_ms(statistics.median(times))))
+    metrics = "".join(f"<div><dt>{e(k)}</dt><dd><strong>{e(v)}</strong></dd></div>" for k, v in facts)
+
+    shown = [c for c in cases if case_outcome(c).kind in SHOWN.get(show, OUTCOMES)]
+    problems = sum(counts[k] for k in SHOWN["problems"])
+    chips = [("all", f"All {len(cases)}")]
+    if problems and problems < len(cases) or show == "problems":
+        chips.append(("problems", f"Didn't pass {problems}"))
+    if counts["errored"] and counts["errored"] < problems or show == "errored":
+        chips.append(("errored", f"Errored {counts['errored']}"))
+    if counts["sometimes"] and counts["sometimes"] < problems or show == "sometimes":
+        chips.append(("sometimes", f"Passed sometimes {counts['sometimes']}"))
+    tabs = "".join(
+        f'<a class="chip" href="{href(base, show=key if key != "all" else None)}"{current(key == show)}>{e(label)}</a>'
+        for key, label in chips
+    ) if len(chips) > 1 else ""
+
+    in_dataset = {c["id"] for c in (dataset or {}).get("cases") or []}
+
+    def edit(case: Mapping[str, Any]) -> str | None:
+        if dataset is None or not token or case["case_key"] not in in_dataset:
+            return None
+        return href(f"/datasets/{quote(dataset['id'])}", edit=case["case_key"]) + "#editing"
+
+    start = min(page, max(len(shown) - 1, 0) // CASES_PER_PAGE) * CASES_PER_PAGE
     rows = "".join(
-        f'<tr><td class="num faint">{e(c["position"] + 1)}</td><td>{e(first_line(c.get("input"), 160))}</td>'
-        f'<td class="soft">{e(first_line(c.get("expected"), 120))}</td><td>{e(first_line(c.get("output"), 160))}</td>'
-        f"<td>{_case_scores(c)}</td>"
-        f'<td>{trace_link(c.get("trace_id"))}</td></tr>'
-        for c in exp["cases"]
-    )
-    version = f' <span class="ver">v{e(exp["agent_version"])}</span>' if exp.get("agent_version") else ""
+        _case_row(c, edit=edit(c), open_=len(cases) == 1) for c in shown[start:start + CASES_PER_PAGE]
+    ) or f'<p class="ev-none">{"No cases to show." if finished else "The first case is still running."}</p>'
+    pages = pager(start // CASES_PER_PAGE, len(shown),
+                  lambda n: href(base, show=show if show != "all" else None, page=n))
+    name = f'<a href="{href("/datasets/" + quote(dataset["id"]))}">{e(exp["dataset"])}</a>' if dataset else e(exp["dataset"])
+    about = [f"Dataset {name}", *([f"{repeats} runs per case"] if repeats > 1 else []),
+             f"started {e(fmt_ts(exp['started_at']))}"]
+    so_far = "So far: " if not finished and sum(counts.values()) else ""
     return f"""<div class="crumbs"><a href="{href("/experiments", project=exp["project"])}">Experiments</a>
 <span aria-hidden="true">/</span><span>{e(exp["dataset"])}</span></div>
-<div class="head"><div class="row-gap" style="flex-direction:column;align-items:flex-start">
-<h1>{e(exp["name"])}{version}</h1>
-<p class="lede">Dataset {e(exp["dataset"])}, {len(exp["cases"])} cases, started {e(fmt_ts(exp["started_at"]))}.</p></div>
-<div class="row-gap">{compare}</div></div>
-{status}
+{live_marker(refresh)}
+<div class="head"><div class="ev-title"><h1>{e(exp["name"])}{version_tag(exp.get("agent_version"))}</h1>
+<p class="lede">{", ".join(about)}.</p></div>
+<div class="row-gap">{actions}</div></div>
+{_status(exp, state, token=token, cancellable=cancellable, refreshing=refresh is not None)}
+<div class="ev-summary"><p class="ev-line">{_tally(counts)}<strong>{so_far}{e(summary_line(counts, repeats))}</strong></p>
 {f'<dl class="meta">{metrics}</dl>' if metrics else ""}
-<div class="panel scroll"><table><thead><tr><th class="num">#</th><th>Input</th><th>Expected</th><th>Output</th>
-<th>Scores</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"""
-
-
-def compare_page(a: Mapping[str, Any], b: Mapping[str, Any], *, show: str) -> str:
-    means_a, means_b = _metric_means(a), _metric_means(b)
-    order = list((a.get("metadata") or {}).get("metrics") or []) or sorted(set(means_a) | set(means_b))
-    metric_names = [m for m in order if m in means_a or m in means_b]
-    primary = metric_names[0] if metric_names else None
-
-    def change(old: float | None, new: float | None, *, lower_better: bool = False, fmt: str = "{:+.2f}") -> str:
-        if old is None or new is None:
-            return '<span class="soft">n/a</span>'
-        delta = new - old
-        if abs(delta) < 1e-9:
-            return '<span class="soft">no change</span>'
-        good = delta < 0 if lower_better else delta > 0
-        word = "better" if good else "worse"
-        return f'<span class="{word}">{e(fmt.format(delta))} {word}</span>'
-
-    def relative(old: float | None, new: float | None, *, floor: float) -> str:
-        """Lower is better; under ``floor`` (absolute) or 5% it's noise."""
-        if old is None or new is None:
-            return '<span class="soft">n/a</span>'
-        delta = new - old
-        if abs(delta) < floor or (old and abs(delta) / old < 0.05):
-            return '<span class="soft">no change</span>'
-        word = "better" if delta < 0 else "worse"
-        amount = f"{delta / old:+.0%}" if old else e(f"{delta:+g}")
-        return f'<span class="{word}">{e(amount)} {word}</span>'
-
-    metric_rows = "".join(
-        f'<tr><td class="mono">{e(m)}</td><td class="num">{e(_num(means_a[m]) if m in means_a else "")}</td>'
-        f'<td class="num"><strong>{e(_num(means_b[m]) if m in means_b else "")}</strong></td>'
-        f"<td>{change(means_a.get(m), means_b.get(m))}</td></tr>"
-        for m in metric_names
-    )
-
-    def mean_of(exp: Mapping[str, Any], key: str) -> float | None:
-        values = [c[key] for c in exp["cases"] if c.get(key) is not None]
-        return statistics.fmean(values) if values else None
-
-    def p50(exp: Mapping[str, Any]) -> float | None:
-        values = [c["duration_ms"] for c in exp["cases"] if c.get("duration_ms") is not None]
-        return statistics.median(values) if values else None
-
-    cost_a, cost_b = mean_of(a, "cost_usd"), mean_of(b, "cost_usd")
-    if cost_a or cost_b:
-        metric_rows += (
-            f'<tr><td>cost per case</td><td class="num">{e(fmt_cost(cost_a))}</td>'
-            f'<td class="num"><strong>{e(fmt_cost(cost_b))}</strong></td>'
-            f'<td>{relative(cost_a, cost_b, floor=1e-7)}</td></tr>'
-        )
-    lat_a, lat_b = p50(a), p50(b)
-    if lat_a is not None and lat_b is not None:
-        metric_rows += (
-            f'<tr><td>latency p50</td><td class="num">{e(fmt_ms(lat_a))}</td>'
-            f'<td class="num"><strong>{e(fmt_ms(lat_b))}</strong></td>'
-            f'<td>{relative(lat_a, lat_b, floor=50.0)}</td></tr>'
-        )
-    errors_a = sum(1 for c in a["cases"] if c.get("error"))
-    errors_b = sum(1 for c in b["cases"] if c.get("error"))
-    if errors_a or errors_b:
-        metric_rows += (
-            f'<tr><td>cases that errored</td><td class="num">{errors_a}</td><td class="num"><strong>{errors_b}</strong></td>'
-            f'<td>{change(float(errors_a), float(errors_b), lower_better=True, fmt="{:+.0f}")}</td></tr>'
-        )
-
-    cases_a = {c["case_key"]: c for c in a["cases"]}
-    joined: list[tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]] = [
-        (cases_a.get(c["case_key"]), c) for c in b["cases"]
-    ]
-    in_b = {c["case_key"] for c in b["cases"]}
-    joined += [(c, None) for c in a["cases"] if c["case_key"] not in in_b]
-
-    def verdict(ca: Mapping[str, Any] | None, cb: Mapping[str, Any] | None) -> str:
-        if ca is None:
-            return "new"
-        if cb is None:
-            return "missing"
-        if cb.get("error") and not ca.get("error"):
-            return "regressed"
-        if ca.get("error") and not cb.get("error"):
-            return "improved"
-        sa = (ca.get("scores") or {}).get(primary) if primary else None
-        sb = (cb.get("scores") or {}).get(primary) if primary else None
-        if sa is None or sb is None or abs(sb - sa) < 1e-9:
-            return "same"
-        return "improved" if sb > sa else "regressed"
-
-    verdicts = [(ca, cb, verdict(ca, cb)) for ca, cb in joined]
-    improved = sum(1 for *_, v in verdicts if v == "improved")
-    regressed = sum(1 for *_, v in verdicts if v == "regressed")
-    changed = sum(1 for *_, v in verdicts if v not in ("same",))
-    shown = [x for x in verdicts if show == "all" or (show == "changed" and x[2] != "same")
-             or (show == "regressed" and x[2] == "regressed")]
-
-    def score_cell(case: Mapping[str, Any] | None) -> str:
-        if case is None:
-            return '<span class="soft">not run</span>'
-        if case.get("error"):
-            return '<span class="status error">error</span>'
-        value = (case.get("scores") or {}).get(primary) if primary else None
-        return e(_num(value)) if value is not None else ""
-
-    labels = {"improved": '<span class="better">improved</span>',
-              "regressed": '<span class="status error">regressed</span>',
-              "same": '<span class="soft">same</span>', "new": '<span class="soft">new case</span>',
-              "missing": '<span class="soft">not in this run</span>'}
-    case_rows = "".join(
-        f'<tr><td>{e(first_line((cb or ca or {}).get("input"), 150))}</td>'
-        f'<td class="soft">{e(first_line((cb or ca or {}).get("expected"), 110))}</td>'
-        f"<td>{score_cell(ca)}</td><td><strong>{score_cell(cb)}</strong></td><td>{labels[v]}</td>"
-        f'<td>{trace_link(cb.get("trace_id") if cb else None)}</td></tr>'
-        for ca, cb, v in shown
-    ) or '<tr><td colspan="6" class="soft">No cases to show.</td></tr>'
-    base = {"a": a["id"], "b": b["id"]}
-    tabs = "".join(
-        f'<a class="chip" href="{href("/experiments/compare", **base, show=key)}"'
-        f'{current(key == show)}>{e(label)}</a>'
-        for key, label in (("all", f"All {len(verdicts)}"), ("changed", f"Changed {changed}"),
-                           ("regressed", f"Regressed {regressed}"))
-    )
-
-    def head(exp: Mapping[str, Any], role: str) -> str:
-        version = f", agent v{exp['agent_version']}" if exp.get("agent_version") else ""
-        return (f'<th class="num"><span style="display:flex;flex-direction:column;gap:2px;align-items:flex-end">'
-                f'<span style="color:var(--ink);font-size:14px">{e(exp["name"])}</span>'
-                f'<span class="faint" style="font-weight:400">{e(role + version)}, {e(fmt_ts(exp["started_at"]))}</span>'
-                "</span></th>")
-
-    note = "" if a["dataset"] == b["dataset"] else (
-        f'<div class="notice">These runs used different datasets ({e(a["dataset"])} and {e(b["dataset"])}); '
-        "only cases present in both are compared.</div>")
-    return f"""<div class="crumbs"><a href="{href("/experiments", project=b["project"])}">Experiments</a>
-<span aria-hidden="true">/</span><span>{e(b["dataset"])}</span></div>
-<div class="head"><div class="row-gap" style="flex-direction:column;align-items:flex-start">
-<h1>{e(a["name"])} against {e(b["name"])}</h1>
-<p class="lede">Dataset {e(b["dataset"])}, {len(verdicts)} cases. {improved} improved, {regressed} regressed,
-{len(verdicts) - changed} unchanged{f", judged on {primary}" if primary else ""}.</p></div></div>
-{note}
-<section class="panel scroll" aria-label="Metrics"><table><thead><tr><th>Metric</th>{head(a, "baseline")}{head(b, "this run")}
-<th>Change</th></tr></thead><tbody>{metric_rows}</tbody></table></section>
+<p class="ev-small soft">A {"run" if repeats > 1 else "case"} passes when each of its scores is {PASS_MARK} or more.
+{"Scores are the means over each case's runs, with the lowest and highest beside them." if repeats > 1 else ""}</p></div>
 <div class="head"><h2>Cases</h2><div class="row-gap">{tabs}</div></div>
-<div class="panel scroll"><table><thead><tr><th>Input</th><th>Expected</th><th>Baseline</th><th>This run</th>
-<th>Change</th><th></th></tr></thead><tbody>{case_rows}</tbody></table></div>"""
+<div class="panel ev-cases">{rows}{pages}</div>"""
 
 
-# ---------------------------------------------------------------------------
-# Datasets
-# ---------------------------------------------------------------------------
+def live_marker(refresh: int | None) -> str:
+    """What keeps a running eval's page up to date: the page's script
+    reads the marker and swaps the page's content in place, so opened
+    cases stay open; without scripts the browser reloads the page."""
+    if refresh is None:
+        return ""
+    return (f'<div id="live-eval" data-every="{refresh}" hidden></div>'
+            f'<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>')
 
 
-def datasets_page(datasets: Sequence[Mapping[str, Any]], *, project: str | None, writable: bool) -> str:
-    how = ("Add a run to one from its trace page, with the answer it should have given."
-           if writable else "This Studio is read-only, so cases can't be added here.")
-    intro = ('<div class="head"><div class="row-gap" style="flex-direction:column;align-items:flex-start">'
-             f'<h1>Datasets</h1><p class="lede">Cases collected from recorded runs, to run evals on. {e(how)}</p>'
-             "</div></div>")
-    if not datasets:
-        return intro + ('<div class="panel empty"><p>No datasets yet.</p><p class="soft">Open a trace whose answer '
-                        "you want to check in future, and use <strong>Add to a dataset</strong>.</p></div>")
-    rows = "".join(
-        f'<tr><td><a href="/datasets/{e(quote(d["id"]))}"><strong>{e(d["name"])}</strong></a></td>'
-        f'{"" if project else "<td>" + e(d["project"]) + "</td>"}'
-        f'<td class="num">{fmt_int(d["cases"])}</td><td class="soft">{e(fmt_ts(d.get("updated_at")))}</td></tr>'
-        for d in datasets
+def starting_page(run: Mapping[str, Any]) -> str:
+    return (f'{live_marker(2)}<div class="head"><h1>{e(run["name"])}</h1></div><div class="notice ok" role="status">'
+            f'Starting the eval of {e(run["agent"])} on {e(run["dataset"])}. This page refreshes itself.</div>')
+
+
+def confirm_page(
+    *, crumb: tuple[str, str], title: str, text: Sequence[str], action: str, button: str, back: str, token: str
+) -> str:
+    """Asks before something is deleted. ``text`` is plain text."""
+    return f"""<div class="crumbs"><a href="{e(crumb[0])}">{e(crumb[1])}</a>
+<span aria-hidden="true">/</span><span>Delete</span></div>
+<div class="head"><h1>{e(title)}</h1></div>
+<form class="panel pad ev-confirm" method="post" action="{e(action)}">{_token_field(token)}
+{"".join(f"<p>{e(t)}</p>" for t in text)}
+<div class="row-gap"><button class="btn danger" type="submit">{e(button)}</button><a class="btn" href="{e(back)}">Keep it</a>
+</div></form>"""
+
+
+def delete_experiment_page(exp: Mapping[str, Any], *, token: str) -> str:
+    back = f"/experiments/{quote(exp['id'])}"
+    return confirm_page(
+        crumb=(back, exp["name"]), title=f"Delete {exp['name']}?",
+        text=[f"This deletes the experiment, its {plural(len(exp['cases']), 'result')} and the "
+              f"{plural(exp['runs_done'], 'recorded run')} behind {'them' if len(exp['cases']) != 1 else 'it'}. "
+              "It can't be undone.", "The dataset stays."],
+        action=back + "/delete", button="Delete experiment", back=back, token=token,
     )
-    project_head = "" if project else "<th>Project</th>"
-    return intro + f"""<div class="panel scroll"><table><thead><tr><th>Dataset</th>{project_head}
-<th class="num">Cases</th><th>Last added</th></tr></thead><tbody>{rows}</tbody></table></div>"""
-
-
-def dataset_page(dataset: Mapping[str, Any], *, token: str | None, can_run: bool = False) -> str:
-    cases = dataset.get("cases") or []
-    base = f"/datasets/{quote(dataset['id'])}"
-    rows = []
-    for c in cases:
-        source = trace_link(c["trace_id"], "run") if c.get("trace_id") and c.get("trace_exists") else (
-            '<span class="faint">deleted</span>' if c.get("trace_id") else "")
-        remove = (
-            f'<form class="inline" method="post" action="{e(base)}/cases/{e(quote(c["id"]))}/delete">'
-            f'{_token_field(token)}<button class="link-btn" type="submit">Remove</button></form>'
-            if token
-            else ""
-        )
-        rows.append(
-            f'<tr><td>{e(first_line(c["input"], 140))}</td><td>{e(first_line(c.get("expected"), 140))}</td>'
-            f'<td>{source}</td><td class="soft">{e(fmt_ts(c["created_at"]))}</td><td>{remove}</td></tr>'
-        )
-    table = "".join(rows) or '<tr><td colspan="5" class="soft">No cases. Add runs from their trace pages.</td></tr>'
-    name = json.dumps(dataset["name"])
-    usage = f"""import loomflow.studio
-from loomflow.eval import Contains, EvalHarness
-
-dataset = loomflow.studio.dataset({name})
-await EvalHarness(agent, [Contains()]).run(dataset, experiment="my change")"""
-    count = len(cases)
-    run_button = (
-        f'<a class="btn primary" href="{href("/evals/new", dataset=dataset["id"])}">Run eval</a>'
-        if can_run and cases
-        else ""
-    )
-    hint = (
-        ""
-        if can_run or not token
-        else '<p class="soft">To run it from here, start Studio with the agents it may run: '
-             '<span class="mono">loom studio --agent app.agents:billing</span>.</p>'
-    )
-    return f"""<div class="crumbs"><a href="{href("/datasets", project=dataset["project"])}">Datasets</a>
-<span aria-hidden="true">/</span><span>{e(dataset["name"])}</span></div>
-<div class="head"><div class="row-gap" style="flex-direction:column;align-items:flex-start"><h1>{e(dataset["name"])}</h1>
-<p class="lede">{count} case{"" if count == 1 else "s"} in project {e(dataset["project"])}.</p></div>
-<div class="row-gap">{run_button}<a class="btn" href="{e(base)}.jsonl">Download JSONL</a></div></div>
-<div class="panel scroll"><table><thead><tr><th>Input</th><th>Expected</th><th>From</th><th>Added</th><th></th></tr>
-</thead><tbody>{table}</tbody></table></div>
-<section class="panel pad" aria-label="Run an eval on it"><h2>Run an eval on it</h2>
-<pre class="code">{e(usage)}</pre>
-{hint}
-<p class="soft">Or download the JSONL file and run <span class="mono">loom eval {e(safe_name(dataset["name"]))}.jsonl --agent app:agent --studio</span>.
-Each case keeps its id, so experiments on this dataset compare case by case.</p></section>"""
-
-
-def dataset_jsonl(dataset: Mapping[str, Any]) -> str:
-    """The dataset as JSONL that ``Dataset.from_jsonl`` reads."""
-    lines = [
-        json.dumps({
-            "id": c["id"],
-            "input": c["input"],
-            "expected": c.get("expected"),
-            "metadata": {"studio_trace": c["trace_id"]} if c.get("trace_id") else {},
-        }, ensure_ascii=False)
-        for c in dataset.get("cases") or []
-    ]
-    return "\n".join(lines) + ("\n" if lines else "")
-
-
-def safe_name(name: str) -> str:
-    """``name`` as a file name."""
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "dataset"
 
 
 # ---------------------------------------------------------------------------
 # Running evals
 # ---------------------------------------------------------------------------
+
+_CHECKS = {
+    "runs": "runs without asking",
+    "asks": "asks your approval handler first",
+    "refused": "refused by the agent's permissions",
+    "policy": "your own permission policy decides",
+}
+
+
+def abilities_html(name: str, found: Any) -> str:
+    """Which tools an eval of the agent may call (``found`` is the
+    :class:`~loomflow.studio._evals.Abilities`)."""
+    if not found.tools and not found.problems:
+        return f"<p>{e(name)} has no tools, so an eval only calls its model.</p>"
+    several = len(found.agents) > 1
+    total = plural(len(found.tools), "tool")
+    lines = [f'<p>{e(name)} has {total}{" with the agents under it" if several else ""}. An eval calls them '
+             "for real: Studio doesn't imitate them.</p>"]
+    for agent in found.agents:
+        if not agent.tools and not agent.problem:
+            continue
+        plain = [t for t in agent.tools if not t.destructive]
+        items = [
+            f'<li><span class="mono">{e(t.name)}</span> <span class="worse">marked destructive</span>'
+            f'<span class="soft">, {e(_CHECKS[t.check])}</span></li>'
+            for t in agent.tools if t.destructive
+        ]
+        if plain:
+            names = ", ".join(f'<span class="mono">{e(t.name)}</span>' for t in plain)
+            items.append(f"<li>{names}<span class=\"soft\">, not marked destructive</span></li>")
+        if agent.problem:
+            items.append(f'<li><span class="worse">Some tools may be missing here:</span> {e(agent.problem)}.</li>')
+        lines.append((f"<h3>{e(agent.agent)}</h3>" if several else "") + f'<ul class="ev-tools">{"".join(items)}</ul>')
+    return "".join(lines)
+
+
+def estimate(cases: int, repeats: int, cost: float | None) -> str:
+    """How much an eval will run and cost, in words. The page's script
+    says the same when the form changes (``_script._EVALS``)."""
+    runs = cases * repeats
+    count = f"{plural(cases, 'case')} × {plural(repeats, 'run')} each = " if repeats > 1 else ""
+    price = (
+        f", about {fmt_cost(cost * runs)} at {fmt_cost(cost)} a run"
+        if cost
+        else ". No recorded run of this agent has a cost to estimate from"
+    )
+    return f"{count}{plural(runs, 'run')}{price}."
 
 
 def eval_form(
@@ -416,32 +567,35 @@ def eval_form(
     agent_key: str | None,
     metrics: Mapping[str, str],
     busy: Mapping[str, Any] | None,
+    repeats: int = 1,
 ) -> str:
     """The form that starts an eval. ``targets`` carry ``key``,
-    ``name``, ``spec`` and ``cost`` (an average run's, or ``None``)."""
+    ``name``, ``spec``, ``abilities`` and ``cost`` (an average run's, or
+    ``None``); ``datasets`` their ``long_expected`` count."""
     intro = ('<div class="crumbs"><a href="/experiments">Experiments</a><span aria-hidden="true">/</span>'
-             '<span>Run an eval</span></div><div class="head"><div class="row-gap" style="flex-direction:column;'
-             'align-items:flex-start"><h1>Run an eval</h1><p class="lede">Runs every case of a dataset through an '
-             "agent and records it as an experiment, to compare with other runs on the same dataset.</p></div></div>")
+             '<span>Run an eval</span></div><div class="head"><div class="ev-title"><h1>Run an eval</h1>'
+             '<p class="lede">Asks an agent every question in a dataset and scores the answers.</p></div></div>')
     if busy is not None:
         intro += (f'<div class="notice" role="status">An eval is running: <a href="/experiments/{e(quote(busy["id"]))}">'
                   f'{e(busy["name"])}</a>. Wait for it to finish, or cancel it, to start another.</div>')
     usable = [d for d in datasets if d.get("cases")]
     if not usable:
-        return intro + ('<div class="panel empty"><p>No dataset has cases yet.</p><p class="soft">Open a trace and use '
-                        "<strong>Add to dataset…</strong> to collect cases from your runs.</p></div>")
+        return intro + ('<div class="panel empty"><h2>First, some questions to ask</h2><p>A dataset is a list of '
+                        "questions, each with the answer it should get. Three or four are enough to start.</p>"
+                        '<p><a class="btn primary" href="/datasets/new">Make a dataset</a></p>'
+                        '<p class="soft">Or open a run whose answer you want to check in future, and use '
+                        "<strong>Add to dataset</strong>.</p></div>")
 
-    def cost(t: Mapping[str, Any]) -> str:
-        return f", about {fmt_cost(t['cost'])} a run" if t.get("cost") else ""
-
+    target = next((t for t in targets if t["key"] == agent_key), targets[0])
+    dataset = next((d for d in usable if d["id"] == dataset_id), usable[0])
     agent_options = "".join(
-        f'<option value="{e(t["key"])}"{" selected" if t["key"] == agent_key else ""}>{e(t["name"])}'
-        f'{" (" + e(t["spec"]) + ")" if t.get("spec") else ""}{e(cost(t))}</option>'
+        f'<option value="{e(t["key"])}" data-cost="{t["cost"] or ""}"{" selected" if t is target else ""}>{e(t["name"])}'
+        f'{" (" + e(t["spec"]) + ")" if t.get("spec") else ""}</option>'
         for t in targets
     )
     dataset_options = "".join(
-        f'<option value="{e(d["id"])}"{" selected" if d["id"] == dataset_id else ""}>{e(d["name"])}, '
-        f'{fmt_int(d["cases"])} case{"" if d["cases"] == 1 else "s"} ({e(d["project"])})</option>'
+        f'<option value="{e(d["id"])}" data-cases="{int(d["cases"])}"{" selected" if d is dataset else ""}>{e(d["name"])}, '
+        f'{plural(d["cases"], "case")} ({e(d["project"])})</option>'
         for d in usable
     )
     checks = "".join(
@@ -449,31 +603,97 @@ def eval_form(
         f"{e(label)}</label>"
         for k, label in metrics.items()
     )
-    return intro + f"""<form class="panel pad stack" method="post" action="/evals" style="max-width:820px">
+    # Every agent's tools and every dataset's warning are here; the script
+    # shows those of the agent and dataset picked.
+    tools = "".join(
+        f'<div class="ev-can" data-for-agent="{e(t["key"])}">{abilities_html(t["name"], t["abilities"])}</div>'
+        for t in targets
+    )
+    warnings = "".join(
+        f'<p class="ev-hint" data-for-dataset="{e(d["id"])}">{e(long_expected_warning(d["name"], d["long_expected"], d["cases"]))}</p>'
+        for d in usable if d.get("long_expected")
+    )
+    at_once = "".join(f'<option{" selected" if n == 4 else ""}>{n}</option>' for n in (1, 2, 4, 8))
+    return intro + f"""<form class="panel pad stack ev-form" id="eval-form" method="post" action="/evals">
 {_token_field(token)}
 <div class="pair">
 <div><label for="e-agent">Agent</label><select id="e-agent" name="agent" required>{agent_options}</select></div>
 <div><label for="e-dataset">Dataset</label><select id="e-dataset" name="dataset" required>{dataset_options}</select></div>
 </div>
-<label>Score each case by</label>
-<div class="choices" style="flex-direction:column;align-items:flex-start">{checks}
-<label for="e-judge" style="font-weight:400">Judge model, for the LLM judge</label>
-<input id="e-judge" type="text" name="judge_model" maxlength="100" placeholder="gpt-5-mini" style="max-width:320px">
-</div>
+<fieldset><legend>Score each answer by</legend>
+<div class="choices ev-choices">{checks}</div>
+{warnings}
+<div class="ev-judge"><label for="e-judge">Judge model</label>
+<input id="e-judge" type="text" name="judge_model" maxlength="100" placeholder="gpt-5-mini" class="ev-short">
+<span class="hint">A model that reads each answer and scores it from 0 to 1. Its calls cost extra.</span></div>
+</fieldset>
 <div class="pair">
-<div><label for="e-name">Name</label><input id="e-name" type="text" name="name" maxlength="100"
- placeholder="Default: the agent's name and the time"></div>
+<div><label for="e-repeats">Runs per case</label>
+<input id="e-repeats" type="number" name="repeats" min="1" max="{MAX_REPEATS}" value="{repeats}" required>
+<span class="hint">Answers vary from run to run. 5 shows which cases pass only sometimes.</span></div>
 <div><label for="e-cap">Stop after spending (USD)</label><input id="e-cap" type="text" name="max_cost_usd"
- inputmode="decimal" value="1.00" maxlength="12"><span class="hint">Leave empty for no limit.</span></div>
+ inputmode="decimal" value="1.00" maxlength="12"><span class="hint">Counts every run. Leave empty for no limit.</span></div>
+<div><label for="e-name">Name</label><input id="e-name" type="text" name="name" maxlength="100"
+ placeholder="What did you change?"><span class="hint">Leave empty for the agent's name and the time.</span></div>
+<div><label for="e-concurrency">Runs at the same time</label>
+<select id="e-concurrency" name="concurrency">{at_once}</select></div>
 </div>
-<label for="e-concurrency">Cases at once</label>
-<select id="e-concurrency" name="concurrency" style="max-width:120px">{"".join(f'<option{" selected" if n == 4 else ""}>{n}</option>' for n in (1, 2, 4, 8))}</select>
-<p class="hint">Runs use your agent as Studio imported it, with its own model and keys, and cost what its runs
-cost. Each case is recorded as a trace.</p>
-<div><button class="btn primary" type="submit"{" disabled" if busy is not None else ""}>Start eval</button></div>
+<div class="ev-block"><h3>What the eval may do</h3>{tools}</div>
+<p class="ev-estimate" id="e-estimate"><strong>{e(estimate(dataset["cases"], repeats, target["cost"]))}</strong></p>
+<div class="row-gap"><button class="btn primary" type="submit"{" disabled" if busy is not None else ""}>Start eval</button>
+<span class="soft ev-small">It uses the agent's own model and keys. Each run is recorded.</span></div>
 </form>"""
 
 
-def starting_page(run: Mapping[str, Any]) -> str:
-    return (f'<div class="head"><h1>{e(run["name"])}</h1></div><div class="notice ok" role="status">Starting the eval '
-            f'of {e(run["agent"])} on {e(run["dataset"])}. This page refreshes itself.</div>')
+MAX_REPEATS = 50
+
+
+def long_expected_warning(name: str, count: int, cases: int) -> str:
+    which = "Its expected answer is" if cases == 1 else (
+        f"{count} of the {cases} expected answers in {name} {'is' if count == 1 else 'are'}")
+    return (f"{which} long. “Contains” and “Matches exactly” pass only if the reply has that very text, word for word. "
+            f"Shorten {'it' if count == 1 else 'them'} to the few words an answer must have, or use the LLM judge.")
+
+
+def check_page(
+    *,
+    target: Mapping[str, Any],
+    dataset: Mapping[str, Any],
+    fields: Sequence[tuple[str, str]],
+    repeats: int,
+    cap: float | None,
+    warning: str | None,
+    token: str,
+    back: str,
+    missed: bool,
+) -> str:
+    """Asked before an eval starts when its tools may do harm, or its
+    scores won't mean much. ``fields`` are the form's, to post again;
+    ``missed`` says the box wasn't ticked."""
+    found = target["abilities"]
+    dangerous = list(dict.fromkeys(t.name for t in found.dangerous))
+    hidden = "".join(f'<input type="hidden" name="{e(k)}" value="{e(v)}">' for k, v in fields)
+    runs = int(dataset["cases"]) * repeats
+    tick = ""
+    if dangerous:
+        names = ", ".join(dangerous[:-1]) + (" and " if len(dangerous) > 1 else "") + dangerous[-1]
+        what = (f"{names} may be called for real in {'the run' if runs == 1 else f'each of the {fmt_int(runs)} runs'}. "
+                "Studio can't undo that.")
+    else:
+        what = "I know what this agent's tools do, and want to run them for real."
+    if found.needs_ok:
+        tick = (f'<label class="ev-tick"><input type="checkbox" name="tools_ok" value="1" required> <span>{e(what)}'
+                "</span></label>")
+    missing = '<div class="notice" role="alert">Tick the box to start the eval.</div>' if missed else ""
+    limit = f" It stops after spending {fmt_cost(cap)}." if cap is not None else " It has no spending limit."
+    advice = f'<p class="ev-hint">{e(warning)}</p>' if warning else ""
+    return f"""<div class="crumbs"><a href="/experiments">Experiments</a><span aria-hidden="true">/</span>
+<a href="{e(back)}">Run an eval</a><span aria-hidden="true">/</span><span>Check</span></div>
+<div class="head"><h1>Check before you start</h1></div>{missing}
+<form class="panel pad ev-form" method="post" action="/evals">{_token_field(token)}{hidden}
+<input type="hidden" name="checked" value="1">
+<p><strong>{e(target["name"])}</strong> on <strong>{e(dataset["name"])}</strong>:
+{e(estimate(dataset["cases"], repeats, target["cost"]))}{e(limit)}</p>
+{advice}<div class="ev-block"><h3>What the eval may do</h3>{abilities_html(target["name"], found)}</div>{tick}
+<div class="row-gap"><button class="btn primary" type="submit">Start {plural(runs, "run")}</button>
+<a class="btn" href="{e(back)}">Change something</a></div></form>"""
