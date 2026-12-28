@@ -47,8 +47,14 @@ after an experiment or dataset asks before it goes. ``POST``:
 ``/datasets/{id}/cases/delete``, ``/datasets/{id}/import``,
 ``/datasets/{id}/rename``, ``/datasets/{id}/delete``.
 
-With ``agents=``, the page can run evals on those agents (see
-:mod:`loomflow.studio._evals`).
+With ``agents=``, the page can run those agents: evals on a dataset
+(:mod:`loomflow.studio._evals`), a chat (``/try?agent=``,
+``/try/{id}``), and a recorded run again, as it was or with other
+instructions or another model (``/traces/{id}/rerun``;
+:mod:`loomflow.studio._live`). They ``POST`` to ``/try``,
+``/try/{id}/messages``, ``/stop``, ``/end``, ``/evaluate`` and
+``/approvals/{call}``, and to ``/traces/{id}/rerun``. A tool marked
+destructive waits for the person at the page, in sub-agents too.
 """
 
 from __future__ import annotations
@@ -71,9 +77,11 @@ import anyio
 import anyio.from_thread
 
 from ..serve.auth import is_loopback_host, route_path
-from . import _access, _evals, _trends
+from . import _access, _evals, _pages_try, _trends, _try
 from . import _pages as pages
 from ._assets import CSS
+from ._catalog import agent_identity
+from ._live import Live
 from ._outcomes import experiment_state, is_long_expected
 from ._queries_runs import SORTS, dumps_strict, replace_page_score
 from ._script import JS
@@ -136,7 +144,7 @@ def create_app(
     ``.loomflow/studio.db``, the file :func:`loomflow.studio.enable`
     writes by default).
 
-    ``agents`` are the agents the page may run evals on: ``Agent``
+    ``agents`` are the agents the page may run: ``Agent``
     objects, or ``"module:attribute"`` names to import. The app runs
     them in its own process, so their models need keys here.
     ``read_only=True`` hides the forms and refuses every change.
@@ -170,6 +178,8 @@ def create_app(
         agents = ()
     targets = _evals.targets(agents)
     runner = _evals.Runner(db_path, targets) if targets and not read_only else None
+    live_runs = Live(db_path, targets) if runner is not None else None
+    trying = _try.Try(live_runs, runner, token) if live_runs is not None and runner is not None else None
 
     def host_ok(headers: dict[str, str]) -> bool:
         host = headers.get("host")
@@ -180,13 +190,31 @@ def create_app(
 
     def page(
         title: str, active: str, body: str, project: str | None, store: StudioStore | None,
-        live: int | None = None,
+        live: int | None = None, reload: bool = True,
     ) -> str:
         projects = store.projects() if store is not None else []
         return pages.layout(
             title=title, active=active, body=body, project=project,
-            projects=projects, db_path=shown_path, version=__version__, live=live,
+            projects=projects, db_path=shown_path, version=__version__, live=live, reload=reload,
         )
+
+    def shown(answer: _try.Answer, store: StudioStore | None) -> _Response:
+        """An answer of the pages that run agents, as a response."""
+        if (then := answer.then) is not None:
+            return _Response(b"", then=lambda: shown(then(), store))
+        if answer.goto is not None:
+            return _redirect(answer.goto)
+        return _Response(page(answer.title, answer.active, answer.body, answer.project, store, live=answer.live,
+                              reload=answer.reload), status=answer.status)
+
+    def runs_nothing(title: str) -> _Response:
+        """Why this Studio runs no agents."""
+        why = ("This Studio is read-only." if read_only and targets else html.escape(runs_off) if runs_off else
+               "Start Studio with the agents it may run, for example "
+               "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
+               "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
+        store = StudioStore(db_path, readonly=True) if db_path.is_file() else None
+        return _Response(page(title, "agents", _pages_try.cannot_run_page(title, why), None, store))
 
     def respond(path_info: str, query: dict[str, list[str]]) -> _Response:
         def arg(name: str) -> str | None:
@@ -205,8 +233,16 @@ def create_app(
             return _Response(json.dumps({"ok": True, "db": shown_path, "exists": db_path.exists()}),
                              content_type="application/json")
         project = arg("project")
+        if path_info == "/try" or path_info.startswith("/try/"):
+            if trying is None:
+                return runs_nothing("Try an agent")
+            there = StudioStore(db_path, readonly=True) if db_path.is_file() and db_path.stat().st_size else None
+            answer = trying.page(path_info, arg)
+            if answer is not None:
+                return shown(answer, there)
+        loaded = _pages_try.loaded_html(trying.loadable(None)) if trying is not None else ""
         if not db_path.is_file():
-            return _Response(page("No runs yet", "traces", pages.empty_db(shown_path), None, None))
+            return _Response(page("No runs yet", "traces", pages.empty_db(shown_path) + loaded, None, None))
         store = StudioStore(db_path, readonly=True)
         try:
             labels = store.agent_labels()
@@ -214,7 +250,7 @@ def create_app(
             if "locked" in str(exc) or "busy" in str(exc):
                 raise
             if "no such table" in str(exc) and db_path.stat().st_size == 0:
-                return _Response(page("No runs yet", "traces", pages.empty_db(shown_path, exists=True), None, None))
+                return _Response(page("No runs yet", "traces", pages.empty_db(shown_path, exists=True) + loaded, None, None))
             return _Response(page("Can't read the file", "traces", pages.bad_db(shown_path, str(exc)), None, None),
                              status=500)
 
@@ -227,13 +263,18 @@ def create_app(
             return thread(store, path_info[len("/threads/"):] or arg("id") or "", arg, project, labels)
         if path_info.startswith("/traces/"):
             trace_id = path_info[len("/traces/"):]
-            as_json = trace_id.endswith(".json")
+            again = trace_id.endswith("/rerun")
+            trace_id = trace_id.removesuffix("/rerun")
+            as_json = trace_id.endswith(".json") and not again
             whole = arg("view") == "all"
             trace = store.get_trace(trace_id.removesuffix(".json"), contents=as_json)
             if trace is None:
                 return _Response(page("Not found", "traces", pages.not_found("Trace"), project, store), status=404)
             if as_json:
                 return _Response(dumps_strict(trace), content_type="application/json")
+            if again:
+                return (shown(trying.rerun_page(trace, store, arg), store) if trying is not None
+                        else runs_nothing("Run it again"))
             structure = None
             if trace.get("agent_key") and trace.get("agent_version"):
                 definition = store.version_definition(trace["project"], trace["agent_key"], trace["agent_version"])
@@ -258,6 +299,8 @@ def create_app(
                 around=_around(store, trace["trace_id"], arg("list")), whole=whole,
                 keep={"list": arg("list"), "text": "plain" if arg("text") == "plain" else None,
                       "then": "next" if arg("then") == "next" else None},
+                can_rerun=trying is not None and trace.get("agent_key") in targets,
+                about=_try.rerun_note(trace, store.reruns_of(trace["trace_id"])),
             )
             return _Response(page(pages.first_line(trace.get("input"), 60) or "Trace", "traces", body,
                                   trace["project"], store, live=_live(trace)))
@@ -274,6 +317,8 @@ def create_app(
                 agents, selected=selected, versions=versions, project=project, shown_version=_int(arg("version")),
                 evaluable=runner is not None and selected is not None and selected["agent_key"] in runner.targets,
             )
+            if trying is not None:
+                body += _pages_try.loaded_html(trying.loadable(store))
             return _Response(page("Agents", "agents", body, project, store))
         if path_info == "/experiments" or path_info.startswith("/experiments/"):
             return experiments(path_info, arg, project, store)
@@ -323,8 +368,9 @@ def create_app(
         found = store.find_datasets(exp["dataset"], exp["project"])
         dataset = store.get_dataset(found[0]["id"]) if found else None
         again = None
-        if runner is not None and dataset is not None and exp.get("agent_key") in runner.targets:
-            again = pages.href("/evals/new", dataset=dataset["id"], agent=exp["agent_key"],
+        ran = run.target.key if run is not None else exp.get("agent_key")
+        if runner is not None and dataset is not None and ran in runner.targets:
+            again = pages.href("/evals/new", dataset=dataset["id"], agent=ran,
                                repeats=exp["metadata"].get("repeats"))
         body = pages.experiment_page(
             exp, token=form_token, cancellable=run is not None and run.running, alive=alive,
@@ -338,22 +384,17 @@ def create_app(
         mean calling an MCP server, on the app's event loop."""
         return {
             "key": target.key, "name": target.name, "spec": target.spec,
-            "cost": store.average_cost(project, target.key) if project else None,
+            "cost": store.average_cost(project, agent_identity(target.agent)[0]) if project else None,
             "abilities": anyio.from_thread.run(_evals.abilities, target.agent),
         }
 
     def new_eval(arg: Callable[[str], str | None], project: str | None, store: StudioStore) -> _Response:
         if runner is None:
-            why = ("This Studio is read-only." if read_only and targets else html.escape(runs_off) if runs_off else
-                   "Start Studio with the agents it may run, for example "
-                   "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
-                   "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
-            body = f'<div class="head"><h1>Run an eval</h1></div><div class="panel empty"><p>{why}</p></div>'
-            return _Response(page("Run an eval", "experiments", body, project, store))
+            return runs_nothing("Run an eval")
         found = store.list_datasets(None)
         chosen = next((d for d in found if d["id"] == arg("dataset")), None) or next(
             (d for d in found if d.get("cases")), None)
-        info = [target_info(t, chosen["project"] if chosen else project, store) for t in runner.targets.values()]
+        info = [target_info(t, chosen["project"] if chosen else project, store) for t in list(runner.targets.values())]
         busy = runner.busy()
         body = pages.eval_form(
             info, found, token=token, dataset_id=chosen["id"] if chosen else None, agent_key=arg("agent"),
@@ -529,12 +570,23 @@ def create_app(
             values = form.get(name)
             return values[0].strip()[:limit] if values else ""
 
-        if not db_path.exists():
-            return _form_error("There's no Studio file to save to yet.", "/traces", status=404)
         if not hmac.compare_digest(field("token", 200).encode("utf-8", "replace"), token.encode("ascii")):
             return _form_error("This page is out of date (Studio restarted since it loaded). Reload it and try "
                                "again.", "/traces", status=403)
-        reader = StudioStore(db_path, readonly=True)
+        there = StudioStore(db_path, readonly=True) if db_path.is_file() and db_path.stat().st_size else None
+        if trying is not None and (answer := trying.post(path_info, field, there)) is not None:
+            return shown(answer, there)
+        if there is None:
+            return _form_error("There's no Studio file to save to yet.", "/traces", status=404)
+        reader = there
+        if match := re.fullmatch(rf"/traces/({_ID})/rerun", path_info):
+            trace = reader.get_trace(match[1])
+            if trace is None:
+                return _form_error("That run isn't recorded any more.", "/traces", status=404)
+            if trying is None:
+                return _form_error("This Studio can't run agents: start it with --agent.", _run_url(trace["trace_id"], field),
+                                   status=404)
+            return shown(trying.rerun(trace, reader, field), reader)
         if match := re.fullmatch(rf"/traces/({_ID})/scores", path_info):
             trace = reader.get_trace(match[1])
             if trace is None:
@@ -712,6 +764,8 @@ def create_app(
                 elif message["type"] == "lifespan.shutdown":
                     if runner is not None:
                         await runner.aclose()
+                    if live_runs is not None:
+                        await live_runs.aclose()
                     await send({"type": "lifespan.shutdown.complete"})
                     return
         if scope["type"] != "http":

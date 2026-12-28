@@ -554,6 +554,59 @@ _EVALS = """
 """
 
 # Trying an agent from the page.
-_TRY = ""
+_TRY = """
+.try-small { font-size: 13px; line-height: 1.6; }
+.try-form { max-width: 860px; }
+.stack .try-short { max-width: 340px; }
+.try-how { margin-top: 18px; }
+.try-can { display: flex; flex-direction: column; gap: 6px; font-size: 14px; line-height: 1.5; }
+.stack > .try-can { margin: 8px 0 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.try-can ul { margin: 0; }
+.stack .hint strong { color: var(--ink); }
+.stack label.choice { display: flex; gap: 8px; align-items: baseline; font-size: 14px; font-weight: 400; color: var(--body); padding: 6px 0; }
+.stack label.choice input { flex: none; width: 16px; height: 16px; transform: translateY(2px); accent-color: var(--indigo); }
+html:not(.js) .try-keys { display: none; }
+.try-message { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised);
+  max-height: 260px; overflow: auto; }
+.try-notes { margin: 4px 0; padding: 0 0 0 16px; border-left: 3px solid var(--madder); list-style: none; display: flex;
+  flex-direction: column; gap: 6px; font-size: 14px; line-height: 1.5; }
+.try-change { margin: 6px 0; }
+.try-change > summary { font-size: 14px; font-weight: 600; padding: 6px 0; }
+.try-change > .stack { padding: 8px 0 10px; }
+.try-toolbox { max-width: 980px; }
+.turns.try-turns:empty, .try-asks:empty, .row-gap[data-part="next"]:empty { display: none; }
+.try-turns .turn-head form { margin-left: auto; }
+.try-turns .btn.small { min-height: 30px; }
+.try-turns .notice { display: flex; flex-direction: column; gap: 4px; }
+.try-turns .hint { font-size: 13px; color: var(--soft); }
+.try-turns .answer pre.code, .try-turns .answer .text { max-height: 220px; overflow: auto; }
+.try-answers { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.7; color: var(--soft); overflow-wrap: anywhere; }
+.try-asks { display: flex; flex-direction: column; gap: 14px; max-width: 980px; }
+.try-ask { border-color: var(--madder); box-shadow: inset 3px 0 0 var(--madder); }
+.try-ask h2 { overflow-wrap: anywhere; }
+.try-ask h2 strong { font-weight: inherit; }
+.try-args { margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.try-args div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.try-args dt { font-size: 13px; color: var(--soft); }
+.try-args .short { display: grid; grid-template-columns: minmax(90px, auto) minmax(0, 1fr); gap: 4px 16px; align-items: baseline; }
+.try-args .short dd { font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.try-args dd { margin: 0; min-width: 0; }
+.try-args pre.code { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.try-answer { display: flex; flex-wrap: wrap; gap: 10px 28px; align-items: center; }
+.try-answer input[type="text"] { min-height: 40px; width: min(300px, 100%); padding: 8px 10px; border: 1px solid var(--control);
+  border-radius: 8px; background: var(--raised); color: var(--ink); font: inherit; font-size: 14px; }
+.try-answer form:last-child { flex: 1 1 320px; }
+.try-composer { display: flex; flex-direction: column; gap: 10px; max-width: 980px; }
+.try-composer .hint { font-size: 13px; color: var(--faint); }
+.stack textarea#try-say, .stack textarea#r-message { font-family: var(--sans); font-size: 15px; }
+.try-loaded { max-width: 760px; }
+.try-login { max-width: 460px; margin: 8vh auto; }
+.try-login input[type="password"] { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--control);
+  border-radius: 8px; background: var(--raised); color: var(--ink); font: inherit; }
+@media (max-width: 720px) {
+  .try-answer .btn { flex: 1 1 auto; justify-content: center; }
+  .try-answer form, .try-answer input[type="text"] { width: 100%; }
+}
+"""
 
 CSS = _BASE + _RUNS + _EVALS + _TRY

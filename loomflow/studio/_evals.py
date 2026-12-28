@@ -44,6 +44,8 @@ class Target:
     name: str
     spec: str | None
     agent: Any
+    # What was changed on the page, for a version that's in nobody's code.
+    changed: str | None = None
 
 
 def targets(agents: Iterable[Any] | Mapping[str, Any]) -> dict[str, Target]:
@@ -109,11 +111,13 @@ ToolCheck = Literal["runs", "asks", "refused", "policy"]
 class ToolUse:
     """A tool an eval may call, and what the agent's permissions make
     of a call: it ``runs``, ``asks`` the approval handler, is
-    ``refused``, or a ``policy`` of the user's own decides."""
+    ``refused``, or a ``policy`` of the user's own decides.
+    ``asked`` is set when the policy itself said to ask."""
 
     name: str
     destructive: bool
     check: ToolCheck
+    asked: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,13 +192,13 @@ async def _tools_of(agent: Any) -> AgentTools:
             problem = f"can't reach {', '.join(sorted(down))}"
         inner = getattr(inner, "_base", None)
     tools = [
-        ToolUse(d.name, bool(getattr(d, "destructive", False)), await _check(agent, d))
+        ToolUse(d.name, bool(getattr(d, "destructive", False)), *await _check(agent, d))
         for d in sorted(defs, key=lambda d: (not getattr(d, "destructive", False), d.name))
     ]
     return AgentTools(name, tuple(tools), problem)
 
 
-async def _check(agent: Any, tool: Any) -> ToolCheck:
+async def _check(agent: Any, tool: Any) -> tuple[ToolCheck, bool]:
     from ..core.types import ToolCall
     from ..eval import EVAL_USER_ID
     from ..security.permissions import AllowAll, PerUserPermissions, StandardPermissions
@@ -204,14 +208,14 @@ async def _check(agent: Any, tool: Any) -> ToolCheck:
     if type(policy) is PerUserPermissions:
         policy = policy._policies.get(EVAL_USER_ID, policy._default)
     if policy is None or type(policy) not in (AllowAll, StandardPermissions):
-        return "policy"
+        return "policy", False
     destructive = bool(getattr(tool, "destructive", False))
     decision = await policy.check(ToolCall(tool=tool.name, destructive=destructive), context={}, user_id=EVAL_USER_ID)
     if decision.allow:
-        return "runs"
+        return "runs", False
     if decision.ask and getattr(agent, "_approval_handler", None) is not None:
-        return "asks"
-    return "refused"
+        return "asks", True
+    return "refused", bool(decision.ask)
 
 
 def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
@@ -370,7 +374,8 @@ class Runner:
         recorder = _state.recorder_for(settings)
         # Only this task's context: the eval and its runs record to the
         # file the page shows, under the id the page already links to.
-        _state.scope_var.set(_state.Scope(enabled=True, project=project, settings=settings))
+        about = {"studio.changed": run.target.changed} if run.target.changed else {}
+        _state.scope_var.set(_state.Scope(enabled=True, project=project, settings=settings, metadata=about))
         _state.next_experiment_var.set(run.id)
 
         def stopped(reason: str) -> None:

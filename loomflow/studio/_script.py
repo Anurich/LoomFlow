@@ -24,14 +24,25 @@ _RUNS = """
     old.querySelectorAll("details").forEach(function (d) { open.push(d.open); });
     old.querySelectorAll("pre, .scroll").forEach(function (p) { tops.push(p.scrollTop); });
     var top = old.scrollTop;
+    // What someone is typing in it stays too.
+    var typed = [];
+    old.querySelectorAll("input[id], textarea[id]").forEach(function (f) {
+      if (f.value !== f.defaultValue) typed.push([f.id, f.value]);
+    });
+    var caret = focused && doc.activeElement.selectionStart;
     old.replaceWith(fresh);
+    typed.forEach(function (t) { var f = doc.getElementById(t[0]); if (f && fresh.contains(f)) f.value = t[1]; });
     if (keep) {
       fresh.querySelectorAll("details").forEach(function (d, i) { if (open[i]) d.open = true; });
       fresh.querySelectorAll("pre, .scroll").forEach(function (p, i) { if (tops[i]) p.scrollTop = tops[i]; });
       if (fresh.matches("details")) fresh.open = old.open;
       fresh.scrollTop = top;
     }
-    if (focused && doc.getElementById(focused)) doc.getElementById(focused).focus({ preventScroll: true });
+    if (focused && doc.getElementById(focused)) {
+      var back = doc.getElementById(focused);
+      back.focus({ preventScroll: true });
+      if (typeof caret === "number" && back.setSelectionRange) back.setSelectionRange(caret, caret);
+    }
   }
 
   function load(url, keep, done) {
@@ -194,6 +205,37 @@ _EVALS = """
 })();
 """
 
-_TRY = ""
+# The chat page: Enter sends, the newest line stays in view while you are
+# at the bottom, and a changed prompt can be copied. _RUNS refreshes it.
+_TRY = """
+(() => {
+  const box = document.getElementById("try-say");
+  const form = document.getElementById("try-form");
+  if (box && form) {
+    box.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      const send = document.querySelector('[type="submit"][form="try-form"], #try-form [type="submit"]');
+      if (send && !send.disabled && box.value.trim()) form.requestSubmit(send);
+    });
+  }
+  const copy = document.querySelector("[data-copy]");
+  if (copy && navigator.clipboard) {
+    copy.hidden = false;
+    copy.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(document.getElementById(copy.dataset.copy).value);
+      copy.textContent = "Copied";
+    });
+  }
+  const turns = document.querySelector(".try-turns");
+  if (!turns) return;
+  const page = document.scrollingElement;
+  let following = true;
+  const bottom = () => { if (following) page.scrollTop = page.scrollHeight; };
+  addEventListener("scroll", () => { following = page.scrollHeight - page.scrollTop - innerHeight < 80; }, { passive: true });
+  new MutationObserver(bottom).observe(document.getElementById("main"), { childList: true, subtree: true });
+  bottom();
+})();
+"""
 
 JS = _RUNS + _EVALS + _TRY

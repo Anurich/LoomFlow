@@ -159,6 +159,26 @@ class RunQueries:
         now = time.time()
         return [_trace_row(r, now) for r in rows]
 
+    def reruns_of(self, trace_id: str, limit: int = 5) -> list[dict[str, Any]]:
+        """The runs "Run again" made from this one, newest first."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM traces WHERE metadata LIKE '%studio.rerun_of%'"
+                " AND json_extract(metadata, '$.\"studio.rerun_of\"') = ? ORDER BY started_at DESC LIMIT ?",
+                (trace_id, limit),
+            ).fetchall()
+        now = time.time()
+        return [_trace_row(r, now) for r in rows]
+
+    def earlier_turns(self, trace: Mapping[str, Any]) -> int:
+        """How many runs of its conversation came before this one."""
+        with self._read() as conn:
+            found = conn.execute(
+                "SELECT COUNT(*) FROM traces WHERE session_id = ? AND +project = ? AND started_at < ?",
+                (trace["session_id"], trace["project"], trace["started_at"]),
+            ).fetchone()
+        return int(found[0])
+
     def filter_options(self, project: str | None) -> dict[str, list[str]]:
         """The agents, users and models seen, for the filter menus: at
         most :data:`MENU` of each, in order."""
@@ -283,6 +303,19 @@ class RunQueries:
         with self._read() as conn:
             return {r[0]: r[1] for r in conn.execute("SELECT agent_key, name FROM agents").fetchall()}
 
+    @staticmethod
+    def _tried(conn: sqlite3.Connection) -> set[tuple[str, str, int]]:
+        """The versions that only ever ran as "Change and run again":
+        ``(project, agent key, version)``. They are in nobody's code."""
+        rows = conn.execute(
+            "WITH tried AS (SELECT DISTINCT project, agent_key, agent_version FROM traces"
+            " WHERE metadata LIKE '%\"studio.changed\"%' AND agent_version IS NOT NULL)"
+            " SELECT * FROM tried v WHERE NOT EXISTS (SELECT 1 FROM traces t WHERE t.project = v.project"
+            " AND t.agent_key = v.agent_key AND t.agent_version = v.agent_version"
+            " AND COALESCE(t.metadata, '') NOT LIKE '%\"studio.changed\"%')"
+        ).fetchall()
+        return {(r[0], r[1], r[2]) for r in rows}
+
     def list_agents(self, project: str | None) -> list[dict[str, Any]]:
         clause, args = ("WHERE a.project = ?", [project]) if project else ("", [])
         week_ago = time.time() - 7 * 86400
@@ -292,6 +325,13 @@ class RunQueries:
                 " WHERE v.project = a.project AND v.agent_key = a.agent_key) AS current"
                 f" FROM agents a {clause} ORDER BY a.last_seen DESC", args,
             ).fetchall()
+            tried = self._tried(conn)
+            newest = {
+                (p, key): next((v[0] for v in conn.execute(
+                    "SELECT version FROM agent_versions WHERE project = ? AND agent_key = ? ORDER BY version DESC",
+                    (p, key)) if (p, key, v[0]) not in tried), None)
+                for p, key in {(p, key) for p, key, _ in tried}
+            }
             week = {
                 (p, r[0]): r[1]
                 for p in {r["project"] for r in rows}
@@ -300,7 +340,8 @@ class RunQueries:
                     " AND experiment_id IS NULL GROUP BY agent_key", (p, week_ago),
                 ).fetchall()
             }
-        return [{**dict(r), "runs_week": week.get((r["project"], r["agent_key"]), 0)} for r in rows]
+        return [{**dict(r), "runs_week": week.get((r["project"], r["agent_key"]), 0),
+                 "current": newest.get((r["project"], r["agent_key"])) or r["current"]} for r in rows]
 
     def agent_versions(self, project: str, agent_key: str) -> list[dict[str, Any]]:
         """Each version, newest first, with its run count and error rate
@@ -313,6 +354,7 @@ class RunQueries:
                 "SELECT * FROM agent_versions WHERE project = ? AND agent_key = ? ORDER BY version DESC",
                 (project, agent_key),
             ).fetchall()
+            tried = self._tried(conn)
             runs = {
                 r[0]: (r[1], r[2] or 0)
                 for r in conn.execute(
@@ -339,6 +381,7 @@ class RunQueries:
                 "runs": int(runs.get(r["version"], (0, 0))[0]),
                 "errors": int(runs.get(r["version"], (0, 0))[1]),
                 "scores": means.get(r["version"], {}),
+                "tried": (project, agent_key, r["version"]) in tried,
             }
             for r in rows
         ]

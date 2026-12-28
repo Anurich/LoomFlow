@@ -172,6 +172,8 @@ def trace_page(
     around: Mapping[str, Any] | None = None,
     keep: Mapping[str, Any] | None = None,
     whole: bool = False,
+    can_rerun: bool = False,
+    about: str = "",
 ) -> str:
     """The page of one run. ``selected`` is the step the address asks
     for; ``contents`` is what the steps on the page recorded (see
@@ -180,7 +182,9 @@ def trace_page(
     (``datasets``, most recently used first); ``notice`` is HTML
     confirming what was just saved. ``around`` is the run's place in
     the list it was opened from; ``keep`` holds the address's other
-    parameters (``list``, ``text``, ``then``), kept by every link."""
+    parameters (``list``, ``text``, ``then``), kept by every link.
+    ``can_rerun``: its agent is loaded. ``about`` is HTML on the runs
+    made from this one."""
     now = time.time()
     keep = {k: v for k, v in (keep or {}).items() if v}
     base = f"/traces/{quote(trace['trace_id'])}"
@@ -225,9 +229,10 @@ def trace_page(
 <span aria-hidden="true">/</span><span class="mono">{e(trace["trace_id"][:12])}</span>{_place(around, keep)}</div>
 <div class="head"><h1>{e(title)}</h1><div class="row-gap">
 {views}
+{f'<a class="btn small" href="{e(base)}/rerun">Run again</a>' if can_rerun else ""}
 <a class="btn small" href="{compare}">Compare with…</a>
 <a class="btn small" href="{href(base + ".json")}">JSON</a></div></div>
-<dl class="meta" data-part="meta">{_meta(trace, name, now)}</dl>
+<dl class="meta" data-part="meta">{_meta(trace, name, now)}</dl>{about}
 <div data-part="state">{_state(trace, ordered, now)}{_problem_notice(trace, problem, link)}</div>
 {_review_bar(trace, token=token, keys=score_keys, datasets=datasets, notice=notice, keep=keep,
              span=selected if picked else None, around=around,
