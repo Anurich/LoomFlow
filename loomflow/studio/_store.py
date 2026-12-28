@@ -74,7 +74,7 @@ CREATE INDEX IF NOT EXISTS traces_by_agent ON traces (project, agent_key, agent_
 CREATE INDEX IF NOT EXISTS traces_by_user ON traces (project, user_id);
 CREATE INDEX IF NOT EXISTS traces_by_model ON traces (project, model);
 CREATE INDEX IF NOT EXISTS traces_for_trends ON traces (project, started_at, experiment_id, status,
-    duration_ms, cost_usd, tokens_in, tokens_out, agent_key);
+    duration_ms, cost_usd, tokens_in, tokens_out, agent_key, tool_errors, heartbeat_at);
 CREATE TABLE IF NOT EXISTS spans (
     span_id TEXT PRIMARY KEY,
     trace_id TEXT NOT NULL,
