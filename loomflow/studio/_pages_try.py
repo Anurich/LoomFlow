@@ -61,7 +61,7 @@ def tools_html(name: str, found: Any, *, own_handler: bool) -> str:
     if asks:
         items.append(f"Waits for your OK each time: {names_html(asks)}")
     if free:
-        items.append(f"Runs without asking: {names_html(free)}")
+        items.append(f"Runs without asking, unless you choose to be asked before every tool: {names_html(free)}")
     if unknown:
         items.append(f"The agent's own permissions decide: {names_html(unknown)}")
     if refused:
