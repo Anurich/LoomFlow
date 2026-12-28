@@ -730,15 +730,18 @@ def _review_bar(
 <div><label for="d-expected">Expected output</label>
 <textarea id="d-expected" name="expected" rows="6">{e(text(case[1]))}</textarea></div>
 </div>
-<p class="hint">Edit the output into the answer the agent should give: evals compare outputs with it.</p>
+<p class="hint">Keep only the few words an answer must have, such as “30 days”. “Contains” looks for this very text in the
+reply, so a whole answer rarely passes. To compare whole answers, use the LLM judge.</p>
 <div class="row-gap"><button class="btn primary small" type="submit">Add to dataset</button><a href="#">Cancel</a></div>
 </form>
 </section>"""
 
 
-def added_notice(dataset: Mapping[str, Any]) -> str:
+def added_notice(dataset: Mapping[str, Any], *, updated: bool = False) -> str:
+    """``updated``: the run was in the dataset already, so its case changed."""
     count = len(dataset.get("cases") or [])
-    return (f'Added to <a href="/datasets/{e(quote(dataset["id"]))}">{e(dataset["name"])}</a>, '
+    done = "This run was already there; updated its case in" if updated else "Added to"
+    return (f'{done} <a href="/datasets/{e(quote(dataset["id"]))}">{e(dataset["name"])}</a>, '
             f'which has {plural(count, "case")}.')
 
 

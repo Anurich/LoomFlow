@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS traces_by_session ON traces (session_id);
 CREATE INDEX IF NOT EXISTS traces_by_agent ON traces (project, agent_key, agent_version);
 CREATE INDEX IF NOT EXISTS traces_by_user ON traces (project, user_id);
 CREATE INDEX IF NOT EXISTS traces_by_model ON traces (project, model);
+CREATE INDEX IF NOT EXISTS traces_by_experiment ON traces (experiment_id, case_key)
+    WHERE experiment_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS traces_for_trends ON traces (project, started_at, experiment_id, status,
     duration_ms, cost_usd, tokens_in, tokens_out, agent_key, tool_errors, heartbeat_at);
 CREATE TABLE IF NOT EXISTS spans (
@@ -289,6 +291,22 @@ def _team(definition: Mapping[str, Any]) -> tuple[Any, ...]:
         if e["source"] in nodes and e["target"] in nodes
     )
     return tuple(labels), tuple(edges)
+
+
+def _sum_up(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What a case's row says about its runs: the mean of each score,
+    how many failed, and the first one's answer."""
+    values: dict[str, list[float]] = {}
+    for run in runs:
+        for name, value in run["scores"].items():
+            values.setdefault(name, []).append(float(value))
+    errors = [run["error"] for run in runs if run["error"]]
+    return {
+        "output": runs[0]["output"],
+        "run_id": runs[0]["run_id"],
+        "scores": {name: sum(v) / len(v) for name, v in values.items()},
+        "error": f"{len(errors)} of {len(runs)} runs: {errors[0]}" if errors else None,
+    }
 
 
 def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
@@ -600,6 +618,10 @@ class StudioStore(StudioQueries):
 
     @staticmethod
     def add_experiment_case(conn: sqlite3.Connection, case: Mapping[str, Any]) -> None:
+        """Record a case's result. With ``trial`` set it is one run of a
+        case that runs several times: it joins the case's ``trials``,
+        and the row then sums up the runs so far."""
+        trial = case.get("trial")
         trace_id = case.get("trace_id")
         if trace_id is None and case.get("run_id"):
             found = conn.execute(
@@ -609,18 +631,37 @@ class StudioStore(StudioQueries):
         if trace_id is None:
             # A run that raised has no run id to go by.
             found = conn.execute(
-                "SELECT trace_id FROM traces WHERE experiment_id = ? AND case_key = ?"
-                " ORDER BY started_at DESC LIMIT 1",
+                "SELECT trace_id, metadata FROM traces WHERE experiment_id = ? AND case_key = ?"
+                " ORDER BY started_at DESC",
+                (case["experiment_id"], case["case_key"]),
+            ).fetchall()
+            trace_id = next(
+                (r["trace_id"] for r in found
+                 if trial is None or (_loads(r["metadata"]) or {}).get("eval.trial") == trial),
+                None,
+            )
+        trials: str | None = None
+        if trial is not None:
+            row = conn.execute(
+                "SELECT trials FROM experiment_cases WHERE experiment_id = ? AND case_key = ?",
                 (case["experiment_id"], case["case_key"]),
             ).fetchone()
-            trace_id = found["trace_id"] if found is not None else None
+            runs = [t for t in (_loads(row["trials"]) if row is not None else None) or [] if t["trial"] != trial]
+            runs.append({
+                "trial": trial, "trace_id": trace_id, "run_id": case.get("run_id"), "output": case.get("output"),
+                "scores": dict(case.get("scores") or {}), "error": case.get("error"),
+            })
+            runs.sort(key=lambda t: int(t["trial"]))
+            trials = _dumps(runs)
+            case = {**case, **_sum_up(runs)}
+            trace_id = runs[0]["trace_id"]
         conn.execute(
             "INSERT OR REPLACE INTO experiment_cases (experiment_id, case_key, position, input,"
-            " expected, output, trace_id, run_id, scores, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " expected, output, trace_id, run_id, scores, error, trials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 case["experiment_id"], case["case_key"], case["position"], case.get("input"),
                 case.get("expected"), case.get("output"), trace_id, case.get("run_id"),
-                _dumps(case.get("scores") or {}), case.get("error"),
+                _dumps(case.get("scores") or {}), case.get("error"), trials,
             ),
         )
 
@@ -636,6 +677,61 @@ class StudioStore(StudioQueries):
         conn.execute("DELETE FROM scores WHERE id = ?", (score_id,))
 
     @staticmethod
+    def delete_experiment(conn: sqlite3.Connection, exp_id: str) -> int:
+        """Delete an experiment with its cases, and its runs with their
+        steps, scores and search entries. Returns how many runs."""
+        ids = "SELECT trace_id FROM traces WHERE experiment_id = ?"
+        for table in ("spans", "scores"):
+            conn.execute(f"DELETE FROM {table} WHERE trace_id IN ({ids})", (exp_id,))
+        if _has_table(conn, "search_docs"):
+            # The index goes stale, not wrong, where this SQLite can't change it.
+            with suppress(sqlite3.OperationalError):
+                conn.execute(
+                    f"DELETE FROM search WHERE rowid IN (SELECT doc FROM search_docs WHERE trace_id IN ({ids}))",
+                    (exp_id,),
+                )
+            conn.execute(f"DELETE FROM search_docs WHERE trace_id IN ({ids})", (exp_id,))
+        deleted = conn.execute("DELETE FROM traces WHERE experiment_id = ?", (exp_id,)).rowcount
+        conn.execute("DELETE FROM experiment_cases WHERE experiment_id = ?", (exp_id,))
+        conn.execute("DELETE FROM experiments WHERE id = ?", (exp_id,))
+        return deleted
+
+    @staticmethod
+    def add_dataset(conn: sqlite3.Connection, project: str, name: str) -> str:
+        """The id of the dataset ``name`` in ``project``, created if new."""
+        row = conn.execute("SELECT id FROM datasets WHERE project = ? AND name = ?", (project, name)).fetchone()
+        if row is not None:
+            return str(row["id"])
+        dataset_id = "ds_" + secrets.token_hex(8)
+        conn.execute(
+            "INSERT INTO datasets (id, project, name, created_at) VALUES (?, ?, ?, ?)",
+            (dataset_id, project, name, time.time()),
+        )
+        return dataset_id
+
+    @staticmethod
+    def rename_dataset(conn: sqlite3.Connection, dataset_id: str, name: str) -> bool:
+        """Rename a dataset, and name it so in the experiments run on it,
+        which are compared by dataset name. ``False`` when its project
+        already has a dataset called ``name``."""
+        row = conn.execute("SELECT project, name FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+        if row is None:
+            return False
+        try:
+            conn.execute("UPDATE datasets SET name = ? WHERE id = ?", (name, dataset_id))
+        except sqlite3.IntegrityError:
+            return False
+        conn.execute(
+            "UPDATE experiments SET dataset = ? WHERE project = ? AND dataset = ?", (name, row["project"], row["name"])
+        )
+        return True
+
+    @staticmethod
+    def delete_dataset(conn: sqlite3.Connection, dataset_id: str) -> None:
+        conn.execute("DELETE FROM dataset_cases WHERE dataset_id = ?", (dataset_id,))
+        conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+
+    @staticmethod
     def add_dataset_case(
         conn: sqlite3.Connection,
         *,
@@ -646,25 +742,50 @@ class StudioStore(StudioQueries):
         trace_id: str | None,
     ) -> str:
         """Add a case to the dataset named ``dataset`` in ``project``
-        (created if new). Returns the dataset's id."""
-        row = conn.execute(
-            "SELECT id FROM datasets WHERE project = ? AND name = ?", (project, dataset)
-        ).fetchone()
-        now = time.time()
-        if row is None:
-            dataset_id = "ds_" + secrets.token_hex(8)
-            conn.execute(
-                "INSERT INTO datasets (id, project, name, created_at) VALUES (?, ?, ?, ?)",
-                (dataset_id, project, dataset, now),
-            )
-        else:
-            dataset_id = str(row["id"])
+        (created if new); a run already in it has its case updated.
+        Returns the dataset's id."""
+        dataset_id = StudioStore.add_dataset(conn, project, dataset)
+        if trace_id is not None:
+            row = conn.execute(
+                "SELECT id FROM dataset_cases WHERE dataset_id = ? AND trace_id = ?", (dataset_id, trace_id)
+            ).fetchone()
+            if row is not None:
+                StudioStore.save_case(conn, dataset_id, input=input, expected=expected, case_id=row["id"])
+                return dataset_id
+        StudioStore.save_case(conn, dataset_id, input=input, expected=expected, trace_id=trace_id)
+        return dataset_id
+
+    @staticmethod
+    def save_case(
+        conn: sqlite3.Connection,
+        dataset_id: str,
+        *,
+        input: str,
+        expected: str | None,
+        case_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> bool:
+        """Change the dataset's case ``case_id``, or add a case (under
+        that id, or one made from it if another dataset uses it). Returns whether it was
+        already there."""
+        if case_id is not None:
+            # Ids are unique in the file: a case whose id another dataset
+            # uses gets this one, so that importing it again finds it.
+            own_id = f"{case_id}.{dataset_id.removeprefix('ds_')}"
+            for known in (case_id, own_id):
+                if conn.execute(
+                    "UPDATE dataset_cases SET input = ?, expected = ? WHERE id = ? AND dataset_id = ?",
+                    (input, expected, known, dataset_id),
+                ).rowcount:
+                    return True
+            if conn.execute("SELECT 1 FROM dataset_cases WHERE id = ?", (case_id,)).fetchone() is not None:
+                case_id = own_id
         conn.execute(
             "INSERT INTO dataset_cases (id, dataset_id, input, expected, trace_id, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            ("case_" + secrets.token_hex(8), dataset_id, input, expected, trace_id, now),
+            (case_id or "case_" + secrets.token_hex(8), dataset_id, input, expected, trace_id, time.time()),
         )
-        return dataset_id
+        return False
 
     @staticmethod
     def delete_dataset_case(conn: sqlite3.Connection, dataset_id: str, case_id: str) -> None:

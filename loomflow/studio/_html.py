@@ -159,14 +159,11 @@ def layout(
     projects: Sequence[str],
     db_path: str,
     version: str,
-    refresh: int | None = None,
     live: int | None = None,
 ) -> str:
-    """The page around ``body``. ``refresh`` reloads it every that many
-    seconds (an eval's page while it runs). ``live`` does so only for
-    browsers without scripts; with one, the page's script fetches it
-    that often instead and swaps in the parts that changed (elements
-    with ``data-part``)."""
+    """The page around ``body``. ``live``: what it shows is still
+    changing. The page's script fetches it again every that many
+    seconds; without scripts the browser reloads it."""
     def item(path: str, label: str, key: str) -> str:
         current = ' aria-current="page"' if key == active else ""
         return f'<a class="item" href="{href(path, project=project)}"{current}>{e(label)}</a>'
@@ -190,9 +187,7 @@ def layout(
         else ""
     )
     chosen = project or ("All projects" if len(projects) > 1 else projects[0] if projects else "About this file")
-    reload = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
-    if live:
-        reload += f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>'
+    reload = f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>' if live else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>

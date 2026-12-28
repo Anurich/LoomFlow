@@ -5,12 +5,22 @@ are in :mod:`loomflow.studio._store`."""
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+import statistics
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
+from ._outcomes import LONG_EXPECTED, case_runs, count_outcomes, score_means
 from ._queries_runs import RunQueries
-from ._sql import _has_table, _loads
+from ._sql import _has_column, _has_table, _loads
+
+
+def _summed_up(cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    return {
+        "runs_done": sum(len(case_runs(c)) for c in cases),
+        "outcomes": count_outcomes(cases),
+        "means": score_means(cases),
+    }
 
 
 class StudioQueries(RunQueries):
@@ -20,51 +30,95 @@ class StudioQueries(RunQueries):
         raise NotImplementedError
 
     def list_experiments(self, project: str | None) -> list[dict[str, Any]]:
+        """Every experiment, newest first, summed up: ``cases`` and
+        ``runs_done`` count what is recorded so far, ``outcomes`` how the
+        cases did, ``means`` each metric's mean over them."""
         clause, args = ("WHERE project = ?", [project]) if project else ("", [])
         with self._read() as conn:
-            rows = conn.execute(
-                "SELECT e.*, (SELECT COUNT(*) FROM experiment_cases c WHERE c.experiment_id = e.id) AS cases"
-                f" FROM experiments e {clause} ORDER BY started_at DESC",
+            rows = conn.execute(f"SELECT * FROM experiments {clause} ORDER BY started_at DESC", args).fetchall()
+            # Of a case's runs only the scores and errors, not the answers.
+            trials = (
+                "(SELECT json_group_array(json_object('scores', json_extract(t.value, '$.scores'),"
+                " 'error', json_extract(t.value, '$.error'))) FROM json_each(c.trials) t)"
+                if _has_column(conn, "experiment_cases", "trials")
+                else "NULL"
+            )
+            cases: dict[str, list[dict[str, Any]]] = {}
+            for c in conn.execute(
+                "SELECT c.experiment_id, c.scores, c.error,"
+                f" CASE WHEN {'c.trials' if trials != 'NULL' else 'NULL'} IS NULL THEN NULL ELSE {trials} END AS trials"
+                " FROM experiment_cases c JOIN experiments e ON e.id = c.experiment_id"
+                f" {'WHERE e.project = ?' if project else ''} ORDER BY c.position",
                 args,
-            ).fetchall()
-        return [{**dict(r), "summary": _loads(r["summary"]), "metadata": _loads(r["metadata"])} for r in rows]
+            ).fetchall():
+                cases.setdefault(c["experiment_id"], []).append(
+                    {"scores": _loads(c["scores"]) or {}, "error": c["error"], "trials": _loads(c["trials"])}
+                )
+            return [
+                {
+                    **dict(r),
+                    "summary": _loads(r["summary"]),
+                    "metadata": _loads(r["metadata"]),
+                    "cases": len(cases.get(r["id"], ())),
+                    "activity": self._activity(conn, r["id"]) if r["ended_at"] is None else None,
+                    **_summed_up(cases.get(r["id"], ())),
+                }
+                for r in rows
+            ]
+
+    @staticmethod
+    def _activity(conn: sqlite3.Connection, exp_id: str) -> dict[str, Any]:
+        """The last signs of life of an experiment that hasn't ended."""
+        beat = "MAX(CASE WHEN status = 'running' THEN heartbeat_at END)" if _has_column(
+            conn, "traces", "heartbeat_at") else "NULL"
+        row = conn.execute(
+            "SELECT MAX(MAX(started_at), COALESCE(MAX(ended_at), 0)) AS last_at,"
+            " SUM(status = 'running') AS running,"
+            f" MAX(CASE WHEN status = 'running' THEN started_at END) AS running_since, {beat} AS heartbeat_at"
+            " FROM traces WHERE experiment_id = ?",
+            (exp_id,),
+        ).fetchone()
+        return dict(row)
 
     def get_experiment(self, exp_id: str) -> dict[str, Any] | None:
+        """An experiment with its cases in order. Each case, and each of
+        its ``trials``, has its run's ``duration_ms`` and ``cost_usd``;
+        a case with trials has their means."""
         with self._read() as conn:
             row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
             if row is None:
                 return None
-            cases = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM experiment_cases WHERE experiment_id = ? ORDER BY position", (exp_id,)
             ).fetchall()
-            durations = {
-                r["trace_id"]: r["duration_ms"]
+            measured = {
+                r["trace_id"]: {"duration_ms": r["duration_ms"], "cost_usd": r["cost_usd"]}
                 for r in conn.execute(
                     "SELECT trace_id, duration_ms, cost_usd FROM traces WHERE experiment_id = ?", (exp_id,)
                 ).fetchall()
             }
-            costs = {
-                r["trace_id"]: r["cost_usd"]
-                for r in conn.execute(
-                    "SELECT trace_id, cost_usd FROM traces WHERE experiment_id = ?", (exp_id,)
-                ).fetchall()
-            }
-        exp = {
+            activity = self._activity(conn, exp_id) if row["ended_at"] is None else None
+        nothing = {"duration_ms": None, "cost_usd": None}
+        cases: list[dict[str, Any]] = []
+        for r in rows:
+            case = {**dict(r), "scores": _loads(r["scores"]) or {}, **measured.get(r["trace_id"], nothing)}
+            # An older file has no trials column.
+            case["trials"] = [
+                {**t, **measured.get(t.get("trace_id"), nothing)} for t in _loads(case.get("trials")) or []
+            ]
+            for key in ("duration_ms", "cost_usd") if case["trials"] else ():
+                values = [t[key] for t in case["trials"] if t[key] is not None]
+                case[key] = statistics.fmean(values) if values else None
+            cases.append(case)
+        return {
             **dict(row),
             "summary": _loads(row["summary"]) or {},
             "metadata": _loads(row["metadata"]) or {},
             "agent_definition": _loads(row["agent_definition"]),
+            "activity": activity,
+            "cases": cases,
+            **_summed_up(cases),
         }
-        exp["cases"] = [
-            {
-                **dict(c),
-                "scores": _loads(c["scores"]) or {},
-                "duration_ms": durations.get(c["trace_id"]),
-                "cost_usd": costs.get(c["trace_id"]),
-            }
-            for c in cases
-        ]
-        return exp
 
     def average_cost(self, project: str, agent_key: str) -> float | None:
         """What one run of ``agent_key`` cost on average, over its last
@@ -78,15 +132,18 @@ class StudioQueries(RunQueries):
         return None if row is None or row[0] is None else float(row[0])
 
     def previous_experiment(self, exp: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The run of the same dataset, in the same project, that
-        started last before ``exp``."""
+        """The experiment to compare ``exp`` with: the last one before it
+        on the same dataset, in the same project, that finished (else
+        the last one)."""
         with self._read() as conn:
-            row = conn.execute(
-                "SELECT id, name, started_at FROM experiments WHERE project = ? AND dataset = ? AND id != ?"
-                " AND started_at < ? ORDER BY started_at DESC LIMIT 1",
+            rows = conn.execute(
+                "SELECT id, name, started_at, ended_at, summary FROM experiments WHERE project = ? AND dataset = ?"
+                " AND id != ? AND started_at < ? ORDER BY started_at DESC",
                 (exp["project"], exp["dataset"], exp["id"], exp["started_at"]),
-            ).fetchone()
-        return None if row is None else dict(row)
+            ).fetchall()
+        finished = (r for r in rows if r["ended_at"] is not None and "stopped" not in (_loads(r["summary"]) or {}))
+        row = next(finished, rows[0] if rows else None)
+        return None if row is None else {k: row[k] for k in ("id", "name", "started_at")}
 
     def list_datasets(self, project: str | None) -> list[dict[str, Any]]:
         clause, args = ("WHERE d.project = ?", [project]) if project else ("", [])
@@ -95,6 +152,8 @@ class StudioQueries(RunQueries):
                 return []
             rows = conn.execute(
                 "SELECT d.*, (SELECT COUNT(*) FROM dataset_cases c WHERE c.dataset_id = d.id) AS cases,"
+                " (SELECT COUNT(*) FROM dataset_cases c WHERE c.dataset_id = d.id"
+                f" AND (LENGTH(TRIM(c.expected)) > {LONG_EXPECTED} OR INSTR(TRIM(c.expected), CHAR(10)))) AS long_expected,"
                 " (SELECT MAX(created_at) FROM dataset_cases c WHERE c.dataset_id = d.id) AS updated_at"
                 f" FROM datasets d {clause} ORDER BY d.name",
                 args,

@@ -1,250 +1,373 @@
-"""Two runs side by side: what went in, what came out, and the first
-step where they went different ways."""
+"""Two experiments side by side: what changed, in words, then case by
+case with both answers."""
 
 from __future__ import annotations
 
-import json
-import re
-from collections import Counter
+import statistics
 from collections.abc import Mapping, Sequence
-from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import quote
 
-from ._html import e, first_line, fmt_cost, fmt_int, fmt_ms, fmt_ts, href, pretty, version_tag
-from ._pages_run import _ordered, _step_name
-from ._pages_runs import run_status
-from ._show import call_text
+from ._html import _num, current, e, first_line, fmt_cost, fmt_ms, fmt_ts, href
+from ._outcomes import (
+    VERDICTS,
+    CaseChange,
+    Verdict,
+    case_outcome,
+    case_runs,
+    compare_cases,
+    experiment_state,
+    run_outcome,
+    score_means,
+    telling_run,
+    word_diff,
+)
+from ._pages_evals import CASES_PER_PAGE, case_tag, pager, plural, run_link, text_block, trial_list
 
-MAX_WORDS = 6_000
-"""Words (and gaps) compared in one text; past them it is shown as it is."""
-MAX_STEPS = 400
-"""Steps of each run lined up."""
-_ALIKE = 0.3
-"""Texts that share less than this aren't marked up: nearly all of it
-would be, and it reads better plain."""
-
-Run = Mapping[str, Any]
-Step = Mapping[str, Any]
+SHOWN: dict[str, tuple[Verdict, ...]] = {
+    "all": VERDICTS,
+    "changed": ("worse", "mixed", "better"),
+    "regressed": ("worse",),
+    "improved": ("better",),
+    "single": ("only_a", "only_b"),
+}
+"""The ``show=`` filters."""
 
 
-# ---- words -----------------------------------------------------------------
+def _change(old: float | None, new: float | None, *, lower_better: bool = False, fmt: str = "{:+.2f}") -> str:
+    if old is None or new is None:
+        return '<span class="soft">can\'t compare</span>'
+    delta = new - old
+    if abs(delta) < 0.005:
+        return '<span class="soft">no change</span>'
+    word = "better" if (delta < 0) is lower_better else "worse"
+    return f'<span class="{word}">{e(fmt.format(delta))} {word}</span>'
 
 
-def word_diff(a: str, b: str) -> tuple[str, str] | None:
-    """Both texts as HTML with the words only one of them has marked
-    ``<del>`` / ``<ins>``; ``None`` when they are too long or have too
-    little in common for that to help."""
-    left, right = re.findall(r"\s+|\w+|[^\w\s]", a), re.findall(r"\s+|\w+|[^\w\s]", b)
-    if len(left) > MAX_WORDS or len(right) > MAX_WORDS:
+def _ratio(old: float | None, new: float | None, *, floor: float) -> float | None:
+    """How many times ``old`` a cost or time is now: 1.0 when the change
+    is under ``floor`` or 5%, which is noise; ``None`` if unknown."""
+    if old is None or new is None or (not old and new >= floor):
         return None
-    match = SequenceMatcher(None, left, right, autojunk=len(left) + len(right) > 4000)
-    if match.ratio() < _ALIKE:
-        return None
-    out_a: list[str] = []
-    out_b: list[str] = []
-    for op, a0, a1, b0, b1 in match.get_opcodes():
-        old, new = "".join(left[a0:a1]), "".join(right[b0:b1])
-        if op == "equal":
-            out_a.append(e(old))
-            out_b.append(e(new))
-            continue
-        if old:
-            out_a.append(f"<del>{e(old)}</del>")
-        if new:
-            out_b.append(f"<ins>{e(new)}</ins>")
-    return "".join(out_a), "".join(out_b)
+    return 1.0 if abs(new - old) < floor or abs(new - old) / old < 0.05 else new / old
 
 
-def _texts(title: str, a: Any, b: Any) -> str:
-    """One recorded text of both runs."""
-    ta = a if isinstance(a, str) else "" if a is None else pretty(a)
-    tb = b if isinstance(b, str) else "" if b is None else pretty(b)
-    if not ta and not tb:
+def _ratio_cell(ratio: float | None, more: str, less: str) -> str:
+    if ratio is None:
+        return '<span class="soft">can\'t compare</span>'
+    if ratio == 1.0:
+        return '<span class="soft">about the same</span>'
+    if ratio >= 2:
+        return f'<span class="worse">{ratio:.1f} times</span>'
+    return f'<span class="worse">{ratio - 1:.0%} {more}</span>' if ratio > 1 else (
+        f'<span class="better">{1 - ratio:.0%} {less}</span>')
+
+
+def _ratio_words(ratio: float | None, verb: str, *, times: str, more: str, less: str) -> str:
+    """The same for the summary, which mentions only a change of 20% or more."""
+    if ratio is None or 0.8 < ratio < 1.2:
         return ""
-    if ta == tb:
-        return (f'<section class="panel pad" aria-label="{title}"><h2>{title} <span class="faint">the same in both</span></h2>'
-                f'<div class="text">{e(ta)}</div></section>')
-    marked = word_diff(ta, tb) if ta and tb else None
-    note = "" if marked or not (ta and tb) else ' <span class="faint">too different to mark word by word</span>'
-    left, right = marked or (e(ta), e(tb))
-    empty = '<span class="faint">(nothing)</span>'
-    return f"""<section class="panel pad" aria-label="{title}"><h2>{title}{note}</h2>
-<div class="pair"><div><h3>Run A</h3><div class="text" tabindex="0">{left or empty}</div></div>
-<div><h3>Run B</h3><div class="text" tabindex="0">{right or empty}</div></div></div></section>"""
+    if ratio >= 2:
+        return f"{verb} {ratio:.1f} times {times}"
+    return f"{verb} {ratio - 1:.0%} {more}" if ratio > 1 else f"{verb} {1 - ratio:.0%} {less}"
 
 
-# ---- steps -----------------------------------------------------------------
+def _mean(cases: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    values = [r[key] for c in cases for r in case_runs(c) if r.get(key) is not None]
+    return statistics.fmean(values) if values else None
 
 
-def _steps(run: Run) -> list[Step]:
-    """The steps worth lining up: turns only group others."""
-    return [s for s, _ in _ordered(run["spans"]) if s["kind"] not in ("turn", "span")]
+def _median_time(cases: Sequence[Mapping[str, Any]]) -> float | None:
+    values = [r["duration_ms"] for c in cases for r in case_runs(c) if r.get("duration_ms") is not None]
+    return statistics.median(values) if values else None
 
 
-def _key(step: Step) -> tuple[str, str]:
-    # A model call is a model call, whichever model answered it.
-    return step["kind"], "" if step["kind"] == "model" else step["name"]
+def _errored(cases: Sequence[Mapping[str, Any]]) -> int:
+    return sum(1 for c in cases for r in case_runs(c) if r.get("error"))
 
 
-def _same(a: Any, b: Any) -> bool:
-    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+def compare_page(a: Mapping[str, Any], b: Mapping[str, Any], *, show: str = "all", page: int = 0) -> str:
+    """``b`` (the newer) compared with ``a``."""
+    changes = compare_cases(a["cases"], b["cases"])
+    name_a, name_b = a["name"], b["name"]
+    if name_a == name_b:  # tell them apart by when they ran
+        name_a, name_b = f"{name_a} ({fmt_ts(a['started_at'])})", f"{name_b} ({fmt_ts(b['started_at'])})"
+    counts = {key: sum(1 for c in changes if c.verdict in verdicts) for key, verdicts in SHOWN.items()}
+    both = [c for c in changes if c.a is not None and c.b is not None]
+    # Averages over the cases both ran: others would tilt them.
+    cases_a = [c.a for c in both if c.a is not None]
+    cases_b = [c.b for c in both if c.b is not None]
+    means_a, means_b = score_means(cases_a), score_means(cases_b)
+    metrics = list(dict.fromkeys([*means_b, *means_a]))
+    several = max(int((x.get("metadata") or {}).get("repeats") or 1) for x in (a, b)) > 1
 
-
-def _difference(a: Step, b: Step, root: bool) -> str | None:
-    """How two steps that line up differ, or ``None``."""
-    ca, cb = a.get("content") or {}, b.get("content") or {}
-    kind = a["kind"]
-    if (a.get("status") or "ok") != (b.get("status") or "ok"):
-        return f'{a.get("status") or "ok"} in A, {b.get("status") or "ok"} in B'
-    if kind == "tool":
-        if not _same(ca.get("args"), cb.get("args")):
-            return "different arguments"
-        if not _same([ca.get("result"), ca.get("error")], [cb.get("result"), cb.get("error")]):
-            return "different result"
-    elif kind == "model":
-        ma, mb = (a.get("attributes") or {}).get("model"), (b.get("attributes") or {}).get("model")
-        if ma != mb:
-            return "different model"
-
-        def asked(c: Mapping[str, Any]) -> list[Any]:
-            return [(x.get("tool"), x.get("args")) for x in c.get("tool_calls") or []]
-
-        if not _same(asked(ca), asked(cb)):
-            return "asked for different tools"
-        if ca.get("reply") != cb.get("reply"):
-            return "different reply"
-    elif root:
-        return None  # its input and output are compared above
-    elif kind == "event":
-        return None if _same(ca, cb) else "different details"
-    elif not _same(ca.get("input"), cb.get("input")):
-        return "different input"
-    elif not _same(ca.get("output"), cb.get("output")):
-        return "different output"
-    return None
-
-
-def line_up(a: Sequence[Step], b: Sequence[Step]) -> list[tuple[Step | None, Step | None, str | None]]:
-    """Both runs' steps in order, matched by kind and name, each row
-    with how its two sides differ (``None``: they don't)."""
-    keys_a, keys_b = [_key(s) for s in a], [_key(s) for s in b]
-    rows: list[tuple[Step | None, Step | None, str | None]] = []
-    for op, a0, a1, b0, b1 in SequenceMatcher(None, keys_a, keys_b, autojunk=False).get_opcodes():
-        if op == "equal":
-            rows += [(x, y, _difference(x, y, x.get("parent_id") is None))
-                     for x, y in zip(a[a0:a1], b[b0:b1], strict=True)]
-        else:
-            rows += [(x, None, "only in A") for x in a[a0:a1]]
-            rows += [(None, y, "only in B") for y in b[b0:b1]]
-    return rows
-
-
-def _step_cell(run: Run, step: Step | None) -> str:
-    if step is None:
-        return '<td class="absent"></td>'
-    content, kind = step.get("content") or {}, step["kind"]
-    url = f'{href("/traces/" + quote(run["trace_id"]), span=step["span_id"])}#s-{e(step["span_id"])}'
-    if kind == "tool":
-        name, more = call_text(step["name"], content.get("args"), 120), content.get("error") or content.get("result")
-    elif kind == "model":
-        name = _step_name(step)
-        calls = content.get("tool_calls") or []
-        more = content.get("reply") or ("asks for " + ", ".join(str(c.get("tool")) for c in calls) if calls else "")
-    elif step.get("parent_id") is None:
-        name, more = step["name"], ""
-    else:
-        name, more = step["name"], content.get("output") or content.get("data")
-    said = first_line(more if isinstance(more, str) else json.dumps(more, ensure_ascii=False, default=str), 140) if more else ""
-    css = "k-error" if step.get("status") == "error" else f"k-{e(kind)}"
-    return (f'<td><div class="cmp-step"><span class="dot {css}" aria-hidden="true"></span>'
-            f'<a class="{"mono" if kind in ("tool", "model") else ""}" href="{url}">{e(name)}</a>'
-            f'<span class="faint">{e(fmt_ms(step.get("duration_ms")) if kind != "event" else "")}</span></div>'
-            f'{f"<div class=soft>{e(said)}</div>" if said else ""}</td>')
-
-
-# ---- the page --------------------------------------------------------------
-
-
-def _delta(a: float | None, b: float | None, show: Any) -> str:
-    """B against A in words: ``0.8 s less``."""
-    if a is None or b is None:
-        return ""
-    if show(a) == show(b):
-        return "the same"
-    share = f" ({abs(b - a) / a:.0%})" if a and abs(b - a) / a < 10 else ""
-    return f'{show(abs(b - a))} {"more" if b > a else "less"}{share}'
-
-
-def _tools_used(run: Run) -> str:
-    counts = Counter(s["name"] for s in run["spans"] if s["kind"] == "tool")
-    return ", ".join(f"{n} ×{c}" if c > 1 else n for n, c in counts.items()) or "none"
-
-
-def _root(run: Run) -> Mapping[str, Any]:
-    root = next((s for s in run["spans"] if s.get("parent_id") is None and s["kind"] != "event"), None)
-    return (root.get("content") or {}) if root is not None else {}
-
-
-def compare_runs_page(a: Run, b: Run, *, agent_labels: Mapping[str, str]) -> str:
-    def name(run: Run) -> str:
-        label = agent_labels.get(run.get("agent_key") or "", run.get("name") or "run")
-        return f"{e(label)}{version_tag(run.get('agent_version'))}"
-
-    def tokens(run: Run) -> int:
-        return (run.get("tokens_in") or 0) + (run.get("tokens_out") or 0)
-
-    def head(run: Run, letter: str) -> str:
-        return (f'<th><a href="{href("/traces/" + quote(run["trace_id"]))}">Run {letter}</a> '
-                f'<span class="faint">{e(fmt_ts(run["started_at"]))}</span></th>')
-
-    steps_a, steps_b = _steps(a), _steps(b)
-    models_a, models_b = (sum(1 for s in x if s["kind"] == "model") for x in (steps_a, steps_b))
-    facts = [
-        ("Agent", name(a), name(b), "" if name(a) == name(b) else "different"),
-        ("Model", e(a.get("model")), e(b.get("model")), "" if a.get("model") == b.get("model") else "different"),
-        ("Status", run_status(a), run_status(b), "" if run_status(a) == run_status(b) else "different"),
-        ("Time", e(fmt_ms(a.get("duration_ms"))), e(fmt_ms(b.get("duration_ms"))),
-         _delta(a.get("duration_ms"), b.get("duration_ms"), fmt_ms)),
-        ("Cost", e(fmt_cost(a.get("cost_usd"))), e(fmt_cost(b.get("cost_usd"))),
-         _delta(a.get("cost_usd"), b.get("cost_usd"), fmt_cost)),
-        ("Tokens", fmt_int(tokens(a)), fmt_int(tokens(b)), _delta(tokens(a), tokens(b), fmt_int)),
-        ("Model calls", fmt_int(models_a), fmt_int(models_b), _delta(models_a, models_b, fmt_int)),
-        ("Tools called", e(_tools_used(a)), e(_tools_used(b)), "" if _tools_used(a) == _tools_used(b) else "different"),
+    cost_a, cost_b = _mean(cases_a, "cost_usd"), _mean(cases_b, "cost_usd")
+    time_a, time_b = _median_time(cases_a), _median_time(cases_b)
+    cost, time = _ratio(cost_a, cost_b, floor=1e-7), _ratio(time_a, time_b, floor=50.0)
+    spent = [w for w in (_ratio_words(cost, "cost", times="as much", more="more", less="less"),
+                         _ratio_words(time, "took", times="as long", more="longer", less="less time")) if w]
+    rows = [
+        (e(m), _num(round(means_a[m], 2)) if m in means_a else "", _num(round(means_b[m], 2)) if m in means_b else "",
+         _change(means_a.get(m), means_b.get(m)))
+        for m in metrics
     ]
-    fact_rows = "".join(f'<tr><th scope="row">{k}</th><td>{x}</td><td>{y}</td><td class="soft">{e(d) or "the same"}</td></tr>'
-                        for k, x, y, d in facts)
-    rows = line_up(steps_a[:MAX_STEPS], steps_b[:MAX_STEPS])
-    first = next((i for i, r in enumerate(rows) if r[2]), None)
-    lines = []
-    for i, (x, y, why) in enumerate(rows):
-        here = i == first
-        mark = f'<span class="{"first-diff" if here else "soft"}">{"First difference: " if here else ""}{e(why)}</span>' if why else ""
-        lines.append(f'<tr{" id=first-difference" if here else ""}{" class=differs" if why else ""}>'
-                     f"{_step_cell(a, x)}{_step_cell(b, y)}<td>{mark}</td></tr>")
-    jump = ("Every step is the same in both." if first is None else
-            f'{fmt_int(sum(1 for r in rows if r[2]))} of {fmt_int(len(rows))} rows differ. '
-            '<a href="#first-difference">Go to the first difference</a>')
-    if max(len(steps_a), len(steps_b)) > MAX_STEPS:
-        jump += f" Only the first {MAX_STEPS} steps of each run are compared."
-    root_a, root_b = _root(a), _root(b)
+    if cost_a or cost_b:
+        rows.append(("cost per run", fmt_cost(cost_a), fmt_cost(cost_b), _ratio_cell(cost, "more", "less")))
+    if time_a is not None and time_b is not None:
+        rows.append(("typical time per run", fmt_ms(time_a), fmt_ms(time_b), _ratio_cell(time, "longer", "less")))
+    errors = _errored(cases_a), _errored(cases_b)
+    if any(errors):
+        rows.append(("runs that errored", str(errors[0]), str(errors[1]),
+                     _change(float(errors[0]), float(errors[1]), lower_better=True, fmt="{:+.0f}")))
+    table = "".join(
+        f'<tr><td>{label}</td><td class="num">{e(old)}</td><td class="num"><strong>{e(new)}</strong></td><td>{cell}</td></tr>'
+        for label, old, new, cell in rows
+    )
 
-    def text(run: Run, root: Mapping[str, Any], key: str) -> Any:
-        return root[key] if root.get(key) is not None else run.get(key)
+    shown = [c for c in changes if c.verdict in SHOWN.get(show, SHOWN["all"])]
+    base = {"a": a["id"], "b": b["id"]}
+    chips = [("all", "All"), ("changed", "Changed"), ("regressed", "Got worse"), ("improved", "Got better"),
+             *([("single", "In one only")] if counts["single"] else [])]
+    tabs = "".join(
+        f'<a class="chip" href="{href("/experiments/compare", **base, show=key if key != "all" else None)}"'
+        f"{current(key == show)}>{label} {counts[key]}</a>"
+        for key, label in chips
+    )
+    start = min(page, max(len(shown) - 1, 0) // CASES_PER_PAGE) * CASES_PER_PAGE
+    listed = "".join(
+        _change_row(c, name_a, name_b, open_=len(changes) == 1) for c in shown[start:start + CASES_PER_PAGE]
+    ) or f'<p class="ev-none">{_NOTHING.get(show, "No cases to show.")}</p>'
+    pages = pager(start // CASES_PER_PAGE, len(shown),
+                  lambda n: href("/experiments/compare", **base, show=show if show != "all" else None, page=n))
 
-    return f"""<div class="crumbs"><a href="{href("/traces", project=b["project"])}">Traces</a>
-<span aria-hidden="true">/</span><span>Compare</span></div>
-<div class="head"><h1>Two runs compared</h1><div class="row-gap">
-<a class="btn small" href="{href("/compare", a=b["trace_id"], b=a["trace_id"])}">Swap A and B</a>
-<a class="btn small" href="{href("/traces", project=a["project"], agent=a.get("agent_key"), compare=a["trace_id"])}">Pick another B</a></div></div>
-<div class="panel scroll"><table class="cmp-facts"><thead><tr><td></td>{head(a, "A")}{head(b, "B")}<th>B against A</th></tr></thead>
-<tbody>{fact_rows}</tbody></table></div>
-{_texts("Input", text(a, root_a, "input"), text(b, root_b, "input"))}
-{_texts("Reply", text(a, root_a, "output"), text(b, root_b, "output"))}
-<section class="panel scroll" aria-label="Steps"><div class="panel-head"><h2>Steps</h2><span class="soft">{jump}</span></div>
-<table class="cmp-steps"><thead><tr><th>Run A</th><th>Run B</th><th>Difference</th></tr></thead><tbody>{"".join(lines)}</tbody></table></section>"""
+    def head(exp: Mapping[str, Any], name: str) -> str:
+        version = f"agent v{exp['agent_version']}, " if exp.get("agent_version") else ""
+        return (f'<th class="num"><a href="{href("/experiments/" + quote(exp["id"]))}">{e(name)}</a>'
+                f'<div class="ev-sub">{e(version)}{e(fmt_ts(exp["started_at"]))}</div></th>')
+
+    summary = _summary(name_a, name_b, changes=changes, means_a=means_a, means_b=means_b, spent=spent)
+    chance = ""
+    if (counts["regressed"] or counts["improved"]) and not several:
+        chance = ('<p class="ev-small soft">Each case ran once, and answers vary from run to run, so a change in a case or '
+                  "two can be chance. Set “Runs per case” to 5 or so to be surer.</p>")
+    return f"""<div class="crumbs"><a href="{href("/experiments", project=b["project"])}">Experiments</a>
+<span aria-hidden="true">/</span><span>{e(b["dataset"])}</span></div>
+<div class="head"><div class="ev-title"><h1>{e(name_b)} compared with {e(name_a)}</h1></div>
+<a class="btn" href="{href("/experiments/compare", a=b["id"], b=a["id"])}">Swap the two</a></div>
+{_warnings(a, b, name_a, name_b, changes)}
+<div class="ev-summary"><p class="ev-line"><strong>{e(summary[0])}</strong></p>
+{f"<p>{e(summary[1])}</p>" if summary[1] else ""}{chance}</div>
+<section class="panel scroll" aria-label="Averages"><table class="ev-avg"><thead><tr><th>Average</th>{head(a, name_a)}
+{head(b, name_b)}<th>Change</th></tr></thead><tbody>{table}</tbody></table></section>
+<div class="head"><h2>Cases</h2><div class="row-gap">{tabs}</div></div>
+<div class="panel ev-cases">{listed}{pages}</div>"""
 
 
-def compare_problem(message: str) -> str:
-    return f"""<div class="head"><h1>Compare two runs</h1></div>
-<div class="panel empty"><p>{e(message)}</p><p><a href="/traces?compare=pick">Pick two runs from the list</a></p></div>"""
+_NOTHING = {
+    "regressed": "No case got worse.",
+    "improved": "No case got better.",
+    "changed": "No case's scores changed.",
+}
+
+
+def _warnings(
+    a: Mapping[str, Any], b: Mapping[str, Any], name_a: str, name_b: str, changes: Sequence[CaseChange]
+) -> str:
+    """What makes the comparison less than like for like."""
+    notes = []
+    if a["dataset"] != b["dataset"]:
+        notes.append(f"These ran on different datasets, {a['dataset']} and {b['dataset']}.")
+    for exp, name in ((a, name_a), (b, name_b)):
+        state = experiment_state(exp)
+        if state.key == "running":
+            notes.append(f"{name} is still running.")
+        elif state.key == "stopped":
+            notes.append(f"{name} stopped before it finished.")
+    only_a = sum(1 for c in changes if c.verdict == "only_a")
+    only_b = sum(1 for c in changes if c.verdict == "only_b")
+    if only_a or only_b:
+        parts = [f"{plural(n, 'case')} ran only in {name}" for n, name in ((only_a, name_a), (only_b, name_b)) if n]
+        notes.append(f"{' and '.join(parts)}. {'It is' if only_a + only_b == 1 else 'They are'} listed below but left "
+                     "out of the counts and averages.")
+    edited = sum(1 for c in changes if c.edited)
+    if edited:
+        notes.append(f"{plural(edited, 'case')} had {'its' if edited == 1 else 'their'} input or expected answer edited "
+                     "between the two.")
+    return "".join(f'<div class="notice">{e(n)}</div>' for n in notes)
+
+
+def _summary(
+    name_a: str,
+    name_b: str,
+    *,
+    changes: Sequence[CaseChange],
+    means_a: Mapping[str, float],
+    means_b: Mapping[str, float],
+    spent: Sequence[str],
+) -> tuple[str, str]:
+    """The comparison in words: the cases, then the averages."""
+    count = {v: sum(1 for c in changes if c.verdict == v) for v in ("worse", "better", "mixed", "same")}
+    if not sum(count.values()):
+        return "The two have no case in common, so there is nothing to compare.", ""
+    better, worse = plural(count["better"], "case"), plural(count["worse"], "case")
+    if count["better"] and count["worse"]:
+        first = f"{name_b} did better on {better} and worse on {count['worse']}."
+    elif count["better"] or count["worse"]:
+        good = bool(count["better"])
+        first = f"{name_b} did {'better' if good else 'worse'} on {better if good else worse} and {'worse' if good else 'better'} on none."
+    else:
+        first = "No case got better or worse." if not count["mixed"] else f"{name_b} is neither clearly better nor worse."
+    if count["mixed"]:
+        first += f" {plural(count['mixed'], 'case')} moved both ways, up on one score and down on another."
+    if count["same"]:
+        first += f" {count['same']} scored the same."
+    moves = []
+    for metric in [m for m in means_b if m in means_a][:3]:
+        old, new = round(means_a[metric], 2), round(means_b[metric], 2)
+        moves.append(f"{metric} stayed at {_num(new)}" if old == new else
+                     f"{metric} went {'up' if new > old else 'down'} from {_num(old)} to {_num(new)}")
+    second = f"On average {_listed(moves)}." if moves else ""
+    if spent:
+        second += f" A run {' and '.join(spent)}."
+    return first, second.strip()
+
+
+def _listed(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+_VERDICTS: dict[Verdict, str] = {
+    "worse": '<span class="worse">got worse</span>',
+    "better": '<span class="better">got better</span>',
+    "mixed": '<span class="ev-some">mixed</span>',
+    "same": '<span class="soft">same</span>',
+}
+
+
+def _marked(pieces: Sequence[tuple[str, bool]]) -> str:
+    out = []
+    for text, differs in pieces:
+        if not differs:
+            out.append(e(text))
+            continue
+        # The space before a word isn't part of the difference.
+        word = text.lstrip()
+        out.append(f"{e(text[:len(text) - len(word)])}<mark>{e(word)}</mark>")
+    return "".join(out)
+
+
+def _side(case: Mapping[str, Any] | None, name: str, answer: str, shown: int) -> str:
+    """One experiment's answer to the case, the one its run ``shown`` gave."""
+    if case is None:
+        return f'<div class="ev-side"><h3>{e(name)}</h3><p class="soft">Didn\'t run this case.</p></div>'
+    runs = case_runs(case)
+    run = runs[shown]
+    error = f'<p class="ev-error">{e(run["error"])}</p>' if run.get("error") else ""
+    text = f'<div class="ev-text">{answer}</div>' if answer else ("" if error else '<p class="soft">It gave no answer.</p>')
+    more = ""
+    if len(runs) > 1:
+        how = {"passed": "passed", "errored": "errored", "unscored": "wasn't scored"}.get(run_outcome(run), "failed")
+        more = f"<details><summary>All {len(runs)} runs</summary>{trial_list(case)}</details>"
+        text = f'<p class="soft ev-small">Run {shown + 1}, which {how}:</p>{error}{text}'
+        error = ""
+    return (f'<div class="ev-side"><div class="ev-trial"><h3>{e(name)}</h3>{case_tag(case)}{run_link(run)}</div>'
+            f"{error}{text}{more}</div>")
+
+
+def _change_row(change: CaseChange, name_a: str, name_b: str, *, open_: bool) -> str:
+    a, b, case = change.a, change.b, change.case
+    scores_a, scores_b = (a or {}).get("scores") or {}, (b or {}).get("scores") or {}
+    names = list(dict.fromkeys([*scores_b, *scores_a]))
+
+    def was_now(old: str, new: str) -> str:
+        return f"{old} <span class=\"faint\">to</span> <strong>{new}</strong>"
+
+    def value(scores: Mapping[str, Any], side: Mapping[str, Any] | None, name: str) -> str:
+        if name in scores:
+            return e(_num(round(scores[name], 2)))
+        return "error" if side and side.get("error") else "none"
+
+    if a is None or b is None:
+        verdict = f'<span class="soft">only in {e(first_line(name_b if a is None else name_a, 30))}</span>'
+        brief = "".join(f"<span>{e(n)} <strong>{value(scores_b or scores_a, case, n)}</strong></span>" for n in names)
+    else:
+        verdict = _VERDICTS[change.verdict]
+        brief = "".join(
+            f"<span>{e(n)} "
+            + (was_now(value(scores_a, a, n), value(scores_b, b, n)) if scores_a.get(n) != scores_b.get(n)
+               else f"<strong>{value(scores_b, b, n)}</strong>") + "</span>"
+            for n in names
+        ) or ("<span>errored in both</span>" if a.get("error") and b.get("error") else "")
+
+    # Of several runs, the ones that show the change.
+    good = {"worse": True, "better": False}.get(change.verdict)
+    at_a = telling_run(a, good=good) if a else 0
+    at_b = telling_run(b, good=None if good is None else not good) if b else 0
+
+    def said(side: Mapping[str, Any], at: int) -> str:
+        run = case_runs(side)[at]
+        if run.get("error"):
+            return f'<span class="ev-error">{e(first_line(run["error"], 110))}</span>'
+        return f"<q>{e(first_line(run.get('output'), 110))}</q>" if run.get("output") else "no answer"
+
+    if a is None or b is None or change.verdict == "same":
+        sub = f"<span>{said(case, 0)}</span>"
+    else:
+        sub = f'<span class="ev-own">Was {said(a, at_a)}</span><span class="ev-own">Now {said(b, at_b)}</span>'
+        if len(case_runs(a)) > 1 or len(case_runs(b)) > 1:
+            old, new = case_outcome(a), case_outcome(b)
+            sub = f"<span>Passed {old.passed} of {old.runs}, now {new.passed} of {new.runs}.</span> {sub}"
+
+    text_a = str(case_runs(a)[at_a].get("output") or "") if a else ""
+    text_b = str(case_runs(b)[at_b].get("output") or "") if b else ""
+    note = ""
+    if a is not None and b is not None and text_a and text_b:
+        diff = word_diff(text_a, text_b)
+        answer_a, answer_b = _marked(diff.a), _marked(diff.b)
+        note = {"same": "Both gave the same answer.", "all": "The answers have few words in common, so none are marked.",
+                "long": "The answers are too long to mark what differs."}.get(
+                    diff.note, "Marked words are not in the other answer.")
+    else:
+        answer_a, answer_b = e(text_a), e(text_b)
+
+    def moved(name: str) -> str:
+        if (a or {}).get("error") and name not in scores_a:
+            return '<span class="better">no error now</span>'
+        if (b or {}).get("error") and name not in scores_b:
+            return '<span class="worse">an error now</span>'
+        return _change(scores_a.get(name), scores_b.get(name))
+
+    rows = "".join(
+        f'<tr><td>{e(n)}</td><td class="num">{value(scores_a, a, n) if a else ""}</td>'
+        f'<td class="num"><strong>{value(scores_b, b, n) if b else ""}</strong></td>'
+        f"<td>{moved(n) if a and b else ''}</td></tr>"
+        for n in names
+    )
+    each = " per run" if len(case_runs(case)) > 1 else ""
+    if any(x and x.get("cost_usd") for x in (a, b)):
+        rows += (f'<tr><td>cost{each}</td><td class="num">{fmt_cost(a["cost_usd"]) if a else ""}</td>'
+                 f'<td class="num"><strong>{fmt_cost(b["cost_usd"]) if b else ""}</strong></td><td></td></tr>')
+    if any(x and x.get("duration_ms") is not None for x in (a, b)):
+        rows += (f'<tr><td>time{each}</td><td class="num">{fmt_ms(a["duration_ms"]) if a else ""}</td>'
+                 f'<td class="num"><strong>{fmt_ms(b["duration_ms"]) if b else ""}</strong></td><td></td></tr>')
+
+    asked = [text_block("Input", case.get("input")), text_block("Expected answer", case.get("expected"))]
+    if change.edited and a is not None and b is not None:
+        # Both versions of each, so an edit is easy to see.
+        asked = [
+            text_block(title if (a.get(key) or "") == (b.get(key) or "") else f"{title} in {name}", side.get(key))
+            for key, title in (("input", "Input"), ("expected", "Expected answer"))
+            for side, name in ((a, name_a), (b, name_b))
+            if side is b or (a.get(key) or "") != (b.get(key) or "")
+        ]
+    return (
+        f'<details class="ev-case" id="case-{e(case["case_key"])}"{" open" if open_ else ""}><summary>'
+        f'<span class="ev-verdict">{verdict}</span><span class="ev-main">'
+        f'<span class="ev-input">{e(first_line(case.get("input"), 200)) or "(empty input)"}</span>'
+        f'<span class="ev-sub">{sub}</span></span><span class="ev-scores">{brief}</span></summary>'
+        f'<div class="ev-body"><div class="ev-sides">{"".join(asked)}</div><div class="ev-sides">{_side(a, name_a, answer_a, at_a)}{_side(b, name_b, answer_b, at_b)}</div>'
+        f'{f"<p class={chr(34)}ev-small soft{chr(34)}>{note}</p>" if note else ""}'
+        f'<div class="scroll"><table class="ev-scoretable"><thead><tr><th>Score</th><th class="num">{e(first_line(name_a, 40))}</th>'
+        f'<th class="num">{e(first_line(name_b, 40))}</th><th>Change</th></tr></thead><tbody>{rows}</tbody></table></div>'
+        "</div></details>"
+    )
