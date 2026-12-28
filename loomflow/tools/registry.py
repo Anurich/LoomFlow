@@ -21,6 +21,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from ..core.errors import ConfigError
 from ..core.types import ToolDef, ToolEvent, ToolResult
+from ..studio import _hooks as _studio
 
 _PRIMITIVE_TO_JSON_SCHEMA: dict[type, str] = {
     str: "string",
@@ -548,6 +549,7 @@ class InProcessToolHost:
         try:
             output = await registered.execute(args)
         except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         return ToolResult.success(call_id=call_id, output=output)
 

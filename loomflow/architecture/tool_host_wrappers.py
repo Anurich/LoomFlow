@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from ..core.types import ToolDef, ToolEvent, ToolResult
+from ..studio import _hooks as _studio
 
 if TYPE_CHECKING:
     from ..core.protocols import ToolHost
@@ -93,6 +94,7 @@ class ExtendedToolHost:
             try:
                 output = await extra.execute(args)
             except Exception as exc:  # noqa: BLE001
+                _studio.raised(exc)
                 return ToolResult.from_exception(call_id, exc)
             if isinstance(output, ToolResult):
                 # The extra's fn already built a ToolResult — pass

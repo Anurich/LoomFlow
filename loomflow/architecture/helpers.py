@@ -276,8 +276,25 @@ async def text_only_model_call(
     (critics, planners, classifiers) must NOT be schema-constrained.
     """
     mdl = model if model is not None else deps.model
-    started_at = _studio.now()
+    with _studio.text_call(
+        step_name, mdl, messages, effort=deps.effort, output_schema=output_schema
+    ) as recorded:
+        text, usage = await _text_only_model_call(
+            deps, step_name, messages, mdl, recorded, output_schema=output_schema
+        )
+        recorded.done(text=text, usage=usage)
+    return text, usage
 
+
+async def _text_only_model_call(
+    deps: Dependencies,
+    step_name: str,
+    messages: list[Message],
+    mdl: Model,
+    recorded: Any,
+    *,
+    output_schema: Any | None,
+) -> tuple[str, Usage]:
     if not deps.streaming and hasattr(mdl, "complete"):
         if deps.fast_runtime:
             text, _tool_calls, usage, _finish_reason = await mdl.complete(
@@ -292,7 +309,7 @@ async def text_only_model_call(
             text, _tool_calls, usage, _finish_reason = (
                 await deps.runtime.step(  # type: ignore[func-returns-value]
                     step_name,
-                    mdl.complete,
+                    recorded.track(mdl.complete),
                     messages,
                     tools=None,
                     output_schema=output_schema,
@@ -301,10 +318,6 @@ async def text_only_model_call(
                     prompt_caching=deps.prompt_caching,
                 )
             )
-        _studio.model_call(
-            None, model=getattr(mdl, "name", None), messages=messages,
-            text=text, usage=usage, started_at=started_at,
-        )
         return text, usage
 
     text_parts: list[str] = []
@@ -312,7 +325,7 @@ async def text_only_model_call(
 
     chunks = deps.runtime.stream_step(
         step_name,
-        mdl.stream,
+        recorded.track(mdl.stream),
         messages,
         tools=None,
         output_schema=output_schema,
@@ -321,17 +334,13 @@ async def text_only_model_call(
         prompt_caching=deps.prompt_caching,
     )
     async for chunk in chunks:
+        recorded.chunk(chunk)
         if chunk.kind == "text" and chunk.text is not None:
             text_parts.append(chunk.text)
         elif chunk.kind == "finish" and chunk.usage is not None:
             usage = chunk.usage
 
-    text = "".join(text_parts)
-    _studio.model_call(
-        None, model=getattr(mdl, "name", None), messages=messages,
-        text=text, usage=usage, started_at=started_at,
-    )
-    return text, usage
+    return "".join(text_parts), usage
 
 
 # ---------------------------------------------------------------------------
@@ -912,11 +921,13 @@ async def run_single_tool(
     started = anyio.current_time()
     result: ToolResult
     if call.args_error is not None:
-        return ToolResult.error_(
+        result = ToolResult.error_(
             call.id,
             f"invalid tool call: {call.args_error}. The tool was NOT run. "
             "Call it again with complete, valid JSON arguments.",
         )
+        _studio.tool_refused(call, result)
+        return result
     tool_def = tool_defs.get(call.tool) if tool_defs is not None else None
 
     tool_trace: contextlib.AbstractAsyncContextManager[Any] = (
@@ -932,6 +943,8 @@ async def run_single_tool(
     )
 
     async with tool_trace as tool_span:
+        # Studio: the arguments now, so a cancelled call has them.
+        recorded = _studio.tool_started(call)
         run_user_id = deps.context.user_id
         # Stamp ``call.destructive`` from the tool host BEFORE any
         # permission check. Background: ``ToolCall.destructive``
@@ -1076,7 +1089,9 @@ async def run_single_tool(
                         ),
                     )
                     execute_call = False
-                elif call is not original_call and not deps.fast_audit:
+                elif call is not original_call:
+                    _studio.tool_edited(call)
+                if approved and call is not original_call and not deps.fast_audit:
                     # The approval handler edited the args — leave an
                     # explicit audit entry so the trail reflects the
                     # call that actually executed, not just the
@@ -1168,6 +1183,7 @@ async def run_single_tool(
                                 _timeout_message(timeout_s, tool_def),
                             )
                 except Exception as exc:  # noqa: BLE001
+                    _studio.raised(exc)
                     result = ToolResult.from_exception(call.id, exc)
                 finally:
                     _tool_gate_var.reset(gate_token)
@@ -1219,6 +1235,7 @@ async def run_single_tool(
         result.output is not None if result.ok else result.error
     ):
         result = await _guard_tool_result(deps, result)
+    _studio.tool_finished(recorded, result)
     return result
 
 

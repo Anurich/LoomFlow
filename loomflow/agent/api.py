@@ -3296,6 +3296,7 @@ class Agent:
                 # resume straight into the same stop.)
                 session.turns_at_start = restore.turn
                 run_state["usage_base"] = restore.cumulative_usage
+                _studio.agent_restored(restore.cumulative_usage)
             run_state["session"] = session
             # Per-run tool injection: if extra_tools provided, wrap
             # the agent's host so the model sees them alongside the

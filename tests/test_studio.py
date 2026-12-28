@@ -777,7 +777,9 @@ def test_keep_days_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert _state.settings_from_env().keep_days == 14.0  # type: ignore[union-attr]
     monkeypatch.setenv(studio.KEEP_DAYS_ENV_VAR, "soon")
     with pytest.raises(ValueError, match=studio.KEEP_DAYS_ENV_VAR):
-        _state.settings_from_env()
+        studio.enable(tmp_path / "s.db")
+    # A run reads the variables too, and mustn't fail over a bad one.
+    assert _state.settings_from_env().keep_days is None  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------------------

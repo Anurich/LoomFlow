@@ -294,6 +294,12 @@ class ReAct:
                         )
                     )
                     async with model_trace as model_span:
+                        # Studio: the messages and settings sent, then
+                        # the reply (kept off the span, so no exporter
+                        # sees them).
+                        recorded = _studio.model_started(
+                            session.messages, effort=deps.effort, output_schema=deps.output_schema
+                        )
                         if deps.fast_runtime:
                             # Inline path: skip ``runtime.step`` wrapping
                             # (no idempotency_key derivation, no journal
@@ -313,7 +319,7 @@ class ReAct:
                             text, tool_calls, usage, finish_reason = (
                                 await deps.runtime.step(  # type: ignore[func-returns-value]
                                     f"model_call_{session.turns}",
-                                    deps.model.complete,
+                                    recorded.track(deps.model.complete),
                                     session.messages,
                                     tools=tool_defs or None,
                                     output_schema=deps.output_schema,
@@ -337,16 +343,7 @@ class ReAct:
                                     cache_write_tokens=usage.cache_write_tokens,
                                 ),
                             )
-                        # Studio: the messages sent and the reply (kept
-                        # off the span, so no exporter sees them).
-                        _studio.model_call(
-                            model_span,
-                            model=deps.model.name,
-                            messages=session.messages,
-                            text=text,
-                            tool_calls=tool_calls,
-                            usage=usage,
-                        )
+                        recorded.done(text=text, tool_calls=tool_calls, usage=usage)
                 else:
                     text_parts: list[str] = []
                     stream_finish_reason: str | None = None
@@ -363,6 +360,9 @@ class ReAct:
                         )
                     )
                     async with stream_trace as stream_span:
+                        recorded = _studio.model_started(
+                            session.messages, effort=deps.effort, output_schema=deps.output_schema
+                        )
                         if deps.fast_runtime:
                             chunks = deps.model.stream(
                                 session.messages,
@@ -375,7 +375,7 @@ class ReAct:
                         else:
                             chunks = deps.runtime.stream_step(
                                 f"model_call_{session.turns}",
-                                deps.model.stream,
+                                recorded.track(deps.model.stream),
                                 session.messages,
                                 tools=tool_defs or None,
                                 output_schema=deps.output_schema,
@@ -384,6 +384,7 @@ class ReAct:
                                 prompt_caching=deps.prompt_caching,
                             )
                         async for chunk in chunks:
+                            recorded.chunk(chunk)
                             yield Event.model_chunk(session.id, chunk)
                             if chunk.kind == "text" and chunk.text is not None:
                                 text_parts.append(chunk.text)
@@ -412,16 +413,9 @@ class ReAct:
                                     cache_write_tokens=usage.cache_write_tokens,
                                 ),
                             )
-                    text = "".join(text_parts)
+                        text = "".join(text_parts)
+                        recorded.done(text=text, tool_calls=tool_calls, usage=usage)
                     finish_reason = stream_finish_reason
-                    _studio.model_call(
-                        stream_span,
-                        model=deps.model.name,
-                        messages=session.messages,
-                        text=text,
-                        tool_calls=tool_calls,
-                        usage=usage,
-                    )
 
                 # 2b. Update budget + telemetry + cumulative usage.
                 # ``count_turn=False`` — ReAct already incremented

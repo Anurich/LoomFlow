@@ -23,10 +23,15 @@ recorded whenever its instructions, model, tools or settings change.
 :class:`~loomflow.eval.EvalHarness` runs are recorded as
 **experiments** that can be compared case by case.
 
+A run is written while it goes on (its steps as they start and end),
+from a background thread: recording doesn't wait for the disk, and a
+problem with the file is logged once and never fails a run.
+
 Everything stays in the file (``.loomflow/studio.db`` by default);
 nothing is sent anywhere. Pass ``redact=`` to scrub text before it is
 written, or ``capture_content=False`` to keep timing, tokens and
-structure only; ``keep_days=`` deletes old runs.
+structure only (:func:`enable` lists what each one hides);
+``keep_days=`` deletes old runs.
 
 In the web app you can score runs and add them to **datasets**;
 :func:`dataset` loads one for the eval harness.
@@ -35,6 +40,7 @@ In the web app you can score runs and add them to **datasets**;
 from __future__ import annotations
 
 import contextlib
+import math
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -104,9 +110,31 @@ def enable(
     the file ``loom studio`` opens by default. ``project`` groups the
     runs (default: the current folder's name). ``sample_rate`` keeps
     that fraction of traces (a trace is kept or dropped whole).
-    ``capture_content=False`` keeps no prompts, replies or tool
-    payloads; ``redact`` (a ``str -> str`` function, or ``"pii"`` for
-    loomflow's PII redaction) scrubs every piece of text first.
+
+    ``redact`` (a ``str -> str`` function, or ``"pii"`` for loomflow's
+    PII redaction) is applied to every piece of text before it is
+    stored, and so to what search finds: prompts, replies, thinking,
+    tool arguments and results (dictionary keys and numbers too), error
+    messages and tracebacks, workflow inputs and outputs, eval cases,
+    the instructions and tool descriptions of an agent, its label when
+    it has no ``name=`` (the first line of its instructions), and
+    ``user_id``, ``session_id``, tags, metadata, score comments and
+    labels. If it raises or returns something other than a string, a
+    placeholder is stored instead of the text and a warning is logged.
+    Not redacted: the names you give things in code (project, agent,
+    tool, workflow step, model, metric, dataset, experiment) and ids
+    loomflow generates.
+
+    ``capture_content=False`` stores none of what runs say or do in
+    words: no prompts, replies, thinking, tool arguments or results,
+    workflow or eval inputs and outputs, tracebacks or error messages
+    (the error's type is kept), and no instructions or tool
+    descriptions (a digest, so a change still makes a new version).
+    Names, timing, tokens, cost, statuses, settings and scores are
+    kept, and so is what you attach yourself: ``user_id``,
+    ``session_id``, tags, metadata and score comments. Use both
+    arguments to redact those.
+
     ``keep_days`` deletes runs older than that many days, when
     recording starts and then hourly (eval runs and datasets are kept);
     it defaults to ``LOOMFLOW_STUDIO_KEEP_DAYS``, else keeping all: a
@@ -114,8 +142,11 @@ def enable(
     wherever recording stays on.
 
     Overrides ``LOOMFLOW_STUDIO``; a :func:`session` block overrides
-    this. Returns the file's path.
+    this. Raises if ``path`` can't be written or isn't a Studio file.
+    Returns the file's path.
     """
+    from ._store import check_file
+
     if not 0.0 <= sample_rate <= 1.0:
         raise ValueError(f"sample_rate must be between 0 and 1, not {sample_rate!r}")
     settings = Settings(
@@ -126,9 +157,10 @@ def enable(
         redact=_redactor(redact),
         keep_days=_days(keep_days, "keep_days") if keep_days is not None else _state.keep_days_from_env(),
     )
-    _state.set_global(settings)
-    # Create the file and schema now, so a bad path fails here.
+    # A bad path fails here, not in the background later.
+    check_file(settings.path)
     _state.recorder_for(settings)
+    _state.set_global(settings)
     return settings.path
 
 
@@ -184,15 +216,18 @@ def score(
     """Attach a score to a recorded run.
 
     ``run`` is a :class:`~loomflow.RunResult` or its ``run_id``.
-    ``value`` is a bool (stored as 1/0, shown as yes/no), a number, or
-    a label. ``source`` says where it came from (``"api"``, ``"user"``,
-    ``"judge"``, ...). Raises ``RuntimeError`` when Studio isn't on.
+    ``value`` is a bool (stored as 1/0, shown as yes/no), a finite
+    number, or a label. ``source`` says where it came from (``"api"``,
+    ``"user"``, ``"judge"``, ...). Raises ``RuntimeError`` when Studio
+    isn't on.
     """
     from ._hooks import _score_row
 
     run_id = run if isinstance(run, str) else getattr(run, "run_id", None)
     if not run_id:
         raise ValueError("score() needs a RunResult or a run_id")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"score() needs a finite number, not {value!r}")
     recorder = _state.active_recorder()
     if recorder is None:
         recorders = _state.all_recorders()
@@ -201,12 +236,16 @@ def score(
                 "Studio isn't recording: call loomflow.studio.enable() or set LOOMFLOW_STUDIO"
             )
         recorder = recorders[-1]
+    comment = recorder.content.label(comment)
+    if isinstance(value, str):
+        value = recorder.content.label(value) or ""
     recorder.submit(("score", _score_row(run_id, key, value, comment, source)))
 
 
 def flush(timeout: float = 5.0) -> bool:  # noqa: ASYNC109 — blocking by design
-    """Wait until every record queued so far is written to disk.
-    Returns ``False`` if ``timeout`` seconds pass first."""
+    """Wait until everything recorded so far is written to disk, the
+    steps of runs still going included. Returns ``False`` if
+    ``timeout`` seconds pass first."""
     return all(r.flush(timeout=timeout) for r in _state.all_recorders())
 
 

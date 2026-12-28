@@ -36,6 +36,7 @@ import anyio
 
 from ..core._loop_clients import LoopClients, loop_bound_http
 from ..core.types import Message, ModelChunk, Role, ToolCall, ToolDef, Usage
+from ..studio import _hooks as _studio
 from ._names import canonical_model_name
 from ._pricing import estimate_cost
 from ._timeout import deadline_from, iter_with_deadline, timeout_error
@@ -682,6 +683,7 @@ class AnthropicModel:
             # TypeError here once hid an SDK signature break.
             return await via_stream()
         kwargs = _fit_to_sdk(create, kwargs)
+        _studio.request_sent(kwargs)
         try:
             if timeout_s is not None:
                 with anyio.fail_after(timeout_s):
@@ -712,6 +714,7 @@ class AnthropicModel:
                 text_parts.append(getattr(block, "text", "") or "")
                 layout.append({"type": "text", "text": text_parts[-1]})
             elif btype == "thinking":
+                _studio.thinking(getattr(block, "thinking", "") or "")
                 layout.append(
                     {
                         "type": "thinking",
@@ -917,6 +920,7 @@ class AnthropicModel:
         finish_reason: str | None = None
 
         kwargs = _fit_to_sdk(self._client_for_loop().messages.stream, kwargs)
+        _studio.request_sent(kwargs)
         async with self._client_for_loop().messages.stream(**kwargs) as stream:
             async for event in iter_with_deadline(
                 stream, deadline, self.name, timeout_s
@@ -1097,6 +1101,7 @@ async def _consume_anthropic_stream(
     usage = Usage()
     finish_reason = "end_turn"
     async for chunk in chunks:
+        _studio.drained(chunk)
         if chunk.kind == "text" and chunk.text is not None:
             text_parts.append(chunk.text)
         elif (

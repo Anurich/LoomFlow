@@ -50,6 +50,7 @@ from ..core.errors import (
 )
 from ..core.types import Message, ModelChunk, ToolCall, ToolDef, Usage
 from ..governance.retry import classify_model_error
+from ..studio import _hooks as _studio
 from ._toolargs import collect_stream
 
 __all__ = ["FallbackModel", "default_fall_on"]
@@ -206,6 +207,7 @@ class FallbackModel:
             except Exception as exc:  # noqa: BLE001 — predicate decides
                 if idx == last_idx or not self._fall_on(exc):
                     raise
+                _studio.retrying(exc, model=str(getattr(model, "name", "unknown")))
                 continue
             self.last_served = getattr(model, "name", "unknown")
             return result
@@ -252,6 +254,7 @@ class FallbackModel:
             except Exception as exc:  # noqa: BLE001 — predicate decides
                 if idx == last_idx or not self._fall_on(exc):
                     raise
+                _studio.retrying(exc, model=str(getattr(model, "name", "unknown")))
                 continue
             # Past the gate: chunks are out the door.
             self.last_served = getattr(model, "name", "unknown")

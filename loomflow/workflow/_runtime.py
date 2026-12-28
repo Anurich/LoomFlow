@@ -22,6 +22,7 @@ import anyio
 
 from ..core.errors import LoomError
 from ..core.types import Event
+from ..studio import _hooks as _studio
 from .checkpoint import WorkflowCheckpointError, check_value
 
 __all__ = [
@@ -504,6 +505,7 @@ def _with_policy(
             except Exception as exc:
                 if attempt >= retries or not _should_retry(exc, retry_on):
                     raise
+                _studio.retrying(exc)
             delay = min(retry_backoff * (2**attempt), _MAX_BACKOFF)
             await anyio.sleep(delay * (1 + random.random() / 4))
             attempt += 1

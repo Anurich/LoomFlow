@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..core.types import ModelChunk, ToolCall, Usage
+from ..studio import _hooks as _studio
 
 # How much of the unusable argument text is echoed back to the model.
 _RAW_PREVIEW_CHARS = 200
@@ -67,6 +68,7 @@ async def collect_stream(
     usage = Usage()
     finish_reason = "stop"
     async for chunk in chunks:
+        _studio.drained(chunk)
         if chunk.kind == "text" and chunk.text is not None:
             text_parts.append(chunk.text)
         elif chunk.kind == "tool_call" and chunk.tool_call is not None:

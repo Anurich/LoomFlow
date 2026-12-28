@@ -29,6 +29,9 @@ from anyio.streams.memory import MemoryObjectReceiveStream
 
 T = TypeVar("T")
 
+STREAM_CLOSED = "the stream was closed by its reader"
+"""What a producer is cancelled with when its stream is abandoned."""
+
 Send = Callable[[T], Awaitable[None]]
 
 
@@ -64,14 +67,18 @@ async def relay(
     # A producer cancelled by an abandoned stream may still fail while
     # unwinding; read the result so asyncio doesn't log it as unretrieved.
     task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    closed = False
     try:
         async with receive_stream:
             async for item in receive_stream:
                 yield item
         await task
+    except GeneratorExit:
+        closed = True
+        raise
     finally:
         if not task.done():
-            task.cancel()
+            task.cancel(STREAM_CLOSED if closed else None)
             # Let the producer unwind before the stream counts as
             # closed, so its cleanup (cancelled tools, sub-agents) has
             # run by the time ``aclose()`` returns.
