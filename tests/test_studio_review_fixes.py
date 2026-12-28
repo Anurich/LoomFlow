@@ -18,7 +18,7 @@ import pytest
 import loomflow.studio as studio
 from loomflow import Agent, Workflow
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
-from loomflow.studio import _markdown
+from loomflow.studio import _markdown, _store
 from loomflow.studio._store import StudioStore
 from loomflow.studio.web import create_app
 from loomflow.workflow import step
@@ -150,3 +150,24 @@ async def test_a_page_reads_one_moment_of_the_file(tmp_path: Path) -> None:
         assert [tuple(r) for r in conn.execute("SELECT rowid, output FROM traces")] == [tuple(r) for r in before]
     with store._read() as conn:
         assert conn.execute("SELECT output FROM traces").fetchone()[0] == "later"
+
+
+async def test_a_page_opened_while_the_file_is_being_made(tmp_path: Path) -> None:
+    db = tmp_path / "studio.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA journal_mode=WAL")  # the first step: a file with no tables
+    conn.close()
+    assert db.stat().st_size > 0
+    status, page = await _request(create_app(db), "/traces")
+    assert status == 200 and "No runs yet" in page
+
+
+def test_a_new_file_gets_all_its_tables_or_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page that reads while the file is being made never sees half of them."""
+    monkeypatch.setattr(_store, "_SCHEMA", "CREATE TABLE one (x); CREATE TABLE one (x)")  # stops midway
+    db = tmp_path / "studio.db"
+    with pytest.raises(sqlite3.OperationalError):
+        StudioStore(db)
+    monkeypatch.undo()
+    assert StudioStore(db, readonly=True).is_blank()
+    assert StudioStore(db).list_traces()["traces"] == []

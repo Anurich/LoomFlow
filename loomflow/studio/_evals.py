@@ -14,16 +14,17 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import anyio
 
-from ..core._guard import RunGuard, guarded
+from ..core._guard import RunGuard, ToolRequest, guarded
 from . import _state
 from ._catalog import agent_identity
 from ._content import clean
@@ -219,6 +220,14 @@ async def _check(agent: Any, tool: Any) -> tuple[ToolCheck, bool]:
     return "refused", bool(decision.ask)
 
 
+def check_model_name(name: str) -> str:
+    """``name`` from a form, unless it holds an address: some providers
+    behind LiteLLM take one there, and would send it the run and a key."""
+    if "//" in name or re.search(r"https?:", name, re.IGNORECASE):
+        raise ValueError("a model name can't hold a web address here. Set the address in your code")
+    return name
+
+
 def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
     """The metrics the form picked. Raises ``ValueError`` with a message
     for the page when a choice can't be used."""
@@ -239,7 +248,7 @@ def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
         from ..eval.judge import LLMJudge
 
         try:
-            metrics.append(LLMJudge(_resolve_model(judge_model)))
+            metrics.append(LLMJudge(_resolve_model(check_model_name(judge_model))))
         except Exception as exc:  # noqa: BLE001 — a bad model name is the user's to fix
             raise ValueError(f"The judge model {judge_model!r} can't be used: {exc}") from None
     return metrics
@@ -281,6 +290,20 @@ def _cleaned(value: Any) -> Any:
     if isinstance(value, dict):
         return {clean(k): _cleaned(v) for k, v in value.items()}
     return [_cleaned(v) for v in value] if isinstance(value, list) else value
+
+
+def _only(names: Collection[str] | None) -> Callable[[ToolRequest], Awaitable[str | None]]:
+    """Lets an eval call these destructive tools and no others."""
+    async def approve(request: ToolRequest) -> str | None:
+        tool = request.call.tool
+        if names is None or tool in names:
+            return None
+        _LOG.warning("an eval from Studio was refused %s: it's marked destructive and wasn't on the list to approve"
+                     " before the start", tool)
+        return ("Studio didn't run it: it's marked destructive, and it wasn't on the list that was approved before the"
+                " eval started. To run it for real, run the eval from your code")
+
+    return approve
 
 
 def recording_settings(path: Path, project: str) -> _state.Settings:
@@ -337,15 +360,20 @@ class Runner:
         concurrency: int,
         max_cost_usd: float | None,
         repeats: int = 1,
+        may_run: Collection[str] | None = (),
     ) -> Run:
-        """Start an eval on the running event loop; returns at once."""
+        """Start an eval on the running event loop; returns at once.
+        ``may_run`` names the destructive tools it may call for real
+        (``None``: any). Others are refused: an agent inside a tool may
+        have some that nobody was shown."""
         run = Run(
             id="exp_" + uuid.uuid4().hex[:20], name=name, target=target, dataset=dataset, total=total, project=project,
             repeats=repeats,
         )
         self.runs[run.id] = run
         run.task = asyncio.get_running_loop().create_task(
-            self._run(run, project=project, metrics=metrics, concurrency=concurrency, max_cost_usd=max_cost_usd),
+            self._run(run, project=project, metrics=metrics, concurrency=concurrency, max_cost_usd=max_cost_usd,
+                      may_run=may_run),
             name=f"loomflow-studio-eval-{run.id}",
         )
         run.task.add_done_callback(lambda task: self._never_started(run, task))
@@ -376,6 +404,7 @@ class Runner:
         metrics: list[Any],
         concurrency: int,
         max_cost_usd: float | None,
+        may_run: Collection[str] | None,
     ) -> None:
         from ..eval import EvalHarness
         from . import dataset as load_dataset
@@ -398,7 +427,8 @@ class Runner:
             harness = EvalHarness(run.target.agent, metrics, concurrency=concurrency)
             # The harness checks the limit before each run; the guard also
             # stops a run (or an agent under it) that passes it midway.
-            with guarded(RunGuard(max_cost_usd=max_cost_usd)):
+            guard = RunGuard(approve=_only(may_run), answers_policies=False, max_cost_usd=max_cost_usd)
+            with guarded(guard):
                 await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
         except asyncio.CancelledError:
             stopped(run.stop_reason)

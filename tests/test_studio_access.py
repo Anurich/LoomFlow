@@ -153,6 +153,10 @@ def test_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
 
     assert "can run from the page: access_probe:agent" in said()
     assert "Not running agents" in said("--host", "0.0.0.0")
+    # A proxy on this computer that others reach by name.
+    assert "as studio.example.com" in said("--allow-host", "studio.example.com", "--root-path", "/studio")
+    assert "can run from the page" in said("--allow-host", "shop.localhost")
+    assert "There's no token" in said("--root-path", "/studio") and "There's no token" not in said()
     with_token = said("--host", "0.0.0.0", "--token", TOKEN)
     assert "can run from the page" in with_token and "token once" in with_token and TOKEN not in with_token
     monkeypatch.setenv(_access.TOKEN_ENV, TOKEN)
@@ -162,3 +166,16 @@ def test_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
     assert main(["studio", "--agent", "access_bad:agent"]) == 1
     message = capsys.readouterr().err
     assert "couldn't load access_bad:agent: RuntimeError: no database" in message and "access_bad.py, line 2" in message
+
+
+@pytest.mark.parametrize("other", [
+    'prefs={"theme":"dark"}', "sidebar[open]=1", "a=hello world", "name=Jos\u00e9", "loomflow_studio=old", "novalue", "",
+])
+def test_other_cookies_on_the_host_dont_lock_you_out(other: str) -> None:
+    access = _access.Access(TOKEN)
+    session = access.enter("127.0.0.1", TOKEN)
+    ours = f"loomflow_studio={session}"
+    for header in (f"{other}; {ours}", f"{ours}; {other}"):
+        assert access.allows({"cookie": header}, "loomflow_studio")
+    assert not access.allows({"cookie": other}, "loomflow_studio")
+    assert not access.allows({"cookie": f"x{ours}"}, "loomflow_studio")

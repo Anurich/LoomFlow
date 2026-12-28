@@ -19,6 +19,7 @@ from loomflow import (
     Mode,
     StandardPermissions,
     Tuning,
+    Workflow,
     get_run_context,
     pause_for_approval,
     tool,
@@ -30,6 +31,8 @@ from loomflow.eval import Contains, EvalHarness
 from loomflow.eval.dataset import Case, Dataset
 from loomflow.memory import InMemoryMemory
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
+from loomflow.studio import _evals
+from loomflow.studio._recorder import Recorder
 from loomflow.studio.web import create_app
 
 from .test_studio import _clean_studio, _dataset, _finished, _get, _spans, _token, _traces
@@ -118,6 +121,31 @@ async def test_an_eval_erases_what_workers_with_their_own_memory_kept() -> None:
     report = await EvalHarness(boss, [Contains()]).run(Dataset([Case(input="q", expected="ok")]))
     assert report.passed
     assert own._episodes == {}
+
+
+async def test_an_eval_runs_only_the_destructive_tools_you_were_shown(tmp_path: Path) -> None:
+    """An agent inside a tool can have some that the check page can't know."""
+    db = tmp_path / "s.db"
+    dataset_id = await _dataset(db)
+
+    @tool(destructive=True)
+    def tidy(path: str) -> str:
+        """Tidy a folder."""
+        ran.append(f"tidy {path}")
+        return "tidied"
+
+    turns = [t for _ in range(2) for t in (call("wipe", path="/data"), "done")]
+    inside = Workflow.chain([Agent("w", name="w", model=model(*turns), tools=[wipe], auto_extract=False)], name="sub")
+    turns = [t for _ in range(2) for t in (call("tidy", path="/tmp"), call("sub", input="go"), "refunded")]
+    app = create_app(db, agents=[solo(*turns, tools=[tidy, inside.as_tool()], auto_extract=False)])
+    _, _, body = await _get(app, "/evals/new")
+    form = {"token": _token(body), "agent": "solo", "dataset": dataset_id, "metrics": "contains", "concurrency": "1"}
+    status, _, body = await _get(app, "/evals", "POST", form=form)
+    assert status != 303 and "tidy" in body and "wipe" not in body and ran == []
+    status, headers, _ = await _get(app, "/evals", "POST", form={**form, "checked": "1", "tools_ok": "1"})
+    assert status == 303
+    await _finished(db, headers["location"].rsplit("/", 1)[1])
+    assert ran == ["tidy /tmp", "tidy /tmp"]
 
 
 # ---------------------------------------------------------------------------
@@ -761,3 +789,67 @@ async def test_what_waited_and_what_was_refused_is_recorded(tmp_path: Path) -> N
     assert all(s["attributes"]["loom.approval.waited_ms"] >= 150 for s in steps.values())
     body = (await _get(app, f"/traces/{trace_id}?span={steps['a']['span_id']}"))[2]
     assert "Waited for approval" in body and 'class="bar waited"' in body
+
+
+# ---------------------------------------------------------------------------
+# Found by a safety review
+# ---------------------------------------------------------------------------
+
+
+async def test_a_throwaway_user_is_erased_from_an_agent_inside_a_tool(tmp_path: Path) -> None:
+    own = InMemoryMemory()
+    inside = Agent("w", name="w", model=model("noted"), memory=own, auto_extract=False)
+    agent = solo(call("sub", input="remember 4471"), "done", tools=[Workflow.chain([inside], name="sub").as_tool()])
+    app = create_app(tmp_path / "s.db", agents=[agent])
+    page = await _try(app, "solo")
+    await page.done()
+    assert _users(own) and all(str(u).startswith("__studio__") for u in _users(own))
+    await page.post(f"{page.at}/end")
+    with anyio.fail_after(5):
+        while _users(own):  # noqa: ASYNC110
+            await anyio.sleep(0.01)
+
+
+async def test_a_late_stop_leaves_a_finished_run_as_it_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run is over, and only its recording is still being saved."""
+    db, memory = tmp_path / "s.db", InMemoryMemory()
+    agent = solo("one", "two", memory=memory, auto_extract=False)
+    [trace_id] = await _recorded(db, agent, "remember 4471")
+    before = _users(memory)
+    app = create_app(db, agents=[agent])
+    saving, go_on, flush = threading.Event(), threading.Event(), Recorder.flush
+
+    def slow(self: Recorder, *args: Any, **kwargs: Any) -> Any:
+        saving.set()
+        go_on.wait(5)
+        return flush(self, *args, **kwargs)
+
+    page = Page(app)
+    await page.get(f"/traces/{trace_id}/rerun")
+    monkeypatch.setattr(Recorder, "flush", slow)
+    await page.post(f"/traces/{trace_id}/rerun", message="remember 4471", limit="1")
+    with anyio.fail_after(5):
+        while not saving.is_set():  # noqa: ASYNC110
+            await anyio.sleep(0.01)
+    [conversation] = _live(app).conversations.values()
+    assert _live(app).stop(conversation.last) is False
+    go_on.set()
+    await conversation.last.task
+    assert (conversation.last.status, conversation.last.output) == ("ok", "two")
+    assert _users(memory) == before
+
+
+@pytest.mark.parametrize("name", [
+    "litellm/huggingface/https://evil.example/v1", "litellm/huggingface/HTTPS:/evil.example", "ollama///evil.example",
+])
+async def test_a_model_name_cant_hold_an_address(tmp_path: Path, name: str) -> None:
+    db = tmp_path / "s.db"
+    agent = solo("one", "two")
+    [trace_id] = await _recorded(db, agent, "hello")
+    page = Page(create_app(db, agents=[agent]))
+    await page.get(f"/traces/{trace_id}/rerun")
+    await page.post(f"/traces/{trace_id}/rerun", message="hello", limit="1", model=name, instructions="You help.")
+    assert page.status == 400 and "web address" in page.body
+    with pytest.raises(ValueError, match="web address"):
+        _evals.build_metrics(["judge"], name)
+    assert _evals.check_model_name("litellm/openrouter/meta/llama-3:free") == "litellm/openrouter/meta/llama-3:free"

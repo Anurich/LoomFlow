@@ -40,7 +40,7 @@ import json
 import math
 import random
 import warnings
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
@@ -49,7 +49,7 @@ import anyio
 import anyio.abc
 from pydantic import BaseModel, Field, PrivateAttr
 
-from ..core._guard import SPENDING_LIMIT
+from ..core._guard import SPENDING_LIMIT, run_guard_var
 from ..core.ids import new_id
 from ..core.types import Event, RunResult
 from ..studio import _hooks as _studio
@@ -664,11 +664,14 @@ class EvalHarness:
         return OnlineScorer(self._metrics, sample_rate=sample_rate, seed=seed)
 
 
-async def forget_user(agent: Any, user_id: str) -> bool:
+async def forget_user(agent: Any, user_id: str, *, also: Iterable[Any] = ()) -> bool:
     """Erase what ``agent`` and every agent under it remember of
-    ``user_id`` (a worker given its own ``memory=`` keeps its own).
-    Never raises; ``False`` when a memory couldn't be cleared."""
-    memories: dict[int, Any] = {}
+    ``user_id`` (a worker given its own ``memory=`` keeps its own), and
+    the memories in ``also``. Under a run guard, those of the agents that
+    ran inside a tool too. Never raises; ``False`` when a memory couldn't be cleared."""
+    memories: dict[int, Any] = {id(m): m for m in also}
+    if (guard := run_guard_var.get()) is not None:
+        memories.update(guard.memories)
     seen: set[int] = set()
     queue = [agent]
     while queue:

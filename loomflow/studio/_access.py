@@ -16,7 +16,6 @@ import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
 from ._html import e
@@ -52,15 +51,16 @@ class Access:
 
     def allows(self, headers: Mapping[str, str], cookie: str) -> bool:
         """Whether the request's cookie is a session of ours."""
-        jar: SimpleCookie = SimpleCookie()
-        try:
-            jar.load(headers.get("cookie", ""))
-        except CookieError:
-            return False
-        if cookie not in jar:
-            return False
-        ends = self._sessions.get(hashlib.sha256(jar[cookie].value.encode()).hexdigest())
-        return ends is not None and ends > time.monotonic()
+        # By hand: ``http.cookies`` gives up at the first value it doesn't
+        # like, and another app on this host may have set one.
+        for part in headers.get("cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name != cookie:
+                continue
+            ends = self._sessions.get(hashlib.sha256(value.encode("utf-8", "replace")).hexdigest())
+            if ends is not None and ends > time.monotonic():
+                return True
+        return False
 
     def wait(self, address: str) -> float:
         """Seconds until ``address`` may try a token again."""

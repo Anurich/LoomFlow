@@ -260,6 +260,7 @@ class Try:
         version = agent
         if change:
             try:
+                _evals.check_model_name(change.get("model", ""))
                 version = agent.variant(**change)
             except Exception as exc:  # noqa: BLE001 — a model name that can't be used is theirs to fix
                 return again(f"The model {model!r} can't be used: {exc}")

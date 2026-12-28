@@ -173,9 +173,9 @@ def create_app(
     # Why this Studio runs no agents though it was given some.
     runs_off: str | None = None
     if not is_loopback_host(host) and access is None and (specs := list(agents)):
-        runs_off = (f"{len(specs)} {'agent' if len(specs) == 1 else 'agents'} named, none loaded: Studio is listening "
-                    f"beyond this computer ({host}) without a token, so anyone who can reach this page could run them "
-                    f"with your keys. Start it with --token (or {_access.TOKEN_ENV} set), or without --host.")
+        runs_off = (f"{len(specs)} {'agent' if len(specs) == 1 else 'agents'} named, none loaded: other computers can reach "
+                    f"this Studio ({host}) without a token, so anyone who opens this page could run them "
+                    f"with your keys. Start it with --token (or {_access.TOKEN_ENV} set), or for this computer only.")
         agents = ()
     targets = _evals.targets(agents)
     runner = _evals.Runner(db_path, targets) if targets and not read_only else None
@@ -250,7 +250,7 @@ def create_app(
         except sqlite3.DatabaseError as exc:
             if "locked" in str(exc) or "busy" in str(exc):
                 raise
-            if "no such table" in str(exc) and db_path.stat().st_size == 0:
+            if "no such table" in str(exc) and store.is_blank():
                 return _Response(page("No runs yet", "traces", pages.empty_db(shown_path, exists=True) + loaded, None, None))
             return _Response(page("Can't read the file", "traces", pages.bad_db(shown_path, str(exc)), None, None),
                              status=500)
@@ -713,7 +713,8 @@ def create_app(
         text_metric = {"contains", "exact"} & set(form.get("metrics", []))
         warning = pages.long_expected_warning(dataset["name"], long, len(dataset["cases"])) if long and text_metric else None
         checked, ok = field("checked", 1) == "1", field("tools_ok", 1) == "1"
-        if (info["abilities"].needs_ok and not ok) or (warning and not checked):
+        found = info["abilities"]
+        if (found.needs_ok and not ok) or (warning and not checked):
             body = pages.check_page(
                 target=info, dataset={"name": dataset["name"], "cases": len(dataset["cases"])},
                 fields=[(k, v) for k, vs in form.items() if k not in ("token", "checked", "tools_ok") for v in vs],
@@ -732,6 +733,7 @@ def create_app(
             run = runner.start(
                 target=target, dataset=dataset["name"], project=dataset["project"], total=len(dataset["cases"]),
                 metrics=metrics, name=name, concurrency=concurrency, max_cost_usd=cap, repeats=repeats,
+                may_run=() if not ok else None if found.problems else {t.name for t in found.dangerous},
             )
             return _redirect(f"/experiments/{quote(run.id)}")
 

@@ -342,8 +342,8 @@ class Live:
         return approval
 
     def stop(self, turn: Turn, reason: str | None = None) -> bool:
-        if not turn.running or turn.task is None:
-            return False
+        if not turn.running or turn.task is None or turn.ended_at is not None:
+            return False  # over: only its recording is still being saved
         if not turn.stopping:
             turn.stopping, turn.stop_reason = True, reason or turn.stop_reason
             held = [a.request.call.tool for a in turn.waiting]
@@ -401,7 +401,8 @@ class Live:
             return
         from ..eval.harness import forget_user
 
-        if not await forget_user(conversation.agent, conversation.user_id):
+        inside = {k: m for t in conversation.turns for k, m in t.guard.memories.items()}
+        if not await forget_user(conversation.agent, conversation.user_id, also=inside.values()):
             _LOG.warning("couldn't erase what the agent remembers of Studio's throwaway user %s", conversation.user_id)
 
     def end(self, conversation: Conversation) -> None:
@@ -416,7 +417,8 @@ class Live:
 
     async def _finish(self, conversation: Conversation, reason: str | None) -> None:
         for turn in conversation.turns:
-            if turn.task is not None and self.stop(turn, reason):
+            if turn.task is not None and turn.running:
+                self.stop(turn, reason)
                 await asyncio.wait([turn.task])
         await self._forget(conversation)
 

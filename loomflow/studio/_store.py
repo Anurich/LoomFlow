@@ -432,11 +432,17 @@ class StudioStore(StudioQueries):
             if found > SCHEMA_VERSION:
                 _LOG.warning(newer_schema(self.path, found))
 
+    def is_blank(self) -> bool:
+        """Whether nothing has been created in the file yet."""
+        with self._read() as conn:
+            return not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+
     def _upgrade(self, conn: _Connection) -> None:
         """Create what the file lacks of this version's schema."""
         found = _meta(conn, "schema_version") if _has_table(conn, "meta") else None
         _add_columns(conn)
-        conn.executescript(_SCHEMA)
+        # A new file gets all of it at once: a page may be reading already.
+        conn.executescript(_SCHEMA if found is not None else f"BEGIN IMMEDIATE;{_SCHEMA};COMMIT;")
         if found is not None and int(found) >= SCHEMA_VERSION:
             if int(found) > SCHEMA_VERSION:
                 _LOG.warning(newer_schema(self.path, int(found)))

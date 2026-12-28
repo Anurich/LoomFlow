@@ -150,14 +150,17 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     from .studio.web import create_app  # deferred: keep `loom version` import-light
 
     hosts = _studio_hosts(args.host, args.allow_host)
+    # Where other computers find it: the address it listens on, or the name
+    # a proxy on this computer passes on.
+    reach = next((h for h in (args.host, *(args.allow_host or [])) if not is_loopback_host(h)), None)
     specs = list(dict.fromkeys([*(args.agent or []), *_pyproject_studio_agents()]))
     token = args.token if args.token is not None else os.environ.get(STUDIO_TOKEN_ENV) or None
     try:
         app = create_app(args.db, read_only=args.read_only, allowed_hosts=hosts, agents=specs, access_token=token,
-                         host=args.host)
+                         host=reach)
     except (ImportError, ValueError) as exc:
         return _fail(str(exc))
-    runs_off = bool(specs) and token is None and not is_loopback_host(args.host)
+    runs_off = bool(specs) and not args.read_only and token is None and reach is not None
     url = f"http://{args.host}:{args.port}"
     mode = ", read-only" if args.read_only else ""
     print(f"Loomflow Studio: {url}  (reading {args.db}{mode})", file=sys.stderr)
@@ -165,10 +168,13 @@ def _cmd_studio(args: argparse.Namespace) -> int:
         print(f"  Served under {root_path} for a proxy that strips it: open it through the proxy,"
               f" since the links on its pages point under {root_path}.", file=sys.stderr)
     if runs_off:
-        print(f"  Not running agents ({', '.join(specs)}): other computers can reach {args.host}, and there's no token."
-              f"\n  Start Studio with --token, or {STUDIO_TOKEN_ENV} set, or without --host.", file=sys.stderr)
+        print(f"  Not running agents ({', '.join(specs)}): other computers can reach it as {reach}, and there's no token."
+              f"\n  Start Studio with --token, or {STUDIO_TOKEN_ENV} set, or for this computer only.", file=sys.stderr)
     elif specs and not args.read_only:
         print(f"  Agents you can run from the page: {', '.join(specs)}", file=sys.stderr)
+        if root_path and token is None:
+            print("  There's no token: if other computers can open the proxy's address, they can run these agents."
+                  "\n  Start Studio with --token to keep them out.", file=sys.stderr)
     if token is not None:
         print("  It asks for your token once. The token crosses the network as typed: use HTTPS beyond this computer."
               if not is_loopback_host(args.host) else "  It asks for your token once.", file=sys.stderr)
@@ -181,7 +187,13 @@ def _cmd_studio(args: argparse.Namespace) -> int:
         import webbrowser  # noqa: PLC0415
 
         webbrowser.open(url)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", root_path=root_path)
+    from .core._guard import refuse_unguarded_runs  # noqa: PLC0415
+
+    refuse_unguarded_runs()  # only Studio runs agents in this process
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning", root_path=root_path)
+    finally:
+        refuse_unguarded_runs(False)
     return 0
 
 
