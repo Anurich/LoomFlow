@@ -7,6 +7,102 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+Studio can now run your agents, and it no longer gets in the way of the
+runs it records. This release also closes a hole in the permission check
+that affects agents with MCP tools, so upgrade if you use those.
+
+### Security
+
+- **A second name for an MCP tool got past your permissions.** LoomFlow
+  lists a server's tool as `delete_file` and also accepts
+  `fs__delete_file` and `fs.delete_file`. A model that used one of those
+  names skipped the approval for destructive tools, and a
+  `denied_tools=["delete_file"]` rule didn't stop it. Every call now gets
+  the tool's listed name before hooks, permissions, approvals and the
+  audit log see it. If your own rules name a tool as
+  `fs__delete_file` while LoomFlow lists it as `delete_file`, change them
+  to the listed name.
+- A destructive tool that was added during a reply (by a skill, for
+  example) and called in that same reply skipped the approval too.
+- If your own tool host accepts names that it doesn't list, LoomFlow
+  treats those calls as destructive.
+
+### Upgrading: what behaves differently
+
+- **`loom studio --agent ...` needs a token when other computers can reach
+  it**, through `--host` or `--allow-host`. Without one it still shows
+  your runs, but it won't run agents or evals. Set `--token` or
+  `LOOMFLOW_STUDIO_TOKEN`; the second keeps it out of the process list.
+  Use HTTPS too, since plain HTTP sends the token readable.
+- If you mount `create_app(agents=...)` in your own app, whoever reaches
+  the page can run those agents. Put it behind your login, or pass
+  `access_token=`.
+- `studio.score()` raises `ValueError` for `nan` and infinity.
+- A changed tool description or parameter counts as a new version of the
+  agent. An older LoomFlow that writes to the same file adds one extra
+  version.
+- Studio upgrades its file the first time this version writes to it.
+  0.28.3 can still open it.
+
+### Added
+
+- **Try an agent in Studio.** Start it with
+  `loom studio --agent app.agents:billing` and chat with the agent on a
+  page, with its tools, cost and reply shown as they happen. A tool
+  marked `destructive=True` waits until you approve or refuse it, also
+  when it belongs to an agent under the one you talk to. Each message
+  stops after spending $1, unless you set another limit. The model call
+  that passes the limit still finishes, and models without a known price
+  count as $0.
+- **Run a recorded run again**, as it was or with other instructions or
+  another model, and compare the two side by side. Your code stays as it
+  is.
+- **`agent.variant(instructions=..., model=...)`** does the same in
+  Python: a copy that shares the tools, memory, budget and hooks.
+- **Repeat each eval case** to see how steady the answers are:
+  `harness.run(dataset, repeats=5)`, `loom eval --repeats 5`, or on the
+  page. A case then says "passed 4 of 5".
+- **Work with datasets on the page:** add, edit, rename and delete cases,
+  or paste them as JSONL. You can delete experiments too.
+- **A check before an eval starts** when its agent has destructive tools.
+  The eval runs only the ones you were shown. A destructive tool of an
+  agent that another tool runs is refused; run such an eval from your
+  code.
+- **Runs show up while they work**, step by step. Studio also has a page
+  for each conversation, a chart of runs, cost and errors over time,
+  sorting, and a comparison of any two runs.
+- **A token for the page:** `loom studio --token`, or
+  `create_app(access_token=...)`.
+
+### Fixed
+
+- **Recording can't break a run any more.** A `redact` function that
+  raised used to fail the agent's run, and so did a `LOOMFLOW_STUDIO` path
+  that couldn't be opened. One character that can't be saved could lose
+  the results of every run that was being saved with it.
+- **`capture_content=False` keeps all content out.** Error messages and an
+  agent's instructions were still saved.
+- **The Experiments page works during an eval.** It gave an error while
+  an eval ran, and for good after one was cancelled or failed on every
+  case.
+- **True costs.** Failed runs showed $0, and a resumed run counted what it
+  had spent before the pause a second time. Medians now cover every run,
+  not only the newest 1,000.
+- Failed tool calls show in the list of runs.
+- Studio is faster with many runs. With 100,000 of them, opening one took
+  319 ms and now takes 7 ms; searching for a common word went from 3.2 to
+  0.8 seconds.
+
+### Known limits
+
+- "Stop" can't interrupt a tool that isn't `async`; it finishes first.
+- An agent that your tool runs in a plain thread (`ThreadPoolExecutor`,
+  `run_in_executor`) is outside the spending limit. `loom studio` refuses
+  its destructive tools, but a Studio you mount yourself can't see it.
+  `asyncio.to_thread` and `anyio.to_thread.run_sync` are fine.
+
 ## [0.28.3] — 2026-12-23
 
 No changes to the code. This release updates the project's PyPI page.
