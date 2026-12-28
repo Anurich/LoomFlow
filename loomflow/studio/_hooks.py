@@ -18,6 +18,7 @@ and none of them raises: recording must never break a run.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import math
@@ -401,6 +402,24 @@ def tool_started(call: Any) -> SpanRecord | None:
     """The tool call whose telemetry span was just opened. Pass what
     this returns to :func:`tool_finished`."""
     return _put("a tool call", "tool", args=lambda content: content.data(call.args))
+
+
+@contextlib.contextmanager
+def waiting(span: SpanRecord | None) -> Iterator[None]:
+    """Around asking whether a tool call may run. The step says so
+    meanwhile, and keeps how long it took: that isn't the tool's time."""
+    if span is None:
+        yield
+        return
+    began = time.perf_counter()
+    span.note(**{"loom.approval": "waiting"})
+    try:
+        yield
+    except asyncio.CancelledError:
+        span.note(**{"loom.approval": "unanswered"})
+        raise
+    finally:
+        span.note(**{"loom.approval.waited_ms": (time.perf_counter() - began) * 1000})
 
 
 def tool_edited(call: Any) -> None:

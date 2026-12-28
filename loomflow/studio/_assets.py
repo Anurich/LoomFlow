@@ -555,6 +555,7 @@ _EVALS = """
 
 # Trying an agent from the page.
 _TRY = """
+.bar.waited { background: repeating-linear-gradient(90deg, var(--bg) 0 3px, var(--line-strong) 3px 5px); border: 0; }
 .try-small { font-size: 13px; line-height: 1.6; }
 .try-form { max-width: 860px; }
 .stack .try-short { max-width: 340px; }

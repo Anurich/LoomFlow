@@ -108,14 +108,18 @@ class RunGuard:
             handler is None or bool(getattr(handler, "_loomflow_pauses_run", False))
         )
 
+    def asks_about(self, call: ToolCall, *, policy_asked: bool = False) -> Why | None:
+        """Why a person is asked before ``call`` runs, or ``None``."""
+        if self.approve is None:
+            return None
+        return ("policy" if policy_asked else "destructive" if call.destructive
+                else "every" if self.ask_every_tool else None)
+
     async def review(
         self, call: ToolCall, *, policy_asked: bool = False, policy_reason: str | None = None
     ) -> tuple[bool, str | None]:
         """``(asked, refusal)`` for a call everything else allowed."""
-        why: Why | None = (
-            "policy" if policy_asked else "destructive" if call.destructive
-            else "every" if self.ask_every_tool else None
-        )
+        why = self.asks_about(call, policy_asked=policy_asked)
         if why is None or self.approve is None:
             return False, None
         with _clocks_stopped():
@@ -139,9 +143,10 @@ def guarded(guard: RunGuard) -> Iterator[RunGuard]:
         run_guard_var.reset(token)
 
 
-def charge_guard(usage: Usage) -> None:
+def charge_guard(usage: Usage | None) -> None:
+    """Count what a model call used. ``None``: it didn't say."""
     guard = run_guard_var.get()
-    if guard is not None:
+    if guard is not None and usage is not None:
         guard.charge(usage)
 
 

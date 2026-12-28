@@ -77,6 +77,8 @@ class Step:
     args: Any = None
     result: Any = None
     duration_ms: float | None = None
+    # Of which it waited for an answer.
+    waited_ms: float = 0.0
 
 
 class AskedMetadata(dict[str, Any]):
@@ -182,11 +184,12 @@ def _steps_of(trace: Any) -> list[Step]:
         content = dict(span.content)
         failed = content.get("error") or span.error
         denied = bool(content.get("denied") or span.attributes.get("denied"))
-        cut = isinstance(failed, str) and failed.startswith("CancelledError")
+        cut = span.status == "interrupted"
         steps.append(Step(
             name=span.name, agent=_agent_over(spans, span.span_id), args=content.get("args"),
             status="running" if span.ended_at is None else "denied" if denied else "cut" if cut else "failed" if failed else "ok",
             result=content.get("reason") if denied else None if cut else failed or content.get("result"), duration_ms=span.duration_ms,
+            waited_ms=float(span.attributes.get("loom.approval.waited_ms") or 0.0),
         ))
     return steps
 

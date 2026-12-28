@@ -19,6 +19,7 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from ...core._guard import charge_guard
 from ...core.protocols import Model
 from ...core.types import Episode, Fact, Message, Role
 from ...studio import _hooks as _studio
@@ -176,6 +177,7 @@ class Consolidator:
                 if chunk.kind == "text" and chunk.text is not None:
                     text_parts.append(chunk.text)
                 if chunk.usage is not None:
+                    charge_guard(chunk.usage)
                     self.tokens_in += chunk.usage.input_tokens
                     self.tokens_out += chunk.usage.output_tokens
             recorded.done()

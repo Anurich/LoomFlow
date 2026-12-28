@@ -258,7 +258,7 @@ def _turn(t: Turn, *, stop: str = "") -> str:
                   f"{names_html(list(t.metadata.missing))}. Your app passes it with run(metadata=...); Studio can't, so a tool "
                   "that needs it may have failed or behaved differently.</p>")
     link = ""
-    if t.trace_id and not working:
+    if t.trace_id and (not working or took > 3):  # the first steps are on disk by then
         link = f'<a href="{href("/traces/" + quote(t.trace_id))}">Open run<span class="sr"> {t.number}</span></a>'
     return f"""<li class="turn panel" id="t-{t.number}">
 <div class="turn-head"><span class="faint">{t.number}</span><span class="turn-facts">{"".join(f"<span>{f}</span>" for f in facts if f)}</span>{link}{stop}</div>
@@ -290,7 +290,10 @@ def _steps(t: Turn, *, open_: bool) -> str:
 
 def _step(s: Step, several: bool, *, held: bool) -> str:
     word = "waiting for your answer" if held else {"running": "running", "ok": "answered", "failed": "failed", "denied": "refused", "cut": "cut off"}[s.status]
-    took = f" in {fmt_ms(s.duration_ms)}" if s.duration_ms is not None and s.status in ("ok", "failed") else ""
+    took = (f" in {fmt_ms(max(s.duration_ms - s.waited_ms, 0.0))}" if s.duration_ms is not None and s.status in ("ok", "failed")
+            else "")
+    if took and s.waited_ms >= 100:
+        took += f", after waiting {fmt_ms(s.waited_ms)} for an answer"
     by = f"{e(s.agent)}: " if several and s.agent else ""
     result = value_html(s.result, View(left=2_000)) if s.result not in (None, "") else ""
     return (f'<div class="call"><div class="call-line"><span class="soft">{by}</span><span class="mono">{e(visible(call_text(s.name, s.args)))}</span></div>'

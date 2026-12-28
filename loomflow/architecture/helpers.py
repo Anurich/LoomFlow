@@ -1078,12 +1078,13 @@ async def run_single_tool(
                 # (edit-args, remember-decision) and returns the
                 # possibly-edited call to execute.
                 original_call = call
-                approved, call, ask_reason = await _resolve_ask_decision(
-                    call,
-                    deps.approval_handler,
-                    run_user_id,
-                    approval_memory=deps.approval_memory,
-                )
+                with _studio.waiting(recorded):
+                    approved, call, ask_reason = await _resolve_ask_decision(
+                        call,
+                        deps.approval_handler,
+                        run_user_id,
+                        approval_memory=deps.approval_memory,
+                    )
                 set_span_attributes(tool_span, {
                     "loom.approval": "approved" if approved else "declined",
                     "loom.approval.edited": call is not original_call or None,
@@ -1123,9 +1124,11 @@ async def run_single_tool(
                     )
             if execute_call and guard is not None:
                 # Last, on the arguments that would run: it can only refuse.
-                asked, refusal = await guard.review(
-                    call, policy_asked=policy_asked, policy_reason=perm.reason
-                )
+                waits = guard.asks_about(call, policy_asked=policy_asked) is not None
+                with _studio.waiting(recorded if waits else None):
+                    asked, refusal = await guard.review(
+                        call, policy_asked=policy_asked, policy_reason=perm.reason
+                    )
                 if asked:
                     set_span_attributes(tool_span, {
                         "loom.approval": "approved" if refusal is None else "declined",

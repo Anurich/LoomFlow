@@ -366,3 +366,50 @@ async def test_nothing_is_guarded_outside_the_block() -> None:
     assert run_guard_var.get() is None
     await worker().run("go")
     assert ran == ["/data"]
+
+
+# ---------------------------------------------------------------------------
+# Model calls a run makes besides its agents' own
+# ---------------------------------------------------------------------------
+
+
+def _priced(text: str, cost: float) -> ScriptedModel:
+    return ScriptedModel([ScriptedTurn(text=text, usage=Usage(input_tokens=1, cost_usd=cost))] * 5)
+
+
+async def test_helper_model_calls_count_too() -> None:
+    from loomflow.core.types import Episode
+    from loomflow.decisions.policies import DecisionGuard
+    from loomflow.decisions.scripted import ScriptedDecisions
+    from loomflow.decisions.types import Noul, NoulDecision
+    from loomflow.guardrails import ModerationGuard
+    from loomflow.memory.extraction.consolidator import Consolidator
+    from loomflow.memory.facts import InMemoryFactStore
+    from loomflow.tools.result_summarizer import summarize_tool_result
+
+    async def spent(work: Any) -> float:
+        with guarded(RunGuard()) as guard:
+            await work()
+        return guard.spent_usd
+
+    moderation = ModerationGuard(_priced("score: 0", 0.5))
+    assert await spent(lambda: moderation.check("text", stage="input")) == 0.5
+    assert await spent(lambda: summarize_tool_result(
+        "x" * 5000, tool_name="look", summarizer=_priced("short", 0.25))) == 0.25
+    facts = Consolidator(model=_priced("[]", 2.0))
+    episode = Episode(session_id="s", input="hi", output="hello")
+    assert await spent(lambda: facts.consolidate([episode], store=InMemoryFactStore())) == 2.0
+    screen = DecisionGuard(ScriptedDecisions(
+        answers={"flag": NoulDecision(noul=0.0)}, usage=Usage(cost_usd=0.125)), question=Noul(instructions="Bad?"))
+    assert await spent(lambda: screen.check("text", stage="input")) == 0.125
+
+
+async def test_a_guardrails_model_spends_from_the_runs_limit() -> None:
+    from loomflow.guardrails import ModerationGuard
+
+    model = Calls("look", cost=0.0)
+    agent = Agent("x", model=model, tools=[look], guardrails=[ModerationGuard(_priced("score: 0", 5.0), stages=("input",))],
+                  auto_extract=False)
+    with guarded(RunGuard(max_cost_usd=1.0)) as guard:
+        result = await agent.run("hi")
+    assert guard.spent_usd == 5.0 and model.asked == 0 and result.interruption_reason == "budget:spending_limit"

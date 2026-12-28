@@ -414,10 +414,18 @@ def _timeline_row(
         width = max(min((end - span["started_at"]) / window * 100, 100 - left), 0.4)
         graphic = (f'<span class="bar {css}{" root" if depth == 0 else ""}{" going" if running else ""}" '
                    f'style="left:{left:.2f}%;width:{width:.2f}%"></span>')
-        took = fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(span.get("duration_ms"))
+        took = fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(_worked(span))
+        if waited := _waited(span):
+            # The first part of the bar: nothing ran yet.
+            graphic += (f'<span class="bar waited" style="left:{left:.2f}%;'
+                        f'width:{min(waited / 1000 / window * 100, width):.2f}%"></span>')
     # A step of a run that went quiet didn't end, but it isn't running either.
     shown = "stopped" if running and not live else status
     note = "" if shown in (None, "ok") else " " + status_html(shown)
+    if shown == "running" and (span.get("attributes") or {}).get("loom.approval") == "waiting":
+        note = ' <span class="status running">waiting for approval</span>'
+    elif waits := _waited(span):
+        note += f' <span class="faint">waited {e(fmt_ms(waits))}</span>'
     tokens, cost = spent
     span_id = e(span["span_id"])
     return (
@@ -435,6 +443,19 @@ def _timeline_row(
 # ---------------------------------------------------------------------------
 # One step
 # ---------------------------------------------------------------------------
+
+
+def _waited(span: Span) -> float:
+    """Milliseconds a tool call waited for approval, when that is worth
+    telling apart from its own time."""
+    waited = (span.get("attributes") or {}).get("loom.approval.waited_ms")
+    return float(waited) if isinstance(waited, int | float) and waited >= 100 else 0.0
+
+
+def _worked(span: Span) -> float | None:
+    """How long a step took, without the wait for approval."""
+    took = span.get("duration_ms")
+    return None if took is None else max(took - _waited(span), 0.0)
 
 
 def _step_name(span: Span) -> str:
@@ -506,7 +527,8 @@ def _facts(span: Span, content: Mapping[str, Any]) -> list[tuple[str, Any]]:
     elif kind in ("step", "workflow"):
         facts = [("Interrupted", attrs.get("interruption_reason")),
                  ("Resumed", "yes" if attrs.get("resumed") else None), ("Paused", "yes" if attrs.get("paused") else None)]
-    facts.append(("Time", fmt_ms(span.get("duration_ms")) or None if kind != "event" else None))
+    facts.append(("Waited for approval", fmt_ms(_waited(span) or None) or None))
+    facts.append(("Time", fmt_ms(_worked(span)) or None if kind != "event" else None))
     facts.append(("Status", span.get("status") if span.get("status") not in (None, "ok") else None))
     return [(k, v) for k, v in facts if v not in (None, "")]
 

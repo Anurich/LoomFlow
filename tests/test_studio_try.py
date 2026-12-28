@@ -32,7 +32,7 @@ from loomflow.memory import InMemoryMemory
 from loomflow.model.scripted import ScriptedModel, ScriptedTurn
 from loomflow.studio.web import create_app
 
-from .test_studio import _clean_studio, _dataset, _finished, _get, _token, _traces
+from .test_studio import _clean_studio, _dataset, _finished, _get, _spans, _token, _traces
 
 __all__ = ["_clean_studio"]
 pytestmark = pytest.mark.anyio
@@ -732,3 +732,32 @@ async def test_a_stopped_tool_that_goes_on_is_said_to(tmp_path: Path) -> None:
     assert "didn&#x27;t work" not in body and "didn't work" not in body and "cut off" in body
     release.set()
     assert await anyio.to_thread.run_sync(finished.wait, 5)
+
+
+async def test_what_waited_and_what_was_refused_is_recorded(tmp_path: Path) -> None:
+    db = tmp_path / "s.db"
+    worker = Agent("w", name="w", tools=[wipe], auto_extract=False,
+                   model=model([call("wipe", path="a"), call("wipe", path="b")], "w done"))
+    app = create_app(db, agents=[team(model(call("delegate", worker="w", instructions="go"), "all done"), worker)])
+    page = await _try(app, "boss")
+    await page.until("/approvals/")
+    trace_id = _live(app).conversations[page.at[5:]].last.trace_id
+    # The run's own page says what it waits for.
+    with anyio.fail_after(8):
+        while "waiting for approval" not in (await _get(app, f"/traces/{trace_id}"))[2]:  # noqa: ASYNC110
+            await anyio.sleep(0.05)
+    await anyio.sleep(0.15)
+    first = page.approval()
+    await page.post(first, decision="approve")
+    await page.until(first, gone=True)
+    await page.until("/approvals/")
+    await anyio.sleep(0.15)
+    await page.post(page.approval(), decision="refuse", reason="keep b")
+    assert "after waiting" in await page.done()
+    steps = {s["content"]["args"]["path"]: s for s in _spans(db, trace_id) if s["name"] == "wipe"}
+    assert steps["a"]["status"] == "ok" and steps["a"]["attributes"]["loom.approval"] == "approved"
+    assert steps["b"]["status"] == "denied" and "keep b" in steps["b"]["content"]["reason"]
+    assert steps["b"]["attributes"]["loom.approval"] == "declined"
+    assert all(s["attributes"]["loom.approval.waited_ms"] >= 150 for s in steps.values())
+    body = (await _get(app, f"/traces/{trace_id}?span={steps['a']['span_id']}"))[2]
+    assert "Waited for approval" in body and 'class="bar waited"' in body
