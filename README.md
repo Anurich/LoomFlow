@@ -41,7 +41,7 @@ providers. Switching models means changing one string.
 
 <p align="center">
   <a href="https://loomflow.app/docs/studio">
-    <img alt="Loomflow Studio showing one run: each model call and tool call on a timeline, with the details of the selected step." src="https://raw.githubusercontent.com/Anurich/LoomFlow/main/.github/assets/studio-trace.png" width="820">
+    <img alt="Loomflow Studio showing one run on a time axis: one agent hands a customer to another, which waits for approval of a refund. The steps and the reply are below." src="https://raw.githubusercontent.com/Anurich/LoomFlow/main/.github/assets/studio-run.png" width="820">
   </a>
 </p>
 <p align="center"><em>Loomflow Studio: open any run and see every step. It runs on your own computer, with no account.</em></p>
@@ -81,7 +81,7 @@ async def get_weather(city: str) -> str:
 async def main():
     agent = Agent(
         "You are a travel assistant.",
-        model="claude-opus-4-7",
+        model="claude-opus-5-6",
         tools=[get_weather],
     )
     result = await agent.run("What's the weather like in Tokyo?")
@@ -129,7 +129,7 @@ set per user too. Pass the same `session_id` again to continue a
 conversation.
 
 ```python
-agent = Agent("You are a helpful assistant.", model="claude-opus-4-7",
+agent = Agent("You are a helpful assistant.", model="claude-opus-5-6",
               memory="sqlite:./memory.db")
 
 await agent.run("My name is Alice.", user_id="alice", session_id="chat-1")
@@ -147,8 +147,8 @@ improve its own answer.
 ```python
 from loomflow.architecture import PlanAndExecute, Reflexion
 
-planner = Agent("...", model="claude-opus-4-7", architecture=PlanAndExecute())
-reviewer = Agent("...", model="claude-opus-4-7", architecture=Reflexion())
+planner = Agent("...", model="claude-opus-5-6", architecture=PlanAndExecute())
+reviewer = Agent("...", model="claude-opus-5-6", architecture=Reflexion())
 ```
 
 There are twelve of these, including several for teams of agents.
@@ -160,13 +160,13 @@ One agent hands work to others and puts their answers together.
 ```python
 from loomflow.team import Team
 
-researcher = Agent("Find sources and sum up what they say.", model="claude-opus-4-7")
-writer = Agent("Write a clear article from the notes you get.", model="claude-opus-4-7")
+researcher = Agent("Find sources and sum up what they say.", model="claude-opus-5-6")
+writer = Agent("Write a clear article from the notes you get.", model="claude-opus-5-6")
 
 team = Team.supervisor(
     workers={"researcher": researcher, "writer": writer},
     instructions="Research the topic first, then have it written up.",
-    model="claude-opus-4-7",
+    model="claude-opus-5-6",
 )
 result = await team.run("Write a short article about the Jacquard loom.")
 ```
@@ -182,8 +182,8 @@ order, and agents or plain functions do each step.
 ```python
 from loomflow import Workflow
 
-summarise = Agent("Summarise the text in three sentences.", model="claude-opus-4-7")
-translate = Agent("Translate the text into German.", model="claude-opus-4-7")
+summarise = Agent("Summarise the text in three sentences.", model="claude-opus-5-6")
+translate = Agent("Translate the text into German.", model="claude-opus-5-6")
 
 workflow = Workflow.chain([summarise, translate])
 result = await workflow.run(long_article)
@@ -202,7 +202,7 @@ time, so an invoice that went out isn't sent again.
 ```python
 from loomflow.runtime import SqliteRuntime
 
-agent = Agent("You send invoices.", model="claude-opus-4-7",
+agent = Agent("You send invoices.", model="claude-opus-5-6",
               tools=[send_invoice], runtime=SqliteRuntime("runs.db"))
 
 await agent.run("Send this month's invoices.", session_id="invoices-2026-12")
@@ -230,7 +230,8 @@ assert result.output == "It's sunny in Tokyo."
 
 Turn on Studio and every run is saved on your machine. Open it in the
 browser to see each step: what the model was sent and what it
-replied, which tools ran, how long it took and what it cost.
+replied, which tools ran, how long it took and what it cost. A run
+with several agents is drawn on a time axis, one line for each agent.
 
 ```python
 import loomflow.studio
