@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import anyio
@@ -24,7 +25,15 @@ from loomflow.architecture import (
     Swarm,
 )
 from loomflow.architecture.base import ApprovalDecision
-from loomflow.core._guard import GuardedToolHost, RunGuard, ToolRequest, guarded, run_guard_var
+from loomflow.core._guard import (
+    GuardedToolHost,
+    RunGuard,
+    ToolRequest,
+    current_guard,
+    guarded,
+    refuse_unguarded_runs,
+    run_guard_var,
+)
 from loomflow.core.types import (
     Event,
     Message,
@@ -413,3 +422,31 @@ async def test_a_guardrails_model_spends_from_the_runs_limit() -> None:
     with guarded(RunGuard(max_cost_usd=1.0)) as guard:
         result = await agent.run("hi")
     assert guard.spent_usd == 5.0 and model.asked == 0 and result.interruption_reason == "budget:spending_limit"
+
+
+async def test_a_run_in_a_plain_thread_is_refused_where_every_run_has_a_guard() -> None:
+    """``loom studio``: such a thread takes no context variable with it."""
+    inner = {"tool": "wipe"}
+
+    @tool
+    async def in_a_pool(path: str) -> str:
+        """Run the worker in a plain thread."""
+        with ThreadPoolExecutor(1) as pool:
+            return str(pool.submit(worker(tool_name=inner["tool"]).run_sync, "go").result().output)
+
+    async def run(**guard: Any) -> list[str]:
+        ran.clear()
+        with guarded(RunGuard(approve=Answers(), **guard)):
+            await Agent("x", model=Calls("in_a_pool"), tools=[in_a_pool], auto_extract=False).run("go")
+        return list(ran)
+
+    assert await run() == ["/data"], "nobody can be asked: the thread has no guard"
+    refuse_unguarded_runs()
+    try:
+        assert await run() == []
+        inner["tool"] = "look"
+        assert await run() == ["look /data"]
+        assert await run(ask_every_tool=True) == [], "a person wants to see every call"
+    finally:
+        refuse_unguarded_runs(False)
+    assert current_guard() is None

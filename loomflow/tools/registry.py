@@ -19,6 +19,7 @@ from typing import Any, overload
 import anyio
 from pydantic import TypeAdapter, ValidationError
 
+from ..core._tool_lookup import Found
 from ..core.errors import ConfigError
 from ..core.types import ToolDef, ToolEvent, ToolResult
 from ..studio import _hooks as _studio
@@ -535,6 +536,9 @@ class InProcessToolHost:
             q = query.lower()
             defs = [d for d in defs if q in d.name.lower() or q in d.description.lower()]
         return defs
+
+    async def _find_tool(self, name: str) -> Found:
+        return None  # it lists every name it answers to
 
     async def call(
         self,

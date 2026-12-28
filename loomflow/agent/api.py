@@ -61,6 +61,7 @@ from ..architecture.tool_host_wrappers import ExtendedToolHost
 from ..core._guard import (
     GuardedToolHost,
     charge_guard,
+    current_guard,
     guard_status,
     run_guard_var,
     stops_while_asking,
@@ -3436,7 +3437,7 @@ class Agent:
                     effective_tools,
                     [make_search_tools_tool(_current_defs)],
                 )
-            if (guard := run_guard_var.get()) is not None:
+            if (guard := current_guard()) is not None:
                 effective_tools = GuardedToolHost(effective_tools, guard)
             # Resolve the memory for THIS run: explicit-on-Agent
             # always wins; otherwise check the ambient workflow
@@ -3444,6 +3445,8 @@ class Agent:
             # through to nested agents that left ``memory=`` blank.
             # See :func:`_resolve_run_memory` below for full rules.
             effective_memory = self._resolve_run_memory()
+            if (own_guard := run_guard_var.get()) is not None:
+                own_guard.memories[id(effective_memory)] = effective_memory
             # Runs before every model call of a ReAct loop.
             before_model_call: Callable[[AgentSession], Awaitable[Event | None]] | None = (
                 self._compact

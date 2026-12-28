@@ -63,6 +63,7 @@ from typing import Any
 
 import anyio
 
+from ...core._tool_lookup import Found, find_tool
 from ...core.errors import ConfigError
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
@@ -108,6 +109,9 @@ class SubprocessSandbox:
 
     async def list_tools(self, *, query: str | None = None) -> list[ToolDef]:
         return await self._inner.list_tools(query=query)
+
+    async def _find_tool(self, name: str) -> Found:
+        return await find_tool(self._inner, name)
 
     async def call(
         self,

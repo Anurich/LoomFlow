@@ -59,7 +59,8 @@ import anyio
 from pydantic import BaseModel
 
 from ..core._deprecation import warn_legacy_protocol
-from ..core._guard import charge_guard, cleared, guard_status, run_guard_var, stops_while_asking
+from ..core._guard import charge_guard, cleared, current_guard, guard_status, stops_while_asking
+from ..core._tool_lookup import UNSURE, find_tool
 from ..core.context import RunContext, _tool_gate_var, get_run_context
 from ..core.streaming import stream_from
 from ..core.types import (
@@ -882,6 +883,42 @@ async def _resolve_ask_decision(
     return False, call, decision.reason
 
 
+async def _identified(
+    deps: Dependencies,
+    call: ToolCall,
+    destructive_map: Mapping[str, bool] | None,
+    tool_defs: Mapping[str, ToolDef] | None,
+) -> tuple[ToolCall, ToolDef | None]:
+    """``call`` under its tool's listed name and marked ``destructive``
+    when the tool is, with the tool's definition: hooks, permissions and
+    approvals go by both.
+
+    Model adapters build a :class:`ToolCall` from the model's reply
+    alone, so neither can be taken from the call. The maps come from the
+    turn's ``list_tools``; a name they lack (an MCP alias, a tool that a
+    call earlier in the same reply added) is looked up on the host.
+    """
+    tool_def = tool_defs.get(call.tool) if tool_defs is not None else None
+    if destructive_map is not None and call.tool in destructive_map:
+        return stamp_destructive(call, destructive_map), tool_def
+    try:
+        found = await find_tool(deps.tools, call.tool)
+    except Exception as exc:  # noqa: BLE001 — host may be flaky; never crash here
+        logging.getLogger("loomflow.architecture.helpers").warning(
+            "list_tools() failed while stamping the destructive flag for tool=%s; failing "
+            "closed (treating call as destructive): %s", call.tool, exc,
+        )
+        found = UNSURE
+    if found is None:  # no such tool: the host says so
+        return call, tool_def
+    if found is UNSURE:
+        # FAIL CLOSED: at worst a person is asked once too often.
+        return call.model_copy(update={"destructive": True}), tool_def
+    if found.name != call.tool or (found.destructive and not call.destructive):
+        call = call.model_copy(update={"tool": found.name, "destructive": call.destructive or found.destructive})
+    return call, (tool_defs or {}).get(found.name, found)
+
+
 async def run_single_tool(
     deps: Dependencies,
     call: ToolCall,
@@ -935,7 +972,7 @@ async def run_single_tool(
         )
         _studio.tool_refused(call, result)
         return result
-    tool_def = tool_defs.get(call.tool) if tool_defs is not None else None
+    call, tool_def = await _identified(deps, call, destructive_map, tool_defs)
 
     tool_trace: contextlib.AbstractAsyncContextManager[Any] = (
         _NULL_CTX
@@ -953,60 +990,6 @@ async def run_single_tool(
         # Studio: the arguments now, so a cancelled call has them.
         recorded = _studio.tool_started(call)
         run_user_id = deps.context.user_id
-        # Stamp ``call.destructive`` from the tool host BEFORE any
-        # permission check. Background: ``ToolCall.destructive``
-        # defaults to False, and model adapters (openai, anthropic)
-        # construct ToolCall from the model's tool_use response
-        # without consulting the original Tool's ``destructive``
-        # flag — so a call to a ``destructive=True`` tool would
-        # arrive at permissions.check with ``destructive=False`` and
-        # auto-approve, bypassing the approval handler entirely.
-        # Tool.to_def() now propagates the flag (registry.py), so
-        # any well-behaved adapter could stamp it themselves; this
-        # block is the defensive backstop that fixes the bug for
-        # adapters (current OpenAI/Anthropic ones included) that
-        # don't. Prefer the caller-supplied ``destructive_map``
-        # (built once per turn from an already-fetched list_tools)
-        # over a fresh round-trip to the tool host.
-        if not call.destructive:
-            if destructive_map is not None:
-                if destructive_map.get(call.tool, False):
-                    call = call.model_copy(update={"destructive": True})
-            else:
-                try:
-                    defs = await deps.tools.list_tools()
-                    for d in defs:
-                        if d.name != call.tool:
-                            continue
-                        if tool_def is None:
-                            tool_def = d
-                        if d.destructive:
-                            call = call.model_copy(
-                                update={"destructive": True}
-                            )
-                        break
-                except Exception as exc:  # noqa: BLE001 — host may be flaky; never crash here
-                    # FAIL CLOSED. If we can't fetch the tool defs we
-                    # don't know whether this tool is destructive —
-                    # letting the call proceed as destructive=False
-                    # would silently skip the ask/approval gate for a
-                    # possibly-destructive tool. Stamping True routes
-                    # it through the approval handler; the worst case
-                    # of the wrong polarity is an unnecessary
-                    # approval prompt, not an ungated destructive
-                    # call.
-                    logging.getLogger(
-                        "loomflow.architecture.helpers"
-                    ).warning(
-                        "list_tools() failed while stamping the "
-                        "destructive flag for tool=%s; failing "
-                        "closed (treating call as destructive): %s",
-                        call.tool,
-                        exc,
-                    )
-                    call = call.model_copy(
-                        update={"destructive": True}
-                    )
         if deps.fast_hooks:
             hook_decision: PermissionDecision = PermissionDecision.allow_()
         else:
@@ -1044,7 +1027,7 @@ async def run_single_tool(
             # block below. ``execute_call`` stays True only when
             # every gate (deny / ask) approved.
             execute_call = True
-            guard = run_guard_var.get()
+            guard = current_guard()
             policy_asked = False  # a policy's "ask" the guard's person answers
             # An ``ask`` from permissions ALWAYS routes through the
             # approval handler. The hook layer cannot pre-approve it:
@@ -1449,7 +1432,8 @@ async def run_gated_tool(
     do — so architectures that execute planned tool calls outside a
     ReAct turn (ReWOO) leave the same audit trail.
     """
-    call = stamp_destructive(call, destructive_map)
+    if call.args_error is None:
+        call, _ = await _identified(deps, call, destructive_map, tool_defs)
     if not deps.fast_audit:
         await audit(
             deps.audit_log,

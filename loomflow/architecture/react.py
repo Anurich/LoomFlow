@@ -948,7 +948,8 @@ def _dispatch_batches(
         alone = (
             not deps.parallel_tool_calls
             or call.destructive
-            or destructive_map.get(call.tool, False)
+            # A name the turn didn't list may be a destructive tool's.
+            or destructive_map.get(call.tool, True)
         )
         if not alone:
             current.append(i)

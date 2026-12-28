@@ -61,7 +61,7 @@ from typing import Any, cast
 
 import anyio
 
-from ..core._guard import GuardedToolHost, run_guard_var, stops_while_asking
+from ..core._guard import GuardedToolHost, current_guard, stops_while_asking
 from ..core.context import current_tool_gate
 from ..core.ids import new_id
 from ..core.protocols import ToolHost
@@ -338,7 +338,7 @@ def _make_inprocess_run_code(
                 call = ToolCall(id=new_id("code_mode"), tool=tool_name, args=kwargs)
                 result = await gate(call, host)
             else:  # called outside an agent run: no policy to apply
-                guard = run_guard_var.get()
+                guard = current_guard()
                 result = await (host if guard is None else GuardedToolHost(host, guard)).call(
                     tool_name, kwargs, call_id=f"code_mode:{tool_name}"
                 )

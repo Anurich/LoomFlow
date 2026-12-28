@@ -15,8 +15,13 @@ inside the run inherits. Two places read it:
   ``consume_usage``) stop the run at :attr:`RunGuard.max_cost_usd`.
 
 It can't see inside a tool: code a tool runs itself (a shell command,
-an HTTP call) is that one tool call, and a tool that runs in another
-process takes no context variable with it.
+an HTTP call) is that one tool call. Another process, and a thread that
+Python starts without copying the context (``ThreadPoolExecutor``,
+``run_in_executor``, ``threading.Thread``), take no context variable with
+them, so an agent run there has no guard: nobody is asked about its
+tools, and its spending isn't counted. ``loom studio``, whose process
+does nothing else, refuses such a run's destructive tools
+(:func:`refuse_unguarded_runs`).
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from typing import Any, Literal
 
 import anyio
 
+from ._tool_lookup import UNSURE, Found, find_tool
 from .types import BudgetStatus, ToolCall, ToolResult, Usage
 
 _LOG = logging.getLogger("loomflow.guard")
@@ -84,7 +90,13 @@ class RunGuard:
     approve: Callable[[ToolRequest], Awaitable[str | None]] | None = None
     ask_every_tool: bool = False
     max_cost_usd: float | None = None
+    # Whether ``approve`` also answers an agent's policy that wants a call
+    # approved. Off: as without a guard.
+    answers_policies: bool = True
     spent_usd: float = 0.0
+    # The memories of the agents that ran under it, by id: one inside a
+    # tool is found nowhere else.
+    memories: dict[int, Any] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # ---- money ---------------------------------------------------------
@@ -104,7 +116,7 @@ class RunGuard:
         """Whether the person behind this guard answers a policy's "ask":
         when the agent has no approval handler, or one that would pause
         the run to wait for a person. Any other handler decides first."""
-        return self.approve is not None and (
+        return self.approve is not None and self.answers_policies and (
             handler is None or bool(getattr(handler, "_loomflow_pauses_run", False))
         )
 
@@ -137,10 +149,48 @@ run_guard_var: ContextVar[RunGuard | None] = ContextVar("loomflow_run_guard", de
 def guarded(guard: RunGuard) -> Iterator[RunGuard]:
     """Runs started inside the block are under ``guard``."""
     token = run_guard_var.set(guard)
+    _active[id(guard)] = guard
     try:
         yield guard
     finally:
+        _active.pop(id(guard), None)
         run_guard_var.reset(token)
+
+
+# The guards of the runs going on in this process.
+_active: dict[int, RunGuard] = {}
+
+
+class _Unguarded(RunGuard):
+    """The guard of a run that has none, where every run should."""
+
+    def asks_about(self, call: ToolCall, *, policy_asked: bool = False) -> Why | None:
+        if call.destructive:
+            return "destructive"
+        # It may belong to a run whose every call a person wants to see.
+        return "every" if any(g.ask_every_tool for g in list(_active.values())) else None
+
+
+async def _refuse(request: ToolRequest) -> str | None:
+    _LOG.warning(
+        "refused %s: an agent called it in a thread that Studio can't follow. A tool that runs an agent has to await"
+        " it, or start the thread with anyio.to_thread.run_sync or asyncio.to_thread.", request.call.tool)
+    return "it runs in a thread that Studio can't follow, so nobody could be asked"
+
+
+_unguarded: RunGuard | None = None
+
+
+def refuse_unguarded_runs(on: bool = True) -> None:
+    """For a process that only runs agents under a guard: refuse what a
+    run without one would have to ask about."""
+    global _unguarded
+    _unguarded = _Unguarded(approve=_refuse, answers_policies=False) if on else None
+
+
+def current_guard() -> RunGuard | None:
+    """The guard that reviews the tool calls of the run going on here."""
+    return run_guard_var.get() or _unguarded
 
 
 def charge_guard(usage: Usage | None) -> None:
@@ -238,15 +288,19 @@ class GuardedToolHost:
     async def call(self, tool: str, args: Mapping[str, Any], *, call_id: str = "") -> ToolResult:
         if _cleared_var.get() != (tool, call_id):
             # Not known to be harmless until the host says so.
-            destructive = True
+            found: Found = UNSURE
             with contextlib.suppress(Exception):
-                destructive = any(d.name == tool and d.destructive for d in await self._base.list_tools())
+                found = await find_tool(self._base, tool)
+            destructive = found is UNSURE or (found is not None and found.destructive)
             call = ToolCall(id=call_id or "direct", tool=tool, args=dict(args), destructive=destructive)
             _, refusal = await self._guard.review(call)
             if refusal is not None:
                 return ToolResult.denied_(call_id, refusal)
         result: ToolResult = await self._base.call(tool, args, call_id=call_id)
         return result
+
+    async def _find_tool(self, name: str) -> Found:
+        return await find_tool(self._base, name)
 
     async def watch(self) -> AsyncIterator[Any]:
         async for event in self._base.watch():

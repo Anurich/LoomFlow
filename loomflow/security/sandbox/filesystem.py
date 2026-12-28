@@ -50,6 +50,7 @@ from collections.abc import AsyncIterator, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from ...core._tool_lookup import Found, find_tool
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
 from .base import register_inside
@@ -187,6 +188,9 @@ class FilesystemSandbox:
 
     async def list_tools(self, *, query: str | None = None) -> list[ToolDef]:
         return await self._inner.list_tools(query=query)
+
+    async def _find_tool(self, name: str) -> Found:
+        return await find_tool(self._inner, name)
 
     async def call(
         self,
