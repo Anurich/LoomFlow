@@ -228,7 +228,7 @@ dl.grid { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1
 .cloth a.on { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); opacity: 1; z-index: 1; overflow: visible; }
 .cloth a.going { background: repeating-linear-gradient(90deg, var(--dye) 0 4px, transparent 4px 6px); }
 .cloth .bar.waited { display: block; height: 100%; }
-.waited { background: repeating-linear-gradient(90deg, var(--surface) 0 3px, var(--weld) 3px 4px); }
+.waited { background: repeating-linear-gradient(90deg, var(--surface) 0 3px, var(--weld) 3px 5px); }
 .scale { grid-column: 2; position: relative; height: 18px; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .scale span { position: absolute; top: 2px; transform: translateX(-50%); white-space: nowrap; } .scale span:first-child { transform: none; }
 .legend { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--soft); padding-top: 4px; }
