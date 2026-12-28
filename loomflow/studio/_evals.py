@@ -50,24 +50,50 @@ def targets(agents: Iterable[Any] | Mapping[str, Any]) -> dict[str, Target]:
     """``create_app(agents=)`` as targets keyed by catalog key: Agent
     objects, or ``module:attribute`` names to import (a mapping's keys
     are only labels for the error messages)."""
-    from .._targets import load_target
     from ..agent.api import Agent
 
     items = list(agents.values()) if isinstance(agents, Mapping) else list(agents)
     out: dict[str, Target] = {}
     for item in items:
         spec = item if isinstance(item, str) else None
-        agent = load_target(item) if spec is not None else item
+        agent = _load(item) if spec is not None else item
         if not isinstance(agent, Agent):
             raise ValueError(
-                f"{spec or agent!r} is a {type(agent).__name__}, not an Agent: Studio runs evals on agents"
-                " (workflows aren't supported yet)"
+                f"{spec or agent!r} is a {type(agent).__name__}, not an Agent: Studio runs agents (workflows aren't"
+                " supported yet)"
             )
         key, name = agent_identity(agent)
         if key in out:
             raise ValueError(f"two agents are both named {name!r}; give them different name= values")
         out[key] = Target(key=key, name=name, spec=spec, agent=agent)
     return out
+
+
+def _load(spec: str) -> Any:
+    """The object ``spec`` names. Importing it runs the user's module,
+    so anything can go wrong; the message says what, and where."""
+    from .._targets import load_target
+
+    try:
+        return load_target(spec)
+    except Exception as exc:
+        kind = ImportError if isinstance(exc, ImportError) else ValueError
+        raise kind(f"couldn't load {spec}: {load_problem(exc)}") from exc
+
+
+def load_problem(exc: BaseException) -> str:
+    what = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc)
+    if isinstance(exc, SyntaxError):
+        return what  # names its file and line itself
+    # The last line of the user's own code it went through.
+    import site
+    import sysconfig
+    import traceback
+
+    ours = str(Path(__file__).resolve().parent.parent)
+    library = (sysconfig.get_path("stdlib"), *site.getsitepackages(), site.getusersitepackages(), ours, "<frozen")
+    frame = next((f for f in reversed(traceback.extract_tb(exc.__traceback__)) if not f.filename.startswith(library)), None)
+    return what if frame is None else f"{what} ({frame.filename}, line {frame.lineno})"
 
 
 # ---------------------------------------------------------------------------

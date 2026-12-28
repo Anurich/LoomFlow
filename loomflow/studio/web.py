@@ -8,8 +8,18 @@ The app reads recorded runs and changes only what people add on its
 pages: scores, and cases in datasets (``read_only=True`` turns that
 off). Every recorded value is HTML-escaped, and the pages carry a
 Content-Security-Policy that runs only the app's own script file, never
-one inside a page, and lets no other site frame them. It has no login: keep it on localhost, or behind your own authentication,
-because traces hold prompts, replies and tool payloads.
+one inside a page, and lets no other site frame them.
+
+It has no accounts. Traces hold prompts, replies and tool payloads, and
+with ``agents=`` anyone who can open the page can run your agents on
+your keys. So keep it on localhost, put it behind your own
+authentication, or give it a token everyone who may use it shares
+(``access_token=``, ``loom studio --token``): the page asks for it once,
+then a cookie stands for it. ``loom studio`` told to listen beyond this
+computer without a token runs no agents. ``create_app`` can't know where
+your own server listens, so an app you mount runs its ``agents`` for
+whoever reaches it, unless you pass that address as ``host=`` or set a
+token.
 
 Forms post back with a token only this app's pages carry, and a
 request is refused unless its ``Host`` is a name the app answers to
@@ -41,8 +51,10 @@ With ``agents=``, the page can run evals on those agents (see
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -54,8 +66,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import anyio
 import anyio.from_thread
 
-from ..serve.auth import route_path
-from . import _evals
+from ..serve.auth import is_loopback_host, route_path
+from . import _access, _evals
 from . import _pages as pages
 from ._assets import CSS
 from ._outcomes import experiment_state, is_long_expected
@@ -112,6 +124,8 @@ def create_app(
     read_only: bool = False,
     allowed_hosts: Collection[str] | None = None,
     agents: Iterable[Any] | Mapping[str, Any] = (),
+    access_token: str | None = None,
+    host: str | None = None,
 ) -> ASGIApp:
     """The Studio web app over the database at ``path`` (default
     ``.loomflow/studio.db``, the file :func:`loomflow.studio.enable`
@@ -125,6 +139,14 @@ def create_app(
     ``localhost``, ``127.0.0.1``, ``::1`` and ``*.localhost``); pass
     the name you reach it by when it runs elsewhere, or ``["*"]`` to
     answer to any.
+
+    ``access_token`` (12 characters or more) puts the whole app behind a
+    login form that asks for it; use HTTPS when it crosses a network.
+    ``host`` is the address your server will listen on, if you want the
+    check ``loom studio`` makes: when other computers can reach it and
+    there is no ``access_token``, the ``agents`` aren't loaded, and the
+    page says why it won't run them. Leave it out for an app you mount
+    behind your own authentication.
     """
     from .. import __version__
 
@@ -133,6 +155,14 @@ def create_app(
     token = secrets.token_urlsafe(24)
     form_token = None if read_only else token
     hosts = {h.lower().strip("[]") for h in (allowed_hosts if allowed_hosts is not None else LOOPBACK_HOSTS)}
+    access = _access.Access(access_token) if access_token is not None else None
+    # Why this Studio runs no agents though it was given some.
+    runs_off: str | None = None
+    if not is_loopback_host(host) and access is None and (specs := list(agents)):
+        runs_off = (f"{len(specs)} {'agent' if len(specs) == 1 else 'agents'} named, none loaded: Studio is listening "
+                    f"beyond this computer ({host}) without a token, so anyone who can reach this page could run them "
+                    f"with your keys. Start it with --token (or {_access.TOKEN_ENV} set), or without --host.")
+        agents = ()
     targets = _evals.targets(agents)
     runner = _evals.Runner(db_path, targets) if targets and not read_only else None
 
@@ -285,7 +315,7 @@ def create_app(
 
     def new_eval(arg: Callable[[str], str | None], project: str | None, store: StudioStore) -> _Response:
         if runner is None:
-            why = ("This Studio is read-only." if read_only and targets else
+            why = ("This Studio is read-only." if read_only and targets else html.escape(runs_off) if runs_off else
                    "Start Studio with the agents it may run, for example "
                    "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
                    "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
@@ -583,6 +613,26 @@ def create_app(
 
         return _Response(b"", then=start)
 
+    def log_in(scope: Scope, form: dict[str, list[str]]) -> _Response:
+        assert access is not None
+        client = scope.get("client") or ("",)
+        next_path = _access.safe_next((form.get("next") or ["/traces"])[0])
+        if (wait := access.wait(str(client[0]))) > 0:
+            return _Response(_access.login_page(next_path, error=f"Too many wrong tokens. Wait {math.ceil(wait)} "
+                                                f"second{'s' if wait > 1 else ''}, then try again."), status=429)
+        session = access.enter(str(client[0]), (form.get("access") or [""])[0].strip())
+        if session is None:
+            return _Response(_access.login_page(next_path, error="That isn't the token."), status=401)
+        response = _redirect(next_path)
+        response.headers.append((b"set-cookie", _access.set_cookie(
+            cookie(scope), session, path=quote(str(scope.get("root_path") or "").rstrip("/"), safe="/"),
+            secure=scope.get("scheme") == "https",
+        )))
+        return response
+
+    def cookie(scope: Scope) -> str:
+        return _access.cookie_name((scope.get("server") or (None, None))[1])
+
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             while True:
@@ -604,6 +654,15 @@ def create_app(
         if not host_ok(request):
             response = _Response("Studio doesn't answer to this host name. Open it at http://127.0.0.1, or start "
                                  "it with the name you use.", status=421, content_type=_TEXT)
+        elif access is not None and method == "POST" and path == "/login":
+            response = await _post(path, receive, request, lambda _, form: _Response(b"", then=lambda: log_in(scope, form)))
+        elif access is not None and path != "/static/studio.css" and not access.allows(request, cookie(scope)):
+            if path == "/health":
+                response = _Response(json.dumps({"ok": True}), content_type="application/json")
+            else:
+                asked = quote(path, safe="/%") + "?" + scope.get("query_string", b"").decode("latin-1")
+                next_path = _access.safe_next(asked.rstrip("?")) if method == "GET" else "/traces"
+                response = _Response(_access.login_page(next_path), status=401)
         elif method == "POST" and not read_only:
             response = await _post(path, receive, request, respond_post)
         elif method not in ("GET", "HEAD"):
@@ -626,6 +685,7 @@ def create_app(
             (b"x-content-type-options", b"nosniff"),
             (b"x-frame-options", b"DENY"),
             (b"referrer-policy", b"no-referrer"),
+            *([(b"cache-control", b"no-store")] if access is not None and not path.startswith("/static/") else []),
             *response.headers,
         ]
         await send({"type": "http.response.start", "status": response.status, "headers": headers})
