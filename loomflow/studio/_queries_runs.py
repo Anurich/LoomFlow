@@ -109,6 +109,27 @@ class RunQueries:
             ]
         return out
 
+    def shapes(self, trace_ids: Sequence[str], limit: int = 20_000) -> dict[str, list[dict[str, Any]]]:
+        """The steps of these runs without what they recorded, by run:
+        enough to draw them. Runs past ``limit`` steps in all are left
+        out, the longest first."""
+        if not trace_ids:
+            return {}
+        marks = ", ".join("?" for _ in trace_ids)
+        out: dict[str, list[dict[str, Any]]] = {}
+        with self._read() as conn:
+            sizes = conn.execute(
+                f"SELECT trace_id, COUNT(*) FROM spans WHERE trace_id IN ({marks}) GROUP BY trace_id ORDER BY 2",
+                list(trace_ids)).fetchall()
+            for trace_id, count in sizes:
+                limit -= count
+                if limit < 0:
+                    break
+                out[trace_id] = [dict(r) for r in conn.execute(
+                    "SELECT span_id, parent_id, name, kind, started_at, ended_at, status FROM spans"
+                    " WHERE trace_id = ? ORDER BY started_at, rowid", (trace_id,)).fetchall()]
+        return out
+
     def neighbours(self, trace_id: str, *, sort: str = "newest", **filters: Any) -> dict[str, Any]:
         """The runs around ``trace_id`` in the list with this ``sort``
         and these ``filters``: ``previous`` and ``next`` (trace ids or

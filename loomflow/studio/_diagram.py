@@ -335,6 +335,7 @@ def render(
         y0 = min(b.y for b in members) - 10
         x1 = max(b.x + b.w for b in members) + 12
         y1 = max(b.y + b.h for b in members) + 26
+        height = max(height, y1 + 4)  # below the last row there's only room for a node
         parts.append(
             f'<g class="dg-group"><rect x="{x0:.1f}" y="{y0:.1f}" width="{x1 - x0:.1f}" height="{y1 - y0:.1f}" rx="10"/>'
             f'<text x="{x0 + 10:.1f}" y="{y1 - 8:.1f}">{_e(_clip(str(group.get("label", "")), 60))}</text></g>'

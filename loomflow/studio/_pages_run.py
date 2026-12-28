@@ -3,12 +3,15 @@ order, and the bar to score it from."""
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from . import _weave
 from ._diagram import render as render_diagram
 from ._html import (
     _block,
@@ -30,7 +33,7 @@ from ._html import (
     status_html,
 )
 from ._pages_runs import run_status, thread_href
-from ._show import View, calls_html, messages_html, section
+from ._show import View, call_text, calls_html, messages_html, section
 
 KIND_LABELS = {
     "agent": "Agent run",
@@ -45,6 +48,9 @@ KIND_LABELS = {
 WHOLE_RUN_TEXT = 3_000_000
 """Characters of recorded text on the whole-run page; past them, each
 step shows the start of its texts and links to the step."""
+
+PREVIEWS = 300
+"""Steps whose row says what went in and out of them."""
 
 Span = Mapping[str, Any]
 
@@ -160,6 +166,35 @@ def steps_to_read(trace: Mapping[str, Any], chosen: Span | None) -> list[str]:
     return list(dict.fromkeys([chosen["span_id"], *root, *(s["span_id"] for s in tools)]))
 
 
+def steps_to_preview(trace: Mapping[str, Any]) -> list[str]:
+    """The steps whose content the list of steps quotes. A model call's
+    isn't needed: it holds a whole conversation, and what came of it is
+    in the steps around it."""
+    return [s["span_id"] for s in trace["spans"] if s["kind"] in ("tool", "agent", "step")][:PREVIEWS]
+
+
+def _preview(span: Span, asked: Sequence[str], handed: bool, blamed: bool, contents: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:
+    """What a step's row calls it, and what came of it, in a few words.
+    ``asked`` are the tools a model call asked for; ``handed``: an agent
+    did its work, whose own row says what came of it; ``blamed``: so did
+    whatever made it fail."""
+    content, name = contents.get(span["span_id"]) or {}, _step_name(span)
+    trouble = None if blamed else content.get("error") or span.get("error")
+    if span["kind"] == "tool":
+        if "args" in content:
+            name = call_text(span["name"], content["args"], 120)
+        said = trouble or (content.get("reason") if content.get("denied") else None if handed else content.get("result"))
+    elif span["kind"] == "model":
+        said = trouble or (f"asks for {', '.join(asked)}" if asked else "")
+    elif span["kind"] in ("agent", "workflow", "step") and not blamed:
+        # The run's own reply is beside the list already.
+        said = trouble or (content.get("output") if span.get("parent_id") else None)
+    else:
+        said = trouble
+    text = said if isinstance(said, str) else json.dumps(said, ensure_ascii=False, default=str) if said else ""
+    return name, first_line(re.sub(r"\*\*|__|`|^#+ ", "", text[:2_000]), 160)
+
+
 def _in_full(trace: Mapping[str, Any], contents: Mapping[str, Mapping[str, Any]], key: str) -> Any:
     """The run's ``input`` or ``output``: the trace keeps the start of
     it, its first step all of it."""
@@ -216,16 +251,21 @@ def trace_page(
     title = first_line(trace.get("input"), 140) or name
     problem = _first_problem(ordered)
     steps_view = link(span=selected if picked else None)
+    views = (f'<div class="steps-bar"><h2>Steps</h2><nav class="ranges steps-as" aria-label="How to show the steps">'
+             f'<a href="{steps_view}"{current(not whole)}>One at a time</a>'
+             f'<a href="{link(view="all")}"{current(whole)}>All on one page</a></nav></div>')
     if whole:
         steps = _whole_run(trace, ordered, contents, view, link)
-        body = f'<div data-part="steps">{steps}</div>{_architecture(trace, structure, name)}'
+        body = f'{views}<div data-part="steps">{steps}</div>{_architecture(trace, structure, name)}'
     else:
         detail = ""
         if chosen is not None:
-            detail = _step_detail(chosen, trace["spans"], contents, view, link, close=link() if picked else None)
-        body = f"""<div class="trace-split{" picked" if picked else ""}">
+            detail = _step_detail(chosen, trace["spans"], contents, view, link, close=link() if picked else None,
+                                  title=title)
+        body = f"""{_cloth(trace, ordered, chosen, link, now)}{views}
+<div class="trace-split{" picked" if picked else ""}">
 <div class="col">
-{_timeline(trace, ordered, chosen, link, now)}
+{_timeline(trace, ordered, chosen, link, now, contents)}
 {_architecture(trace, structure, name)}
 </div>
 <div class="detail" data-part="detail">
@@ -234,8 +274,6 @@ def trace_page(
     list_link = "/traces?" + str(keep["list"]) if keep.get("list") else None
     crumbs = f'<a href="{e(list_link) if list_link else href("/traces", project=trace["project"])}">Traces</a>'
     compare = href("/traces", project=trace["project"], agent=trace.get("agent_key"), compare=trace["trace_id"])
-    views = (f'<nav class="ranges steps-as" aria-label="How to show the steps"><a href="{steps_view}"{current(not whole)}>Step by step</a>'
-             f'<a href="{link(view="all")}"{current(whole)}>Whole run</a></nav>')
     keys = "j and k: next and previous step."
     if around:
         keys += " n and p: next and previous run."
@@ -244,8 +282,7 @@ def trace_page(
     return f"""<div class="crumbs">{crumbs}
 <span aria-hidden="true">/</span><span class="mono">{e(trace["trace_id"][:12])}</span>{_place(around, keep)}</div>
 <div class="head"><h1>{e(title)}</h1><div class="row-gap">
-{views}
-{f'<a class="btn small" href="{e(base)}/rerun">Run again</a>' if can_rerun else ""}
+{f'<a class="btn small primary" href="{e(base)}/rerun">Run again</a>' if can_rerun else ""}
 <a class="btn small" href="{compare}">Compare with…</a>
 <a class="btn small" href="{href(base + ".json")}">JSON</a></div></div>
 <dl class="meta" data-part="meta">{_meta(trace, name, now)}</dl>{about}
@@ -285,24 +322,24 @@ def _meta(trace: Mapping[str, Any], name: str, now: float) -> str:
                  f"{agent}</a>")
     user = "anonymous"
     if trace.get("user_id"):
-        user = f'<a href="{href("/traces", project=trace["project"], user=trace["user_id"])}">{e(trace["user_id"])}</a>'
-    pairs = [("Agent" if trace.get("kind") == "agent" else "Workflow", agent + version), ("User", user)]
-    if trace.get("session_id"):
-        turns = trace.get("thread_runs") or 1
-        url = thread_href(trace["session_id"], trace["project"], run=trace["trace_id"])
-        pairs.append(("Conversation", f'<a class="mono" href="{url}#t-{e(trace["trace_id"])}">{e(trace["session_id"])}</a>'
-                                      f' <span class="faint">({plural(turns, "run")})</span>'))
-    if trace.get("model"):
-        pairs.append(("Model", f'<span class="mono">{e(trace["model"])}</span>'))
+        user = f'<a href="{href("/traces", project=trace["project"], user=trace["user_id"])}" class="cut" title="{e(trace["user_id"])}">{e(trace["user_id"])}</a>'
     took = e(fmt_ms(trace.get("duration_ms")))
     if trace.get("status") == "running":
         took = "" if trace.get("stopped") else f'{fmt_elapsed(now - trace["started_at"])} so far'
     tokens_in, tokens_out = trace.get("tokens_in") or 0, trace.get("tokens_out") or 0
     cached = f", {fmt_int(trace['cached_tokens'])} from cache" if trace.get("cached_tokens") else ""
     parts = f' <span class="faint">({fmt_int(tokens_in)} in{cached}, {fmt_int(tokens_out)} out)</span>'
-    pairs += [("Started", e(fmt_ts(trace.get("started_at")))), ("Time", took),
-              ("Tokens", e(fmt_int(tokens_in + tokens_out)) + (parts if tokens_in or tokens_out else "")),
-              ("Cost", e(fmt_cost(trace.get("cost_usd")))), ("Status", run_status(trace))]
+    pairs = [("Status", run_status(trace)), ("Agent" if trace.get("kind") == "agent" else "Workflow", agent + version),
+             ("Time", took), ("Cost", e(fmt_cost(trace.get("cost_usd")))),
+             ("Tokens", e(fmt_int(tokens_in + tokens_out)) + (parts if tokens_in or tokens_out else "")),
+             ("Started", e(fmt_ts(trace.get("started_at")))), ("User", user)]
+    if trace.get("model"):
+        pairs.append(("Model", e(trace["model"])))
+    if trace.get("session_id"):
+        turns = trace.get("thread_runs") or 1
+        url = thread_href(trace["session_id"], trace["project"], run=trace["trace_id"])
+        pairs.append(("Conversation", f'<a class="cut" title="{e(trace["session_id"])}" href="{url}#t-{e(trace["trace_id"])}">'
+                                      f'{e(trace["session_id"])}</a> <span class="faint">({plural(turns, "run")})</span>'))
     if trace.get("experiment_id"):
         pairs.append(("Experiment", f'<a href="{href("/experiments/" + quote(trace["experiment_id"]))}">'
                                     f'case {e(trace.get("case_key"))}</a>'))
@@ -355,9 +392,8 @@ def _architecture(trace: Mapping[str, Any], structure: Mapping[str, Any] | None,
     agents_link = href("/agents/" + quote(trace["agent_key"], safe=""), project=trace["project"],
                        version=trace.get("agent_version"))
     return (
-        '<section class="panel pad" aria-label="Architecture" data-part="architecture"><div class="row-gap" '
-        'style="justify-content:space-between"><h2>Architecture</h2>'
-        '<span class="faint" style="font-size:13px">Highlighted: the agents, steps and tools this run used. '
+        '<section class="built" aria-label="Architecture" data-part="architecture"><div class="built-head"><h2>Architecture</h2>'
+        '<span class="faint">What this run used is highlighted. '
         f'<a href="{agents_link}">All versions</a></span></div>'
         + render_diagram(structure, uid="trace", title=f"{name} architecture", active=_used(trace["spans"]))
         + "</section>"
@@ -369,56 +405,81 @@ def _architecture(trace: Mapping[str, Any], structure: Mapping[str, Any] | None,
 # ---------------------------------------------------------------------------
 
 
-def _timeline(
-    trace: Mapping[str, Any], ordered: Sequence[tuple[Span, int]], chosen: Span | None, link: Any, now: float
-) -> str:
+def _times(trace: Mapping[str, Any], now: float) -> tuple[float, float, bool]:
+    """When the run's picture starts and ends, and whether it is still
+    going."""
     spans = trace["spans"]
     live = trace.get("status") == "running" and not trace.get("stopped")
     t0 = min((s["started_at"] for s in spans), default=trace["started_at"])
     t1 = max((s.get("ended_at") or s["started_at"] for s in spans), default=t0)
     if trace.get("status") == "running":
         t1 = max(t1, now if live else trace.get("heartbeat_at") or t1)
-    window = max(t1 - t0, 1e-6)
+    return t0, t1, live
+
+
+def _cloth(
+    trace: Mapping[str, Any], ordered: Sequence[tuple[Span, int]], chosen: Span | None, link: Any, now: float
+) -> str:
+    if not ordered:
+        return ""
+    t0, t1, _ = _times(trace, now)
+    return _weave.large([s for s, _ in ordered], chosen=chosen["span_id"] if chosen is not None else None,
+                        start=t0, end=t1, name=_step_name, waited=_waited, link=link)
+
+
+def _listed_steps(ordered: Sequence[tuple[Span, int]], chosen: str | None) -> list[tuple[Span, int]]:
+    """The steps worth a row, each with its depth among them. A turn
+    only groups the call and the tools under it, so it has one when
+    something about it needs saying."""
+    out: list[tuple[Span, int]] = []
+    inside: dict[str, int] = {}  # the depth of what is under each step
+    failed_below = {s.get("parent_id") for s, _ in ordered if s.get("error")}
+    for span, _ in ordered:
+        depth = inside.get(span.get("parent_id") or "", 0)
+        shown = span["kind"] != "turn" or span["span_id"] == chosen or (
+            bool(span.get("error")) and span["span_id"] not in failed_below)
+        inside[span["span_id"]] = depth + shown
+        if shown:
+            out.append((span, depth))
+    return out
+
+
+def _timeline(
+    trace: Mapping[str, Any], ordered: Sequence[tuple[Span, int]], chosen: Span | None, link: Any, now: float,
+    contents: Mapping[str, Mapping[str, Any]],
+) -> str:
+    _, t1, live = _times(trace, now)
     spent = _spent(ordered, older=trace.get("heartbeat_at") is None)
     chosen_id = chosen["span_id"] if chosen is not None else None
-    rows = [_timeline_row(s, depth, s["span_id"] == chosen_id, spent[s["span_id"]], t0, t1, window, live, link)
-            for s, depth in ordered]
-    ticks = "".join(
-        f'<span style="left:{p * 100:.1f}%">{e(fmt_ms(window * p * 1000) if p else "0")}</span>'
-        for p in (0.0, 1 / 3, 2 / 3)
-    )
-    return f"""<section class="panel timeline" aria-label="Timeline" data-part="timeline">
-<div class="panel-head"><h2>Timeline</h2><div class="legend">
-<span><span class="swatch k-model" aria-hidden="true"></span>Model call</span>
-<span><span class="swatch k-tool" aria-hidden="true"></span>Tool call</span>
-<span><span class="swatch k-step" aria-hidden="true"></span>Other step</span></div></div>
-<div class="tl-row tl-axis"><span>Step</span><span class="track" aria-hidden="true">{ticks}</span><span class="num tl-tokens">Tokens</span>
-<span class="num tl-cost">Cost</span><span class="num">Time</span></div>
-{"".join(rows) or '<p class="soft" style="padding:16px">No steps were recorded.</p>'}
+    asked: dict[str, dict[str, None]] = defaultdict(dict)  # by model call
+    latest: dict[str | None, str] = {}  # the last model call under each step
+    for span in trace["spans"]:
+        if span["kind"] == "model":
+            latest[span.get("parent_id")] = span["span_id"]
+        elif span["kind"] == "tool" and span.get("parent_id") in latest:
+            asked[latest[span.get("parent_id")]][str(span["name"])] = None
+    handed = {s.get("parent_id") for s in trace["spans"] if s["kind"] == "agent"}
+    blamed = {s.get("parent_id") for s in trace["spans"] if s.get("error")}
+    rows = "".join(
+        _timeline_row(s, depth, s["span_id"] == chosen_id, spent[s["span_id"]], t1, live, link,
+                      _preview(s, list(asked.get(s["span_id"], ())), s["span_id"] in handed, s["span_id"] in blamed, contents))
+        for s, depth in _listed_steps(ordered, chosen_id))
+    head = ('<div class="tl-row tl-axis"><span>Step</span><span class="num tl-tokens">Tokens</span>'
+            '<span class="num tl-cost">Cost</span><span class="num">Time</span></div>')
+    return f"""<section class="timeline" aria-label="Timeline" data-part="timeline">
+{head + rows if rows else '<p class="soft">No steps were recorded.</p>'}
 </section>"""
 
 
 def _timeline_row(
-    span: Span, depth: int, is_chosen: bool, spent: tuple[int, float], t0: float, t1: float, window: float,
-    live: bool, link: Any,
+    span: Span, depth: int, is_chosen: bool, spent: tuple[int, float], t1: float, live: bool, link: Any,
+    words: tuple[str, str],
 ) -> str:
     kind, status = span["kind"], span.get("status")
-    left = (span["started_at"] - t0) / window * 100
-    css = "k-error" if status == "error" else f"k-{e(kind)}"
+    css = "k-error" if status in ("error", "denied") else f"k-{e(kind)}"
     running = status == "running" and span.get("ended_at") is None
-    if kind == "event":
-        graphic = f'<span class="mark {css}" style="left:{left:.2f}%"></span>'
-        took = ""
-    else:
-        end = t1 if running else span.get("ended_at") or span["started_at"]
-        width = max(min((end - span["started_at"]) / window * 100, 100 - left), 0.4)
-        graphic = (f'<span class="bar {css}{" root" if depth == 0 else ""}{" going" if running else ""}" '
-                   f'style="left:{left:.2f}%;width:{width:.2f}%"></span>')
-        took = fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(_worked(span))
-        if waited := _waited(span):
-            # The first part of the bar: nothing ran yet.
-            graphic += (f'<span class="bar waited" style="left:{left:.2f}%;'
-                        f'width:{min(waited / 1000 / window * 100, width):.2f}%"></span>')
+    took = "" if kind == "event" else (
+        fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(_worked(span)))
     # A step of a run that went quiet didn't end, but it isn't running either.
     shown = "stopped" if running and not live else status
     note = "" if shown in (None, "ok") else " " + status_html(shown)
@@ -428,12 +489,13 @@ def _timeline_row(
         note += f' <span class="faint">waited {e(fmt_ms(waits))}</span>'
     tokens, cost = spent
     span_id = e(span["span_id"])
+    name, said = words
     return (
         f'<a class="tl-row{" tl-root" if depth == 0 else ""}" id="s-{span_id}" '
         f'href="{link(span=span["span_id"])}#s-{span_id}"{current(is_chosen)}>'
-        f'<span class="tl-name" style="padding-left:{min(depth, 12) * 14}px"><span class="dot {css}" aria-hidden="true"></span>'
-        f'<span class="label{" mono" if kind in ("model", "tool") else ""}" title="{e(_step_name(span))}">{e(_step_name(span))}</span>{note}</span>'
-        f'<span class="track" aria-hidden="true">{graphic}</span>'
+        f'<span class="tl-name" style="padding-left:{min(depth, 12) * 16}px"><span class="knot {css}" aria-hidden="true"></span>'
+        f'<span class="label{" mono" if kind == "tool" else ""}" title="{e(name)}">{e(name)}</span>{note}'
+        f'{f"<span class=said>{e(said)}</span>" if said else ""}</span>'
         f'<span class="num soft tl-tokens">{fmt_count(tokens) if tokens else ""}</span>'
         f'<span class="num soft tl-cost">{e(fmt_cost(cost)) if cost else ""}</span>'
         f'<span class="num soft">{e(took)}</span></a>'
@@ -492,8 +554,7 @@ def _facts(span: Span, content: Mapping[str, Any]) -> list[tuple[str, Any]]:
     facts: list[tuple[str, Any]] = []
     if kind == "agent" and span.get("parent_id") is None:
         # The top of the page already has the run's own figures.
-        return [(k, v) for k, v in (("Turns", attrs.get("turns")), ("Run", attrs.get("run_id")),
-                                    ("Fingerprint", attrs.get("fingerprint"))) if v not in (None, "")]
+        return [("Turns", attrs["turns"])] if (attrs.get("turns") or 0) > 1 else []
     if kind == "agent":
         facts = [
             ("Model", attrs.get("model")), ("Turns", attrs.get("turns")),
@@ -553,7 +614,7 @@ def _answers(
 
 def _step_parts(
     span: Span, spans: Sequence[Span], contents: Mapping[str, Mapping[str, Any]], view: View, link: Any,
-    before: Mapping[str, Any] | None = None,
+    before: Mapping[str, Any] | None = None, title: str | None = None,
 ) -> list[str]:
     """What a step recorded: what came out of it first, except on the
     whole-run page, which reads in the order things happened."""
@@ -594,6 +655,8 @@ def _step_parts(
                   ("output", "Reply" if kind == "agent" else "Output", True), ("parsed", "Parsed output", False),
                   ("input", "Input", False), ("reason", "Reason", False), ("message", "Message", False),
                   ("data", "Details", False)]
+        if span.get("parent_id") is None and not view.whole and content.get("input") == title:
+            fields = [f for f in fields if f[0] != "input"]  # it is the page's title
         if view.whole:
             fields.sort(key=lambda f: f[0] not in ("args", "input"))
         parts += [section(title, content[key], view, markdown=markdown)
@@ -603,10 +666,10 @@ def _step_parts(
 
 def _step_detail(
     span: Span, spans: Sequence[Span], contents: Mapping[str, Mapping[str, Any]], view: View, link: Any,
-    *, close: str | None,
+    *, close: str | None, title: str,
 ) -> str:
     kind, content = span["kind"], contents.get(span["span_id"]) or {}
-    parts = _step_parts(span, spans, contents, view, link)
+    parts = _step_parts(span, spans, contents, view, link, title=title)
     if not parts and kind not in ("turn", "span"):
         waiting = span.get("status") == "running"
         parts.append(f'<p class="soft">{"Nothing recorded yet." if waiting else "Nothing more was recorded for this step."}</p>')
@@ -620,9 +683,9 @@ def _step_detail(
         switch = (f'<a href="{link(text=None if view.plain else "plain", **here)}">'
                   f'{"Show formatted" if view.plain else "Show plain text"}</a>')
     closing = f'<a class="btn small sheet-close" href="{close}">Close</a>' if close else ""
-    return f"""<section class="panel pad" id="detail" aria-label="Selected step">
+    return f"""<section class="reader" id="detail" aria-label="Selected step">
 <div class="step-title"><div><span class="faint">{e(KIND_LABELS.get(kind, kind))}</span>
-<h2{' class="mono"' if kind in ("model", "tool") else ""}>{e(_step_name(span))}</h2></div><div class="row-gap">{switch}{closing}</div></div>
+<h2{' class="mono"' if kind == "tool" else ""}>{e(_step_name(span))}</h2></div><div class="row-gap">{switch}{closing}</div></div>
 {f'<dl class="grid">{facts}</dl>' if facts else ""}
 {"".join(parts)}
 {everything}
@@ -662,8 +725,8 @@ def _whole_run(
             "stopped" if span.get("status") == "running" and trace.get("stopped") else span.get("status"))
         out.append(
             f'<section class="step{"" if parts else " bare"}" id="s-{span_id}" style="--depth:{min(depth, 8)}">'
-            f'<div class="step-head"><span class="dot {"k-error" if span.get("status") == "error" else "k-" + e(kind)}" aria-hidden="true"></span>'
-            f'<h3{" class=mono" if kind in ("model", "tool") else ""}>{e(_step_name(span))}</h3>'
+            f'<div class="step-head"><span class="knot {"k-error" if span.get("status") == "error" else "k-" + e(kind)}" aria-hidden="true"></span>'
+            f'<h3{" class=mono" if kind == "tool" else ""}>{e(_step_name(span))}</h3>'
             f'<span class="faint">{e(KIND_LABELS.get(kind, kind))}</span>{note}'
             f'<span class="soft">{e(", ".join(f for f in facts if f))}</span>'
             f'<a href="{link(span=span["span_id"], view=None)}#s-{span_id}">Open step</a></div>{"".join(parts)}</section>'
@@ -724,7 +787,7 @@ def _review_bar(
     status = f'<div class="notice ok" role="status">{notice}</div>' if notice else ""
     head = f'<div class="review-row"><span class="review-label">Scores</span><div class="chips">{chips}</div>'
     if not token:
-        return f'<section class="panel review" id="scores" aria-label="Scores">{head}</div>{status}</section>'
+        return f'<section class="review" id="scores" aria-label="Scores">{head}</div>{status}</section>'
     action = f"/traces/{e(quote(trace['trace_id']))}"
     go_on = ""
     if around and around.get("next"):
@@ -736,7 +799,7 @@ def _review_bar(
 
     suggestions = list(dict.fromkeys(["review", *keys]))
     last = datasets[0] if datasets else ""
-    return f"""<section class="panel review" id="scores" aria-label="Scores">
+    return f"""<section class="review" id="scores" aria-label="Scores">
 {head}
 <div class="review-actions">
 <form class="inline review-quick" method="post" action="{action}/scores">{_token_field(token)}{kept}<input type="hidden" name="key" value="review">
@@ -789,4 +852,4 @@ def added_notice(dataset: Mapping[str, Any], *, updated: bool = False) -> str:
             f'which has {plural(count, "case")}.')
 
 
-__all__ = ["added_notice", "chosen_step", "steps_to_read", "trace_page"]
+__all__ = ["added_notice", "chosen_step", "steps_to_preview", "steps_to_read", "trace_page"]

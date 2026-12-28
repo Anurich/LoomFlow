@@ -26,7 +26,7 @@ from ._pages_evals import (
     long_expected_warning,
     starting_page,
 )
-from ._pages_run import added_notice, chosen_step, steps_to_read, trace_page
+from ._pages_run import added_notice, chosen_step, steps_to_preview, steps_to_read, trace_page
 from ._pages_runs import SORT_LABELS, traces_page
 from ._pages_threads import thread_page, threads_choice_page
 from ._trends import RANGES
@@ -61,6 +61,7 @@ __all__ = [
     "not_found",
     "safe_name",
     "starting_page",
+    "steps_to_preview",
     "steps_to_read",
     "thread_page",
     "threads_choice_page",

@@ -15,7 +15,7 @@ from ._outcomes import word_diff
 from ._pages_compare import _marked
 from ._pages_run import _ordered, _step_name
 from ._pages_runs import run_status
-from ._show import call_text
+from ._show import View, call_text, value_html
 
 MAX_STEPS = 400
 """Steps of each run lined up."""
@@ -34,13 +34,13 @@ def _texts(title: str, a: Any, b: Any) -> str:
     if not ta and not tb:
         return ""
     if ta == tb:
-        return (f'<section class="panel pad" aria-label="{title}"><h2>{title} <span class="faint">the same in both</span></h2>'
-                f'<div class="text">{e(ta)}</div></section>')
+        return (f'<section class="cmp-text" aria-label="{title}"><h2>{title} <span class="faint">the same in both</span></h2>'
+                f"{value_html(a, View(), markdown=title == 'Reply')}</section>")
     diff = word_diff(ta, tb)
     note = {"all": "They have few words in common, so none are marked.",
             "long": "They are too long to mark what differs."}.get(diff.note, "Marked words are not in the other one.")
     empty = '<span class="faint">(nothing)</span>'
-    return f"""<section class="panel pad" aria-label="{title}"><h2>{title}</h2>
+    return f"""<section class="cmp-text" aria-label="{title}"><h2>{title}</h2>
 <div class="pair"><div><h3>Run A</h3><div class="text" tabindex="0">{_marked(diff.a) if ta else empty}</div></div>
 <div><h3>Run B</h3><div class="text" tabindex="0">{_marked(diff.b) if tb else empty}</div></div></div>
 {f'<p class="hint">{note}</p>' if ta and tb else ""}</section>"""
@@ -209,8 +209,11 @@ def compare_runs_page(a: Run, b: Run, *, agent_labels: Mapping[str, str]) -> str
         ("Model calls", fmt_int(models_a), fmt_int(models_b), _delta(models_a, models_b, fmt_int)),
         ("Tools called", e(_tools_used(a)), e(_tools_used(b)), "" if _tools_used(a) == _tools_used(b) else "different"),
     ]
-    fact_rows = "".join(f'<tr><th scope="row">{k}</th><td>{x}</td><td>{y}</td><td class="soft">{e(d) or "the same"}</td></tr>'
-                        for k, x, y, d in facts)
+    alike = [(k, x) for k, x, _, d in facts if d in ("", "the same")]
+    fact_rows = "".join(f'<tr><th scope="row">{k}</th><td>{x}</td><td>{y}</td><td class="soft">{e(d)}</td></tr>'
+                        for k, x, y, d in facts if d not in ("", "the same"))
+    same = "".join(f"<div><dt>{k}</dt><dd>{x}</dd></div>" for k, x in alike)
+    same = f'<div class="cmp-same"><h2>The same in both</h2><dl class="meta">{same}</dl></div>' if same else ""
     rows = line_up(steps_a[:MAX_STEPS], steps_b[:MAX_STEPS])
     first = next((i for i, r in enumerate(rows) if r[2]), None)
     lines = []
@@ -236,10 +239,10 @@ def compare_runs_page(a: Run, b: Run, *, agent_labels: Mapping[str, str]) -> str
 <a class="btn small" href="{href("/traces", project=a["project"], agent=a.get("agent_key"), compare=a["trace_id"])}">Pick another B</a></div></div>
 {_summary(a, b, (text(a, root_a, "output"), text(b, root_b, "output")), None if first is None else rows[first])}
 <div class="panel scroll"><table class="cmp-facts"><thead><tr><td></td>{head(a, "A")}{head(b, "B")}<th>B against A</th></tr></thead>
-<tbody>{fact_rows}</tbody></table></div>
+<tbody>{fact_rows}</tbody></table></div>{same}
 {_texts("Input", text(a, root_a, "input"), text(b, root_b, "input"))}
 {_texts("Reply", text(a, root_a, "output"), text(b, root_b, "output"))}
-<section class="panel scroll" aria-label="Steps"><div class="panel-head"><h2>Steps</h2><span class="soft">{jump}</span></div>
+<section class="cmp-text scroll" aria-label="Steps"><div class="built-head"><h2>Steps</h2><span class="soft">{jump}</span></div>
 <table class="cmp-steps"><thead><tr><th>Run A</th><th>Run B</th><th>Difference</th></tr></thead><tbody>{"".join(lines)}</tbody></table></section>"""
 
 

@@ -8,8 +8,9 @@ from __future__ import annotations
 #   its ``data-part`` elements that changed are swapped in; the page that
 #   comes back says whether to go on. Picking a step on a run's page swaps
 #   the same way. The HTML is Studio's own page, already escaped.
+# * Choosing a filter of the runs list applies it.
 # * Clicking anywhere on a row of the runs list opens its run.
-# * Keys: j / k through rows or steps, and whatever ``data-key`` names.
+# * Keys: j / k through rows or steps, / to search the list, and whatever ``data-key`` names.
 _RUNS = """
 (function () {
   "use strict";
@@ -104,7 +105,9 @@ _RUNS = """
 
   doc.addEventListener("click", function (event) {
     if (event.defaultPrevented || event.button || !event.target.closest) return;
-    var step = event.target.closest("a.tl-row");
+    var menu = doc.querySelector(".menu[open]");
+    if (menu && !menu.contains(event.target)) menu.open = false;
+    var step = event.target.closest("a.tl-row, a[data-step]");
     if (step && !modified(event)) { event.preventDefault(); pick(step, true); return; }
     var row = event.target.closest(".runs tr.link");
     if (!row || event.target.closest("a, button, input")) return;
@@ -113,7 +116,15 @@ _RUNS = """
     if (event.metaKey || event.ctrlKey) open(link.href, "_blank", "noopener"); else location.href = link.href;
   });
 
+  // Choosing a filter applies it.
+  doc.addEventListener("change", function (event) {
+    var form = event.target.closest(".run-filters");
+    if (form && event.target.matches("select, input[type=checkbox], input[type=text]")) form.requestSubmit();
+  });
+
   doc.addEventListener("keydown", function (event) {
+    var menu = event.key === "Escape" && doc.querySelector(".menu[open]");
+    if (menu) { menu.open = false; menu.querySelector("summary").focus(); return; }
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.target.closest("input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]")) return;
     var key = event.key, move = key === "j" ? 1 : key === "k" ? -1 : 0;
@@ -140,6 +151,8 @@ _RUNS = """
       if (steps.length || rows && rows.length) event.preventDefault();
       return;
     }
+    var search = key === "/" && doc.getElementById("f-q");
+    if (search) { event.preventDefault(); search.focus(); search.select(); return; }
     if (!/^[a-z]$/.test(key)) return;
     var named = doc.querySelector('[data-key="' + key + '"]');
     if (named) { event.preventDefault(); named.click(); }

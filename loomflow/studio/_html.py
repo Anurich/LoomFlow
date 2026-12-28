@@ -10,6 +10,8 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from . import _fonts
+
 # ---------------------------------------------------------------------------
 # Formatting
 # ---------------------------------------------------------------------------
@@ -161,9 +163,10 @@ def layout(
     version: str,
     live: int | None = None,
     reload: bool = True,
+    can_try: bool = False,
 ) -> str:
-    """The page around ``body``. ``live``: what it shows is still
-    changing. The page's script fetches it again every that many
+    """The page around ``body``. ``can_try``: Studio has agents to talk
+    to. ``live``: what it shows is still changing. The page's script fetches it again every that many
     seconds; without scripts the browser reloads it, unless ``reload``
     is off (someone may be typing)."""
     def item(path: str, label: str, key: str) -> str:
@@ -183,12 +186,9 @@ def layout(
         if len(projects) > 1
         else ""
     )
-    projects_html = (
-        f'<div class="nav-group"><span class="nav-label">Projects</span>{all_link}{project_links}</div>'
-        if projects
-        else ""
-    )
+    projects_html = f'<div class="menu-group"><h2>Projects</h2>{all_link}{project_links}</div>' if projects else ""
     chosen = project or ("All projects" if len(projects) > 1 else projects[0] if projects else "About this file")
+    trying = f'<a class="btn small try-link" href="/try"{current(active == "try", "page")}>Try an agent</a>' if can_try else ""
     refresh = f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>' if live and reload else ""
     return f"""<!doctype html>
 <html lang="en">
@@ -197,28 +197,28 @@ def layout(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(title)} · Loomflow Studio</title>{refresh}
 <link rel="stylesheet" href="/static/studio.css">
+<link rel="preload" href="/static/fonts/{_fonts.FIRST}" as="font" type="font/woff2" crossorigin>
 <script src="/static/studio.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the page</a>
-<div class="shell">
-<nav class="nav" aria-label="Studio">
-  <a class="brand" href="{href("/traces", project=project)}">{_MARK}<span>Loomflow Studio</span></a>
-  <div class="nav-group nav-main">
-    {item("/traces", "Traces", "traces")}
-    {item("/agents", "Agents", "agents")}
-    {item("/experiments", "Experiments", "experiments")}
-    {item("/datasets", "Datasets", "datasets")}
-  </div>
-  <details class="nav-more wide-open"><summary>{e(chosen)}</summary>
-  {projects_html}
-  <div class="nav-foot"><span>Reading</span><span class="mono soft">{e(db_path)}</span><span>loomflow {e(version)}</span></div>
-  </details>
+<header class="bar-top">
+<a class="brand" href="{href("/traces", project=project)}">{_MARK}<span>Loomflow Studio</span></a>
+<nav class="sections" aria-label="Studio">
+{item("/traces", "Traces", "traces")}
+{item("/agents", "Agents", "agents")}
+{item("/experiments", "Experiments", "experiments")}
+{item("/datasets", "Datasets", "datasets")}
 </nav>
+{trying}
+<details class="menu"><summary><span class="sr">Project: </span>{e(chosen)}</summary>
+<div class="menu-box">{projects_html}
+<div class="menu-group about"><h2>Reading</h2><span class="mono">{e(db_path)}</span><span class="faint">loomflow {e(version)}</span></div></div>
+</details>
+</header>
 <main id="main" tabindex="-1"{f' data-live="{int(live)}"' if live else ""}>
 {body}
 </main>
-</div>
 </body>
 </html>"""
 
@@ -279,4 +279,4 @@ def _num(value: Any) -> str:
 
 def _block(title: str, text: str) -> str:
     heading = f"<h3>{e(title)}</h3>" if title else ""
-    return f'<div style="display:flex;flex-direction:column;gap:6px">{heading}<pre class="code">{e(text)}</pre></div>'
+    return f'<div class="part">{heading}<pre class="code">{e(text)}</pre></div>'

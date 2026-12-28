@@ -132,7 +132,7 @@ def cutter(win: Window, now: float) -> Callable[[float, float], list[float]]:
 # Drawing
 # ---------------------------------------------------------------------------
 
-_HEIGHT = 40
+_HEIGHT = 34
 
 
 def _bucket_name(start: float, unit: str) -> str:
@@ -244,8 +244,8 @@ def strip(
         ("Cost", link(sort="costliest"),
          _changed(fmt_cost(data["cost_usd"]), was(lambda t: fmt_cost(t["cost_usd"])), rose("cost_usd")),
          _bars(trend, links, names, lambda b: b["cost_usd"], lambda b: fmt_cost(b["cost_usd"]), "runs")),
-        ("Time", link(sort="slowest"),
-         f"Median {median}<br>Slowest 5% over {slow}",
+        ("Median time", link(sort="slowest"),
+         f"{median}<br>Slowest 5% over {slow}",
          _bars(trend, links, names, lambda b: b["median_ms"] or 0.0,
                lambda b: f'median {fmt_ms(b["median_ms"]) or "n/a"}, slowest 5% over {fmt_ms(b["p95_ms"]) or "n/a"}',
                "runs", over=lambda b: b["p95_ms"] or 0.0)),
@@ -253,8 +253,8 @@ def strip(
     last = "now" if win.until is None and win.since is not None else _tick(trend[-1]["start"], unit)
     ticks = f"<span>{e(_tick(start, unit))}</span><span>{e(last)}</span>"
     columns = "".join(
-        f'<div class="trend"><h2><a href="{url}">{title}</a></h2><p>{words}</p>{bars}'
-        f'<div class="ticks" aria-hidden="true">{ticks}</div></div>'
+        f'<div class="trend"><div><h2><a href="{url}">{title}</a></h2><p>{words}</p></div><div>{bars}'
+        f'<div class="ticks" aria-hidden="true">{ticks}</div></div></div>'
         for title, url, words, bars in panels
     )
     compared = ""

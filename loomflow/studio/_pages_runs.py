@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from . import _trends
+from . import _trends, _weave
 from ._html import (
     _options,
     current,
@@ -74,9 +75,8 @@ def _filters_form(
     clear = href("/traces", project=project, compare=filters.get("compare"))
     return f"""<form class="filters run-filters" method="get" action="/traces" role="search">
 {kept}
-<div class="filter-search"><label class="sr" for="f-q">Search runs</label>
+<label class="sr" for="f-q">Search runs</label>
 <input id="f-q" type="search" name="q" value="{e(filters.get("q"))}" placeholder="Search inputs, replies, tool calls">
-<button class="btn" type="submit">Apply</button></div>
 <details class="filter-more wide-open"><summary>Filters{f" ({in_use} on)" if in_use else ""}</summary>
 <div class="filter-row">
 {_select("agent", "Agent", agents, filters.get("agent"))}
@@ -88,7 +88,8 @@ def _filters_form(
 {_select("sort", "Sort", list(SORT_LABELS.items()), filters.get("sort") or "newest")}
 <label class="check"><input type="checkbox" name="problems" value="1"{" checked" if filters.get("problems") else ""}> Problems only</label>
 <label class="check"><input type="checkbox" name="unscored" value="1"{" checked" if filters.get("unscored") else ""}> Not scored</label>
-<a class="clear" href="{clear}">Clear</a>
+<button class="btn small apply" type="submit">Apply</button>
+{f'<a class="clear" href="{clear}">Clear</a>' if in_use or filters.get("q") else ""}
 </div></details></form>"""
 
 
@@ -133,10 +134,12 @@ def traces_page(
     agent_labels: Mapping[str, str],
     window: _trends.Window,
     picking: Mapping[str, Any] | None = None,
+    shapes: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> str:
     """The list. ``filters`` are the address's own parameters;
     ``picking`` is the run chosen to compare another with
-    (``trace``, and ``same``: runs given the same input)."""
+    (``trace``, and ``same``: runs given the same input); ``shapes``
+    holds each run's steps, to draw it."""
     total, traces, start = data["total"], data["traces"], data["offset"]
     now = time.time()
     page = start // page_size
@@ -178,9 +181,19 @@ def traces_page(
             return link(compare=t["trace_id"])
         return href("/traces/" + quote(t["trace_id"]), list=came_from)
 
-    rows = "".join(_row(t, target(t), agent_labels, now) for t in traces if t["trace_id"] != first)
+    # In the order of time, a line for each day; then a row says only the time.
+    by_day = sort in ("newest", "oldest")
+    listed, day = [], None
+    for t in traces:
+        if t["trace_id"] == first:
+            continue
+        if by_day and (its := datetime.fromtimestamp(t["started_at"]).date()) != day:
+            day = its
+            listed.append(f'<tr class="day" role="row"><th role="cell" colspan="7" scope="colgroup">{e(_day(its))}</th></tr>')
+        listed.append(_row(t, target(t), agent_labels, now, (shapes or {}).get(t["trace_id"], ()), clock=by_day))
+    rows = "".join(listed)
     if not traces:
-        rows = (f'<tr><td colspan="10" class="soft">No runs match. '
+        rows = (f'<tr><td colspan="9" class="soft">No runs match. '
                 f'<a href="{href("/traces", project=project)}">Clear the filters</a></td></tr>')
     pages = (total + page_size - 1) // page_size
     back, on = ("Newer", "Older") if sort == "newest" else ("Previous", "Next")
@@ -191,20 +204,20 @@ def traces_page(
         place += f", page {fmt_int(page + 1)} of {fmt_int(pages)}"
     compare_link = "" if compare or total < 2 else f'<a class="btn small" href="{link(compare="pick")}">Compare two runs</a>'
     return f"""<div class="head"><div><h1>Traces</h1><p class="lede" data-part="counts">{", ".join(counts)}</p></div>
-<nav class="ranges" aria-label="Time">{ranges}</nav></div>
+<div class="row-gap">{compare_link}<nav class="ranges" aria-label="Time">{ranges}</nav></div></div>
 {scope}{_pick_banner(picking, compare, link(compare=None))}
 {_trends.strip(data, window, link, now)}
 {_filters_form(filters, options, project, agent_labels)}
 <div class="panel runs-panel" data-part="runs">
 <table class="runs" role="table">
-<thead role="rowgroup"><tr role="row"><th class="c-status">Status</th>{_sortable("Started", "newest", "oldest", sort, link, "c-started")}
-<th class="c-agent">Agent</th><th class="c-input">Input</th><th class="c-user">User</th><th class="c-model">Model</th>
+<thead role="rowgroup"><tr role="row">{_sortable("Started", "newest", "oldest", sort, link, "c-started")}
+<th class="c-input">Input</th><th class="c-shape">What it did</th><th class="c-agent">Agent</th><th class="c-user">User</th>
 {_sortable("Tokens", "most-tokens", "fewest-tokens", sort, link, "num c-tokens")}{_sortable("Cost", "costliest", "cheapest", sort, link, "num c-cost")}{_sortable("Time", "slowest", "fastest", sort, link, "num c-time")}
 <th class="c-score">Score</th></tr></thead>
 <tbody role="rowgroup">{rows}</tbody>
 </table></div>
 <div class="pager"><span>{newer}</span><span>{place}</span><span>{older}</span></div>
-{f'<div class="row-gap">{compare_link}</div>' if compare_link else ""}"""
+"""
 
 
 def thread_href(session: str, project: str | None, **params: Any) -> str:
@@ -232,7 +245,19 @@ def latest_scores(t: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return list(reversed(t.get("scores") or []))
 
 
-def _row(t: Mapping[str, Any], link: str, agent_labels: Mapping[str, str], now: float) -> str:
+def _day(day: date) -> str:
+    today = datetime.now().date()
+    if day == today:
+        return "Today"
+    if day == today - timedelta(days=1):
+        return "Yesterday"
+    return f"{day:%A}, {day:%b} {day.day}" + ("" if day.year == today.year else f", {day.year}")
+
+
+def _row(
+    t: Mapping[str, Any], link: str, agent_labels: Mapping[str, str], now: float, steps: Sequence[Mapping[str, Any]],
+    *, clock: bool,
+) -> str:
     name = agent_labels.get(t.get("agent_key") or "", t.get("name") or "run")
     version = f' <span class="ver">v{e(t["agent_version"])}</span>' if t.get("agent_version") else ""
     scores = latest_scores(t)
@@ -243,7 +268,12 @@ def _row(t: Mapping[str, Any], link: str, agent_labels: Mapping[str, str], now: 
     took = fmt_ms(t.get("duration_ms"))
     if t.get("status") == "running" and not t.get("stopped"):
         took = fmt_elapsed(now - t["started_at"])
-    text = first_line(t.get("input"), 200) or "(no input)"
+    text = first_line(t.get("input"), 300) or "(no input)"
+    started = f"{datetime.fromtimestamp(t['started_at']):%H:%M:%S}" if clock else fmt_ts(t.get("started_at"))
+    # A run that went well says so only to a screen reader: what is
+    # written on a row is what needs a look.
+    fine = (t.get("status") or "ok") == "ok" and not t.get("tool_errors")
+    state = '<span class="sr">ok. </span>' if fine else run_status(t)
 
     def cell(css: str, content: str, full: Any = None) -> str:
         title = f' title="{e(first_line(full, 400))}"' if full else ""
@@ -251,12 +281,11 @@ def _row(t: Mapping[str, Any], link: str, agent_labels: Mapping[str, str], now: 
 
     return (
         '<tr class="link" role="row">'
-        + cell("c-status", run_status(t), t.get("error"))
-        + cell("c-started soft", e(fmt_ts(t.get("started_at"))))
-        + cell("c-agent", f"<strong>{e(name)}</strong>{version}", name)
-        + cell("c-input", f'<a href="{link}">{e(text)}</a>', t.get("input"))
+        + cell("c-started soft", e(started), fmt_ts(t.get("started_at")))
+        + cell("c-input", f'{state}<a href="{link}">{e(text)}</a>', t.get("error") or t.get("input"))
+        + cell("c-shape", _weave.small(steps, t.get("ended_at") or t.get("heartbeat_at") or now if t.get("stopped") else now))
+        + cell("c-agent", f"{e(name)}{version}", ", ".join(str(x) for x in (name, t.get("model")) if x))
         + cell("c-user soft", e(t.get("user_id")), t.get("user_id"))
-        + cell("c-model soft", e(t.get("model")), t.get("model"))
         + cell("num c-tokens", fmt_count(tokens) if tokens else "", f"{fmt_int(tokens)} tokens" if tokens else None)
         + cell("num c-cost", e(fmt_cost(t.get("cost_usd")) if t.get("cost_usd") else ""))
         + cell("num c-time", e(took))

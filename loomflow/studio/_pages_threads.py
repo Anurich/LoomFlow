@@ -94,12 +94,12 @@ def thread_page(
                   f'{"Show formatted" if view.plain else "Show plain text"}</a>')
     return f"""<div class="crumbs"><a href="{href("/traces", project=project)}">Traces</a>
 <span aria-hidden="true">/</span><span>Conversation</span></div>
-<div class="head"><h1 class="mono thread-id">{e(session)}</h1><div class="row-gap">{switch}
+<div class="head"><h1 class="thread-id">{e(session)}</h1><div class="row-gap">{switch}
 <a class="btn small" href="{href("/traces", project=project, session=session)}">Show as a list</a></div></div>
-<dl class="meta">{"".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in facts if v)}</dl>
-{pager}
+<div class="with-aside"><div class="main">{pager}
 <ol class="turns" data-part="turns" start="{offset + 1}">{turns}</ol>
-{pager}"""
+{pager}</div>
+<aside aria-label="About this conversation"><dl class="facts">{"".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in facts if v)}</dl></aside></div>"""
 
 
 def _turn(
@@ -133,11 +133,11 @@ def _turn(
         scores,
     ]
     return f"""<li class="turn panel" id="t-{e(t["trace_id"])}"{current(here)}>
-<div class="turn-head"><span class="faint">{number}</span><span class="soft">{e(fmt_day(t["started_at"]))} {e(time.strftime("%H:%M:%S", time.localtime(t["started_at"])))}</span>
+<div class="turn-head"><strong class="turn-no">{number}</strong><span class="soft">{e(fmt_day(t["started_at"]))} {e(time.strftime("%H:%M:%S", time.localtime(t["started_at"])))}</span>
 <span class="turn-facts">{"".join(f"<span>{f}</span>" for f in facts if f)}</span><a href="{link}">Open run<span class="sr"> {number}: {e(first_line(said, 60))}</span></a></div>
-<div class="msg"><span class="role">user</span><div class="body">{value_html(said, view) if said not in (None, "") else '<span class="faint">(not recorded)</span>'}</div></div>
+<div class="msg said"><span class="role">User</span><div class="body">{value_html(said, view) if said not in (None, "") else '<span class="faint">(not recorded)</span>'}</div></div>
 {_tools(t, link)}
-<div class="msg"><span class="role">reply</span><div class="body">{answer}</div></div></li>"""
+<div class="msg"><span class="role">Reply</span><div class="body">{answer}</div></div></li>"""
 
 
 def _tools(t: Mapping[str, Any], link: str) -> str:
@@ -151,7 +151,7 @@ def _tools(t: Mapping[str, Any], link: str) -> str:
     names = ", ".join(f"{n} ×{c}" if c > 1 else n for n, c in counts.items())
     calls = "".join(_tool(s, link) for s in tools)
     trouble = f' <span class="bad">{fmt_int(failed)} failed</span>' if failed else ""
-    return (f'<div class="msg"><span class="role">tools</span><div class="body"><details class="fold-text"><summary>'
+    return (f'<div class="msg"><span class="role">Tools</span><div class="body"><details class="fold-text"><summary>'
             f'<span class="mono">{e(names)}</span>{trouble}</summary>{calls}</details></div></div>')
 
 
