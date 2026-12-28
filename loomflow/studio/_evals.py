@@ -17,12 +17,13 @@ import logging
 import time
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import anyio
 
+from ..core._guard import RunGuard, guarded
 from . import _state
 from ._catalog import agent_identity
 
@@ -241,6 +242,16 @@ def read_cases(text: str) -> list[Any]:
     return cases
 
 
+def recording_settings(path: Path, project: str) -> _state.Settings:
+    """How runs the web app starts are recorded: to the file the page
+    shows, all of them, with the redaction and content choices the
+    agent's own module made (``studio.enable(redact=...)``)."""
+    chosen = _state.get_global() or _state.settings_from_env() or _state.Settings()
+    same_file = chosen.path.expanduser().resolve() == path.expanduser().resolve()
+    return replace(chosen, path=path, project=project, sample_rate=1.0,
+                   keep_days=chosen.keep_days if same_file else None)
+
+
 @dataclass
 class Run:
     """An eval the web app started."""
@@ -306,7 +317,7 @@ class Runner:
             self._record_stop(run, run.stop_reason, created=False)
 
     def _record_stop(self, run: Run, reason: str, *, created: bool) -> None:
-        recorder = _state.recorder_for(_state.Settings(path=self.db_path, project=run.project))
+        recorder = _state.recorder_for(recording_settings(self.db_path, run.project))
         if not created:
             # Stopped before the harness recorded the experiment: its
             # page still needs a row to say so.
@@ -329,7 +340,7 @@ class Runner:
         from . import dataset as load_dataset
 
         run.started = True
-        settings = _state.Settings(path=self.db_path, project=project)
+        settings = recording_settings(self.db_path, project)
         recorder = _state.recorder_for(settings)
         # Only this task's context: the eval and its runs record to the
         # file the page shows, under the id the page already links to.
@@ -343,7 +354,10 @@ class Runner:
         try:
             cases = load_dataset(run.dataset, project=project, path=self.db_path)
             harness = EvalHarness(run.target.agent, metrics, concurrency=concurrency)
-            await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
+            # The harness checks the limit before each run; the guard also
+            # stops a run (or an agent under it) that passes it midway.
+            with guarded(RunGuard(max_cost_usd=max_cost_usd)):
+                await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
         except asyncio.CancelledError:
             stopped(run.stop_reason)
             raise
