@@ -20,6 +20,7 @@ from typing import Any
 
 import anyio
 
+from ..core._guard import stops_while_asking
 from ..core.errors import LoomError
 from ..core.types import Event
 from .checkpoint import WorkflowCheckpointError, check_value
@@ -275,6 +276,10 @@ async def pause_for_approval(call: Any, user_id: str | None = None) -> Any:
     return answer
 
 
+# A run guard's person (core/_guard.py) answers instead of pausing.
+pause_for_approval._loomflow_pauses_run = True  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # Shared state
 # ---------------------------------------------------------------------------
@@ -485,7 +490,7 @@ def _with_policy(
     async def _attempt(*args: Any, **kwargs: Any) -> Any:
         if timeout is None:
             return await fn(*args, **kwargs)
-        with anyio.move_on_after(timeout):
+        with anyio.move_on_after(timeout) as limit, stops_while_asking(limit):
             return await fn(*args, **kwargs)
         frame = _frame_var.get()
         if frame is not None:

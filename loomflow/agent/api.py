@@ -58,6 +58,13 @@ from ..architecture.helpers import (
 )
 from ..architecture.helpers import audit as _append_audit
 from ..architecture.tool_host_wrappers import ExtendedToolHost
+from ..core._guard import (
+    GuardedToolHost,
+    charge_guard,
+    guard_status,
+    run_guard_var,
+    stops_while_asking,
+)
 from ..core.context import RunContext, get_run_context, set_run_context
 from ..core.errors import AgentPauseError, OutputValidationError, RunTimeout
 from ..core.ids import new_id
@@ -2792,6 +2799,7 @@ class Agent:
             on_usage=summariser_usage.append,
         )
         for spent in summariser_usage:
+            charge_guard(spent)
             session.cumulative_usage = add_usage(
                 session.cumulative_usage, spent
             )
@@ -2889,7 +2897,7 @@ class Agent:
             # deadline expiring is a RunTimeout. A ``TimeoutError``
             # raised inside the run (a socket read, a model adapter)
             # propagates as itself instead of being relabelled.
-            with anyio.move_on_after(self._timeout) as deadline:
+            with anyio.move_on_after(self._timeout) as deadline, stops_while_asking(deadline):
                 return await self._loop(prompt, **kwargs)
             if deadline.cancelled_caught:
                 raise RunTimeout(self._timeout)
@@ -3361,6 +3369,8 @@ class Agent:
                     effective_tools,
                     [make_search_tools_tool(_current_defs)],
                 )
+            if (guard := run_guard_var.get()) is not None:
+                effective_tools = GuardedToolHost(effective_tools, guard)
             # Resolve the memory for THIS run: explicit-on-Agent
             # always wins; otherwise check the ambient workflow
             # memory contextvar so ``Workflow(memory=...)`` flows
@@ -3527,6 +3537,12 @@ class Agent:
             ):
                 iter_count = 0
                 while iter_count < self._max_stop_hook_iterations:
+                    if (spent_out := guard_status()) is not None:
+                        # The hooks' own calls would cost more, and
+                        # another pass would stop before it began.
+                        session.interrupted = True
+                        session.interruption_reason = f"budget:{spent_out.reason}"
+                        break
                     hook_result: StopHookResult | None = None
                     fired_hook_name: str = ""
                     for hook in self._stop_hooks:
