@@ -252,7 +252,7 @@ table.runs { table-layout: fixed; }
 .js .runs tr.link, .js .runs tr.link a { cursor: pointer; }
 .runs .c-status { width: 116px; } .runs .c-started { width: 104px; font-variant-numeric: tabular-nums; }
 .runs .c-agent { width: 146px; } .runs .c-user { width: 88px; } .runs .c-model { width: 130px; font-size: 13px; }
-.runs .c-tokens { width: 64px; } .runs .c-cost { width: 74px; } .runs .c-time { width: 76px; } .runs .c-score { width: 104px; }
+.runs .c-tokens { width: 64px; } .runs .c-cost { width: 90px; } .runs .c-time { width: 76px; } .runs .c-score { width: 104px; }
 .runs th.c-model { font-size: 13px; }
 @media (max-width: 1320px) { .runs .c-model { display: none; } }
 @media (max-width: 1180px) { .runs .c-user, .runs .c-tokens { display: none; } .runs .c-agent { width: 128px; } .runs .c-agent .ver { display: none; } .runs .c-score { width: 100px; } }
