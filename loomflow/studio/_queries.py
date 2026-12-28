@@ -69,8 +69,9 @@ class StudioQueries(RunQueries):
     @staticmethod
     def _activity(conn: sqlite3.Connection, exp_id: str) -> dict[str, Any]:
         """The last signs of life of an experiment that hasn't ended."""
-        beat = "MAX(CASE WHEN status = 'running' THEN heartbeat_at END)" if _has_column(
-            conn, "traces", "heartbeat_at") else "NULL"
+        # The recorder keeps the newest trace's heartbeat going while a
+        # judge scores a run that has ended.
+        beat = "MAX(heartbeat_at)" if _has_column(conn, "traces", "heartbeat_at") else "NULL"
         row = conn.execute(
             "SELECT MAX(MAX(started_at), COALESCE(MAX(ended_at), 0)) AS last_at,"
             " SUM(status = 'running') AS running,"

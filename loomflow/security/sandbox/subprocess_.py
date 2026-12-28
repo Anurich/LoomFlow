@@ -66,6 +66,7 @@ import anyio
 from ...core.errors import ConfigError
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
+from ...studio import _hooks as _studio
 from ...tools._process import kill_groups, process_groups
 from ...tools.registry import InProcessToolHost, Tool, ToolArgumentError
 from .base import register_inside
@@ -125,6 +126,7 @@ class SubprocessSandbox:
         try:
             registered = await registered.for_call()
         except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         try:
             output = await _run_in_subprocess(
@@ -141,6 +143,7 @@ class SubprocessSandbox:
                 call_id=call_id, message=str(exc)
             )
         except ToolArgumentError as exc:
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         except (pickle.PickleError, TypeError) as exc:
             return ToolResult.error_(

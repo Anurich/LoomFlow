@@ -12,16 +12,20 @@ see the trace they belong to, while concurrent runs stay apart.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ._recorder import Recorder, TraceState
+    from ._recorder import Recorder
+    from ._trace import SpanRecord, TraceState
+
+_LOG = logging.getLogger("loomflow.studio")
 
 ENV_VAR = "LOOMFLOW_STUDIO"
 PROJECT_ENV_VAR = "LOOMFLOW_STUDIO_PROJECT"
@@ -60,9 +64,19 @@ class Scope:
     settings: Settings | None = None
 
 
+class Run:
+    """One agent run going on: ``span`` is its step, once it has one."""
+
+    __slots__ = ("span",)
+
+    def __init__(self) -> None:
+        self.span: SpanRecord | None = None
+
+
 # The trace being recorded, and the span new spans hang under.
 trace_var: ContextVar[TraceState | None] = ContextVar("loomflow_studio_trace", default=None)
 parent_var: ContextVar[str | None] = ContextVar("loomflow_studio_parent", default=None)
+run_var: ContextVar[Run | None] = ContextVar("loomflow_studio_run", default=None)
 # Set inside an unsampled trace, so its nested runs don't start their own.
 suppress_var: ContextVar[bool] = ContextVar("loomflow_studio_suppress", default=False)
 scope_var: ContextVar[Scope | None] = ContextVar("loomflow_studio_scope", default=None)
@@ -73,6 +87,39 @@ next_experiment_var: ContextVar[str | None] = ContextVar("loomflow_studio_next_e
 _global: Settings | None = None
 _recorders: dict[str, Recorder] = {}
 _lock = threading.Lock()
+_warned: set[str] = set()
+
+
+def warn_once(message: str) -> None:
+    if message not in _warned:
+        _warned.add(message)
+        _LOG.warning(message)
+
+
+def reset(var: ContextVar[Any], token: Token[Any]) -> None:
+    """``var.reset(token)``, also where a generator is closed from
+    another context than it was started in."""
+    try:
+        var.reset(token)
+    except ValueError:
+        pass
+
+
+def before_fork() -> None:
+    for recorder in list(_recorders.values()):
+        recorder.writer.before_fork()
+
+
+def after_fork(*, child: bool) -> None:
+    """In a forked child, the parent's trace and writers aren't ours."""
+    global _lock
+    if child:
+        _lock = threading.Lock()
+        trace_var.set(None)
+        parent_var.set(None)
+        run_var.set(None)
+    for recorder in list(_recorders.values()):
+        recorder.writer.after_fork(child=child)
 
 
 def set_global(settings: Settings | None) -> None:
@@ -90,12 +137,17 @@ def settings_from_env() -> Settings | None:
     if raw is None or raw.strip().lower() in _OFF:
         return None
     value = raw.strip()
-    path = DEFAULT_PATH if value.lower() in _ON else Path(value).expanduser()
-    return Settings(
-        path=path,
-        project=os.environ.get(PROJECT_ENV_VAR) or None,
-        keep_days=keep_days_from_env(),
-    )
+    try:
+        path = DEFAULT_PATH if value.lower() in _ON else Path(value).expanduser()
+    except RuntimeError as exc:  # "~name" of somebody who isn't there
+        warn_once(f"Studio isn't recording: {ENV_VAR}={value!r}: {exc}")
+        return None
+    try:
+        keep_days = keep_days_from_env()
+    except ValueError as exc:  # a run must not fail over this
+        warn_once(f"{exc}; Studio keeps every run.")
+        keep_days = None
+    return Settings(path=path, project=os.environ.get(PROJECT_ENV_VAR) or None, keep_days=keep_days)
 
 
 def keep_days_from_env() -> float | None:
@@ -130,7 +182,13 @@ def recorder_for(settings: Settings) -> Recorder:
     up with ``settings``."""
     from ._recorder import Recorder
 
-    key = str(settings.path.expanduser().resolve())
+    path = settings.path
+    if path.is_absolute():
+        key = _resolved.get(path)
+        if key is None:
+            key = _resolved[path] = str(path.expanduser().resolve())
+    else:  # may mean another file after the process changes its folder
+        key = str(path.expanduser().resolve())
     with _lock:
         recorder = _recorders.get(key)
         if recorder is None:
@@ -138,6 +196,9 @@ def recorder_for(settings: Settings) -> Recorder:
         else:
             recorder.configure(settings)
         return recorder
+
+
+_resolved: dict[Path, str] = {}
 
 
 def active_recorder() -> Recorder | None:
@@ -153,4 +214,7 @@ def all_recorders() -> list[Recorder]:
 def default_project() -> str:
     """The current folder's name: the project a run records under when
     nothing names one."""
-    return Path.cwd().name or "default"
+    try:
+        return Path.cwd().name or "default"
+    except OSError:  # the folder was deleted
+        return "default"

@@ -101,7 +101,7 @@ td.clip { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; background: var(--indigo); }
 .status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
 .status.error, .status.denied { padding: 2px 9px; border-radius: 999px; background: var(--madder); color: var(--on-accent); font-weight: 600; }
-.status.interrupted { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--indigo); color: var(--indigo); font-weight: 600; }
+.status.interrupted, .status.paused { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--indigo); color: var(--indigo); font-weight: 600; }
 .status.tools { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--madder); color: var(--madder); font-weight: 600; }
 .status.stopped { padding: 1px 8px; border-radius: 999px; border: 1px dashed var(--madder); color: var(--madder); font-weight: 600; }
 .status.running { padding: 1px 8px; border-radius: 999px; border: 1px dashed var(--faint); color: var(--soft); }

@@ -57,6 +57,7 @@ from ..governance.retry import (
     compute_backoff,
     retry_after_exceeds_cap,
 )
+from ..studio import _hooks as _studio
 from ._toolargs import collect_stream
 
 __all__ = ["RetryingModel"]
@@ -202,6 +203,7 @@ class RetryingModel:
                     attempt,
                     retry_after=classified.retry_after,
                 )
+                _studio.retrying(exc)
                 await anyio.sleep(delay)
                 attempt += 1
 
@@ -232,6 +234,7 @@ class RetryingModel:
                     attempt,
                     retry_after=exc.retry_after,
                 )
+                _studio.retrying(exc)
                 await anyio.sleep(delay)
                 attempt += 1
             except Exception as exc:  # noqa: BLE001
@@ -260,5 +263,6 @@ class RetryingModel:
                         else None
                     ),
                 )
+                _studio.retrying(exc)
                 await anyio.sleep(delay)
                 attempt += 1
