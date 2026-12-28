@@ -81,6 +81,7 @@ from . import _access, _evals, _pages_try, _trends, _try
 from . import _pages as pages
 from ._assets import CSS
 from ._catalog import agent_identity
+from ._content import clean
 from ._live import Live
 from ._outcomes import experiment_state, is_long_expected
 from ._queries_runs import SORTS, dumps_strict, replace_page_score
@@ -122,7 +123,7 @@ class _Response:
         headers: list[tuple[bytes, bytes]] | None = None,
         then: Callable[[], _Response] | None = None,
     ) -> None:
-        self.body = body.encode("utf-8") if isinstance(body, str) else body
+        self.body = clean(body).encode("utf-8") if isinstance(body, str) else body
         self.status = status
         self.content_type = content_type
         self.headers = headers or []
@@ -568,7 +569,8 @@ def create_app(
     def respond_post(path_info: str, form: dict[str, list[str]]) -> _Response:
         def field(name: str, limit: int) -> str:
             values = form.get(name)
-            return values[0].strip()[:limit] if values else ""
+            # A browser sends a text box's line breaks as CRLF.
+            return values[0].replace("\r\n", "\n").strip()[:limit] if values else ""
 
         if not hmac.compare_digest(field("token", 200).encode("utf-8", "replace"), token.encode("ascii")):
             return _form_error("This page is out of date (Studio restarted since it loaded). Reload it and try "

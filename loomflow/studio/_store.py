@@ -565,6 +565,7 @@ class StudioStore(StudioQueries):
     def _read(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
+            conn.execute("BEGIN")  # one view of the file, while runs are being written
             yield conn
         finally:
             conn.close()

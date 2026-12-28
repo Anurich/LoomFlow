@@ -26,6 +26,7 @@ import anyio
 from ..core._guard import RunGuard, guarded
 from . import _state
 from ._catalog import agent_identity
+from ._content import clean
 
 _LOG = logging.getLogger("loomflow.studio")
 
@@ -262,7 +263,7 @@ def read_cases(text: str) -> list[Any]:
         if not isinstance(data, dict) or not isinstance(data.get("input"), str) or not data["input"].strip():
             raise ValueError(f'Line {number} has no "input" text. A case looks like {{"input": "...", "expected": "..."}}.')
         try:
-            cases.append(Case.model_validate(data))
+            cases.append(Case.model_validate(_cleaned(data)))
         except ValidationError as exc:
             problem = exc.errors()[0]
             where = ".".join(str(p) for p in problem["loc"])
@@ -270,6 +271,16 @@ def read_cases(text: str) -> list[Any]:
     if not cases:
         raise ValueError("There are no cases in that text.")
     return cases
+
+
+def _cleaned(value: Any) -> Any:
+    """JSON data without half characters (an escaped lone surrogate),
+    which no file can store."""
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, dict):
+        return {clean(k): _cleaned(v) for k, v in value.items()}
+    return [_cleaned(v) for v in value] if isinstance(value, list) else value
 
 
 def recording_settings(path: Path, project: str) -> _state.Settings:

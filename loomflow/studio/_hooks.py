@@ -564,10 +564,12 @@ def step_input(value: Any) -> None:
 def step_output(value: Any) -> None:
     """What it returned; an agent or workflow that was cut short comes
     back marked as interrupted."""
-    reason = getattr(value, "reason", None)
+    # Nothing here may touch a step's own value outside ``_put``: reading
+    # an attribute of it can run the user's code, and can raise.
     if type(value).__name__ != "_Interrupted":
         _put("a workflow step", "step", output=lambda content: content.data(value))
         return
+    reason = getattr(value, "reason", None)
     span = _put("a workflow step", "step", output=lambda content: content.data(value.output))
     if span is not None:
         span.status = "interrupted"
