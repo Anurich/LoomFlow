@@ -10,6 +10,7 @@ re-exported from the top-level ``loomflow`` package)::
     h = EvalHarness(agent, metrics=[ToolSelectionAccuracy(), LLMJudge(model=judge_model)])
     report = await h.run(dataset)                  # offline: fixed cases
     report.assert_thresholds({"tool_selection_accuracy": 0.9})
+    report = await h.run(dataset, repeats=5)       # each case five times: how steady is it?
 
     scorer = h.online(sample_rate=0.1, seed=7)     # online: sample live traffic
     async with scorer:
@@ -22,7 +23,7 @@ no network is required to eval or to test the eval.
 """
 
 from .dataset import Case, Dataset
-from .harness import EVAL_USER_ID, CaseResult, EvalHarness, EvalReport, OnlineScorer
+from .harness import EVAL_USER_ID, CaseResult, EvalHarness, EvalReport, OnlineScorer, TrialResult
 from .judge import JudgeParseError, LLMJudge, record_metric_usage
 from .metrics import (
     Contains,
@@ -51,6 +52,7 @@ __all__ = [
     "OnlineScorer",
     "ToolExecutionSuccess",
     "ToolSelectionAccuracy",
+    "TrialResult",
     "record_metric_usage",
     "tool_calls_from_events",
     "tool_results_from_events",
