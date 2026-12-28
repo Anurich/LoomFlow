@@ -7,6 +7,7 @@ Stdlib ``argparse`` only; no click/typer dependency. Wired up via
     loom serve my_service:agent --port 8000
     LOOM_SERVE_TOKEN=... loom serve my_service:agent --host 0.0.0.0
     loom eval cases.jsonl --agent my_service:agent --threshold exact_match=0.9
+    loom eval cases.jsonl --agent my_service:agent --repeats 5
     loom studio                      # browse recorded runs at http://127.0.0.1:7600
     loom version
 
@@ -19,6 +20,7 @@ extra::
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -143,23 +145,40 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     if root_path is None:
         return _fail(f"--root-path expects a URL path like /studio, got {args.root_path!r}")
 
+    from .serve.auth import is_loopback_host  # noqa: PLC0415
+    from .studio._access import TOKEN_ENV as STUDIO_TOKEN_ENV  # noqa: PLC0415
     from .studio.web import create_app  # deferred: keep `loom version` import-light
 
     hosts = _studio_hosts(args.host, args.allow_host)
+    # Where other computers find it: the address it listens on, or the name
+    # a proxy on this computer passes on.
+    reach = next((h for h in (args.host, *(args.allow_host or [])) if not is_loopback_host(h)), None)
     specs = list(dict.fromkeys([*(args.agent or []), *_pyproject_studio_agents()]))
+    token = args.token if args.token is not None else os.environ.get(STUDIO_TOKEN_ENV) or None
     try:
-        app = create_app(args.db, read_only=args.read_only, allowed_hosts=hosts, agents=specs)
+        app = create_app(args.db, read_only=args.read_only, allowed_hosts=hosts, agents=specs, access_token=token,
+                         host=reach)
     except (ImportError, ValueError) as exc:
-        return _fail(f"couldn't load an agent to run evals on: {exc}")
+        return _fail(str(exc))
+    runs_off = bool(specs) and not args.read_only and token is None and reach is not None
     url = f"http://{args.host}:{args.port}"
     mode = ", read-only" if args.read_only else ""
     print(f"Loomflow Studio: {url}  (reading {args.db}{mode})", file=sys.stderr)
     if root_path:
         print(f"  Served under {root_path} for a proxy that strips it: open it through the proxy,"
               f" since the links on its pages point under {root_path}.", file=sys.stderr)
-    if specs and not args.read_only:
-        print(f"  Evals can run on: {', '.join(specs)}", file=sys.stderr)
-    if "*" in hosts:
+    if runs_off:
+        print(f"  Not running agents ({', '.join(specs)}): other computers can reach it as {reach}, and there's no token."
+              f"\n  Start Studio with --token, or {STUDIO_TOKEN_ENV} set, or for this computer only.", file=sys.stderr)
+    elif specs and not args.read_only:
+        print(f"  Agents you can run from the page: {', '.join(specs)}", file=sys.stderr)
+        if root_path and token is None:
+            print("  There's no token: if other computers can open the proxy's address, they can run these agents."
+                  "\n  Start Studio with --token to keep them out.", file=sys.stderr)
+    if token is not None:
+        print("  It asks for your token once. The token crosses the network as typed: use HTTPS beyond this computer."
+              if not is_loopback_host(args.host) else "  It asks for your token once.", file=sys.stderr)
+    elif "*" in hosts:
         print("  Listening on every address: anyone who can reach this port can read your traces"
               + ("" if args.read_only else " and add scores and dataset cases") + ".", file=sys.stderr)
     if args.open and root_path:
@@ -168,7 +187,13 @@ def _cmd_studio(args: argparse.Namespace) -> int:
         import webbrowser  # noqa: PLC0415
 
         webbrowser.open(url)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", root_path=root_path)
+    from .core._guard import refuse_unguarded_runs  # noqa: PLC0415
+
+    refuse_unguarded_runs()  # only Studio runs agents in this process
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning", root_path=root_path)
+    finally:
+        refuse_unguarded_runs(False)
     return 0
 
 
@@ -238,7 +263,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     metric = ExactMatch() if args.metric == "exact" else Contains()
     harness = EvalHarness(agent, metrics=[metric])
     try:
-        report = anyio.run(harness.run, dataset)
+        report = anyio.run(functools.partial(harness.run, dataset, repeats=args.repeats))
     except Exception as exc:  # noqa: BLE001 — CLI boundary: message, not traceback
         return _fail(f"{type(exc).__name__}: {exc}")
     if args.studio is not None:
@@ -246,7 +271,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
         studio.flush()
 
-    print(json.dumps({"passed": report.passed, "metrics": report.summary()}, indent=2))
+    printed: dict[str, Any] = {"passed": report.passed, "metrics": report.summary()}
+    if args.repeats > 1:
+        # Each case's score in every run, so an unsteady case shows.
+        printed["repeats"] = args.repeats
+        printed["cases"] = {r.case_id: r.trial_scores(metric.name) for r in report.results}
+    print(json.dumps(printed, indent=2))
     if not report.results:
         return _fail(f"{args.dataset} has no cases")
     if not report.summary() and report.passed:
@@ -265,6 +295,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Parser + entry point
 # ---------------------------------------------------------------------------
+
+
+def _positive_int(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"expected a whole number, 1 or more, got {text!r}")
+    return int(text)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -333,6 +369,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="CI gate, e.g. exact_match=0.9 (repeatable); exit 1 when unmet",
     )
     p_eval.add_argument(
+        "--repeats",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="run each case N times and score it by the mean, to see how steady the answers are (default: 1)",
+    )
+    p_eval.add_argument(
         "--studio",
         nargs="?",
         const="",
@@ -357,7 +400,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="MODULE:ATTR",
-        help="an agent the page may run evals on (repeatable; also [tool.loomflow.studio] agents in pyproject.toml)",
+        help="an agent the page may run: try it, run a recorded run again, evals (repeatable; also [tool.loomflow.studio] agents in pyproject.toml)",
+    )
+    p_studio.add_argument(
+        "--token",
+        default=None,
+        help="ask everyone who opens the page for this token (or set LOOMFLOW_STUDIO_TOKEN, which other users of "
+        "this computer can't read); needed to run agents with --host",
     )
     p_studio.add_argument(
         "--allow-host",

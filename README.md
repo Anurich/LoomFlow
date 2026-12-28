@@ -242,6 +242,14 @@ pip install "loomflow[studio]"
 loom studio        # opens http://127.0.0.1:7600
 ```
 
+Name an agent and you can also chat with it there. Tools marked
+`destructive=True` wait for your approval, and any recorded run can be
+repeated with other instructions or another model:
+
+```bash
+loom studio --agent app.agents:billing
+```
+
 ### Also included
 
 - **Tools from anywhere:** plain Python functions, or any

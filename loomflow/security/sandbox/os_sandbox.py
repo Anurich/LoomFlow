@@ -63,8 +63,10 @@ from collections.abc import AsyncIterator, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from ...core._tool_lookup import Found, find_tool
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
+from ...studio import _hooks as _studio
 from ...tools._process import run_bounded
 from ...tools.registry import InProcessToolHost, ToolArgumentError
 from .base import register_inside
@@ -447,6 +449,9 @@ class OSSandbox:
     async def list_tools(self, *, query: str | None = None) -> list[ToolDef]:
         return await self._inner.list_tools(query=query)
 
+    async def _find_tool(self, name: str) -> Found:
+        return await find_tool(self._inner, name)
+
     async def call(
         self,
         tool: str,
@@ -469,6 +474,7 @@ class OSSandbox:
         try:
             registered = await registered.for_call()
         except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         try:
             output = await _run_in_os_sandbox(
@@ -481,6 +487,7 @@ class OSSandbox:
                 env=self._env,
             )
         except ToolArgumentError as exc:
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         except _OSSandboxTimeout as exc:
             return ToolResult.error_(call_id=call_id, message=str(exc))

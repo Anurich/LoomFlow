@@ -264,6 +264,7 @@ class GoalStopHook:
             charge_budget,
             text_only_model_call,
         )
+        from ..core._guard import charge_guard
         from ..core.types import Message, Role
 
         user_id = getattr(deps.context, "user_id", None)
@@ -336,6 +337,7 @@ class GoalStopHook:
                 },
             )
             d_usage = decisions.usage
+            charge_guard(d_usage)
             if not deps.fast_budget:
                 await charge_budget(deps.budget, d_usage, user_id=user_id)
             session.cumulative_usage = add_usage(
@@ -384,6 +386,7 @@ class GoalStopHook:
         # Mirror react.py: skip the consume round-trip on the fast
         # budget path (NoBudget is a no-op anyway). ``allows_step``
         # above stays unconditional — it IS the cost-cap guardrail.
+        charge_guard(usage)
         if not deps.fast_budget:
             await charge_budget(deps.budget, usage, user_id=user_id)
         session.cumulative_usage = add_usage(session.cumulative_usage, usage)

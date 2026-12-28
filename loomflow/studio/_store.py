@@ -1,7 +1,7 @@
 """Studio's storage: one SQLite file.
 
 The recording process writes it from a single background thread
-(:class:`~loomflow.studio._recorder.Recorder`); the ``loom studio``
+(:class:`~loomflow.studio._writer.Writer`); the ``loom studio``
 web app reads it, and writes only what people add from its pages
 (scores, dataset cases). WAL mode lets them run at once, in one
 process or several.
@@ -18,17 +18,23 @@ compact ``json.dumps`` text.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sqlite3
-import statistics
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+from ._queries import StudioQueries
+from ._sql import _dumps, _has_column, _has_table, _loads, _meta, _set_meta
+
+_LOG = logging.getLogger("loomflow.studio")
+
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -60,11 +66,21 @@ CREATE TABLE IF NOT EXISTS traces (
     tags TEXT,
     metadata TEXT,
     experiment_id TEXT,
-    case_key TEXT
+    case_key TEXT,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_errors INTEGER NOT NULL DEFAULT 0,
+    steps INTEGER NOT NULL DEFAULT 0,
+    heartbeat_at REAL
 );
 CREATE INDEX IF NOT EXISTS traces_by_time ON traces (project, started_at DESC);
 CREATE INDEX IF NOT EXISTS traces_by_session ON traces (session_id);
 CREATE INDEX IF NOT EXISTS traces_by_agent ON traces (project, agent_key, agent_version);
+CREATE INDEX IF NOT EXISTS traces_by_user ON traces (project, user_id);
+CREATE INDEX IF NOT EXISTS traces_by_model ON traces (project, model);
+CREATE INDEX IF NOT EXISTS traces_by_experiment ON traces (experiment_id, case_key)
+    WHERE experiment_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS traces_for_trends ON traces (project, started_at, experiment_id, status,
+    duration_ms, cost_usd, tokens_in, tokens_out, agent_key, tool_errors, heartbeat_at);
 CREATE TABLE IF NOT EXISTS spans (
     span_id TEXT PRIMARY KEY,
     trace_id TEXT NOT NULL,
@@ -139,6 +155,7 @@ CREATE TABLE IF NOT EXISTS experiment_cases (
     run_id TEXT,
     scores TEXT,
     error TEXT,
+    trials TEXT,
     PRIMARY KEY (experiment_id, case_key)
 );
 CREATE TABLE IF NOT EXISTS datasets (
@@ -159,6 +176,24 @@ CREATE TABLE IF NOT EXISTS dataset_cases (
 CREATE INDEX IF NOT EXISTS dataset_cases_by_dataset ON dataset_cases (dataset_id, created_at);
 """
 
+# Columns added since the first schema, for files an older version made:
+#
+# * ``traces.cached_tokens``: input tokens read from the provider's cache.
+# * ``traces.tool_errors``: tool calls in the run that failed.
+# * ``traces.steps``: steps recorded so far (a running trace shows it).
+# * ``traces.heartbeat_at``: when the recording process last wrote about
+#   a running trace; one that went quiet has stopped reporting.
+# * ``experiment_cases.trials``: when each case runs more than once, a JSON
+#   list of its runs: ``{"trace_id", "run_id", "output", "scores", "error"}``.
+#   The row's own ``scores`` are then the means over them.
+_ADDED_COLUMNS = (
+    ("traces", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("traces", "tool_errors", "INTEGER NOT NULL DEFAULT 0"),
+    ("traces", "steps", "INTEGER NOT NULL DEFAULT 0"),
+    ("traces", "heartbeat_at", "REAL"),
+    ("experiment_cases", "trials", "TEXT"),
+)
+
 _SEARCH_TABLE = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(body, tokenize = 'unicode61 remove_diacritics 2')"
 )
@@ -169,17 +204,26 @@ _SEARCH_DOCS = "CREATE TABLE IF NOT EXISTS search_docs (trace_id TEXT PRIMARY KE
 _SEARCH_MAX = 100_000
 
 
+# Held to open or close a connection: SQLite 3.51.0 and 3.51.1 can
+# deadlock when one thread opens a file as another closes it.
+opening = threading.Lock()
+
+
 class _Connection(sqlite3.Connection):
     # Whether this (writer) connection keeps the search index up to date.
     search_ready = False
 
+    def close(self) -> None:
+        with opening:
+            super().close()
 
-def _dumps(value: Any) -> str | None:
-    return None if value is None else json.dumps(value, default=str, separators=(",", ":"))
 
-
-def _loads(text: str | None) -> Any:
-    return None if text is None else json.loads(text)
+def _open(target: str | Path, *, timeout: float = 10.0, uri: bool = False) -> _Connection:
+    with opening:
+        conn: _Connection = sqlite3.connect(
+            target, timeout=timeout, uri=uri, check_same_thread=False, factory=_Connection
+        )
+    return conn
 
 
 def _use_wal(conn: sqlite3.Connection) -> None:
@@ -197,6 +241,18 @@ def _use_wal(conn: sqlite3.Connection) -> None:
                 raise
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
+
+
+def _add_columns(conn: sqlite3.Connection) -> None:
+    """Bring a file an older version made up to this schema. Another
+    process may be doing the same: a column it added first is fine."""
+    for table, column, kind in _ADDED_COLUMNS:
+        if _has_table(conn, table) and not _has_column(conn, table, column):
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):
+                    raise
 
 
 def _strings(value: Any, out: list[str]) -> None:
@@ -235,15 +291,6 @@ def search_body(trace: Mapping[str, Any], spans: Sequence[Mapping[str, Any]]) ->
     return "\n".join(out)[:_SEARCH_MAX]
 
 
-def _fts_query(text: str) -> str | None:
-    """``text`` as an FTS5 query: every word has to appear, matching
-    the start of a word (``refund`` finds "refunded")."""
-    terms = [t for t in text.split() if any(c.isalnum() for c in t)]
-    if not terms:
-        return None
-    return " ".join('"' + t.replace('"', '""') + '"*' for t in terms)
-
-
 def _index(conn: sqlite3.Connection, trace_id: str, body: str) -> None:
     row = conn.execute("SELECT doc FROM search_docs WHERE trace_id = ?", (trace_id,)).fetchone()
     if row is not None:
@@ -251,21 +298,6 @@ def _index(conn: sqlite3.Connection, trace_id: str, body: str) -> None:
     else:
         doc = conn.execute("INSERT INTO search (body) VALUES (?)", (body,)).lastrowid
         conn.execute("INSERT INTO search_docs (trace_id, doc) VALUES (?, ?)", (trace_id, doc))
-
-
-def _meta(conn: sqlite3.Connection, key: str) -> str | None:
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-    return None if row is None else str(row[0])
-
-
-def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-    # A file an older loomflow wrote lacks the newer tables until a
-    # writer opens it; the read-only web app mustn't fail on that.
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone() is not None
-
-
-def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
 
 def _team(definition: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -282,6 +314,22 @@ def _team(definition: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(labels), tuple(edges)
 
 
+def _sum_up(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What a case's row says about its runs: the mean of each score,
+    how many failed, and the first one's answer."""
+    values: dict[str, list[float]] = {}
+    for run in runs:
+        for name, value in run["scores"].items():
+            values.setdefault(name, []).append(float(value))
+    errors = [run["error"] for run in runs if run["error"]]
+    return {
+        "output": runs[0]["output"],
+        "run_id": runs[0]["run_id"],
+        "scores": {name: sum(v) / len(v) for name, v in values.items()},
+        "error": f"{len(errors)} of {len(runs)} runs: {errors[0]}" if errors else None,
+    }
+
+
 def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
     """One readable line saying how ``new`` differs from ``old``
     (two agent definitions), e.g. ``"Model a to b. Tool added: x."``."""
@@ -289,13 +337,23 @@ def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
     for key in ("model", "architecture", "classifier"):
         if old.get(key) != new.get(key) and (old.get(key) or new.get(key)):
             parts.append(f"{key.capitalize()} {old.get(key) or 'none'} to {new.get(key) or 'none'}.")
-    old_tools = {t["name"] for t in old.get("tools") or []}
-    new_tools = {t["name"] for t in new.get("tools") or []}
-    if added := sorted(new_tools - old_tools):
+    old_tools = {t["name"]: t for t in old.get("tools") or []}
+    new_tools = {t["name"]: t for t in new.get("tools") or []}
+    if added := sorted(new_tools.keys() - old_tools.keys()):
         parts.append(f"Tool{'s' if len(added) > 1 else ''} added: {', '.join(added)}.")
-    if removed := sorted(old_tools - new_tools):
+    if removed := sorted(old_tools.keys() - new_tools.keys()):
         parts.append(f"Tool{'s' if len(removed) > 1 else ''} removed: {', '.join(removed)}.")
-    if old.get("instructions") != new.get("instructions"):
+    # Versions from before a tool's description was kept don't have it.
+    if edited := sorted(
+        name for name in old_tools.keys() & new_tools.keys()
+        if any(
+            field in old_tools[name] and field in new_tools[name]
+            and old_tools[name][field] != new_tools[name][field]
+            for field in ("destructive", "description", "parameters", "digest")
+        )
+    ):
+        parts.append(f"Tool{'s' if len(edited) > 1 else ''} changed: {', '.join(edited)}.")
+    if any(old.get(key) != new.get(key) for key in ("instructions", "instructions_digest")):
         parts.append("Instructions edited.")
     if old.get("nodes") != new.get("nodes") or old.get("edges") != new.get("edges"):
         parts.append("Graph changed.")
@@ -303,14 +361,44 @@ def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
         parts.append("Team or routing changed.")
     elif old.get("structure") != new.get("structure") and not (added or removed):
         parts.append("A team member's tools changed.")
-    shown = {"model", "architecture", "classifier", "tools", "instructions", "nodes", "edges", "structure"}
+    shown = {
+        "model", "architecture", "classifier", "tools", "instructions", "instructions_digest", "nodes",
+        "edges", "structure",
+    }
     others = sorted(k for k in set(old) | set(new) if k not in shown and old.get(k) != new.get(k))
     if others:
         parts.append(f"Changed: {', '.join(others)}.")
     return " ".join(parts) or "No visible change."
 
 
-class StudioStore:
+def newer_schema(path: Path, version: int) -> str:
+    return (
+        f"{path} was written by a newer loomflow (Studio schema {version}, this one knows {SCHEMA_VERSION})."
+        " Upgrade loomflow here; until then parts of it may be missing or fail to show."
+    )
+
+
+def check_file(path: Path) -> None:
+    """Raise if runs can't be recorded to ``path``: a folder that can't
+    be made or written, a file that isn't a Studio database. A new file
+    gets its schema. Anything slow (a lock another process holds, an
+    upgrade of a large older file) is left to the writer thread."""
+    if not path.exists() or path.stat().st_size == 0:
+        StudioStore(path)
+        return
+    conn = _open(path, timeout=0.2)
+    try:
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+    finally:
+        conn.close()
+
+
+class StudioStore(StudioQueries):
     """The Studio database at ``path``.
 
     A store opened for writing creates the file and schema; a
@@ -323,6 +411,8 @@ class StudioStore:
     def __init__(self, path: str | Path, *, readonly: bool = False) -> None:
         self.path = Path(path)
         self.readonly = readonly
+        if readonly:
+            self._warn_if_newer()
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # A new file holds prompts and replies: for its owner only.
@@ -330,16 +420,42 @@ class StudioStore:
             # -shm files the same one.)
             with suppress(FileExistsError):
                 os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            with self._connect() as conn:
-                conn.executescript(_SCHEMA)
-                conn.execute(
-                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-                conn.execute(
-                    "UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
-                    (str(SCHEMA_VERSION), SCHEMA_VERSION),
-                )
+            conn = self._connect()
+            try:
+                self._upgrade(conn)
+            finally:
+                conn.close()
+
+    def _warn_if_newer(self) -> None:
+        with suppress(sqlite3.Error, ValueError), self._read() as conn:
+            found = int(_meta(conn, "schema_version") or 0)
+            if found > SCHEMA_VERSION:
+                _LOG.warning(newer_schema(self.path, found))
+
+    def is_blank(self) -> bool:
+        """Whether nothing has been created in the file yet."""
+        with self._read() as conn:
+            return not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+
+    def _upgrade(self, conn: _Connection) -> None:
+        """Create what the file lacks of this version's schema."""
+        found = _meta(conn, "schema_version") if _has_table(conn, "meta") else None
+        _add_columns(conn)
+        # A new file gets all of it at once: a page may be reading already.
+        conn.executescript(_SCHEMA if found is not None else f"BEGIN IMMEDIATE;{_SCHEMA};COMMIT;")
+        if found is not None and int(found) >= SCHEMA_VERSION:
+            if int(found) > SCHEMA_VERSION:
+                _LOG.warning(newer_schema(self.path, int(found)))
+            return
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
+                (str(SCHEMA_VERSION), SCHEMA_VERSION),
+            )
 
     # ---- connections ---------------------------------------------------
 
@@ -347,14 +463,11 @@ class StudioStore:
         # ``timeout`` waits out another process's lock (several
         # processes may record to one file), including while the
         # first of them switches the file to WAL.
-        conn: _Connection
         if self.readonly:
-            conn = sqlite3.connect(
-                f"file:{self.path}?mode=ro", uri=True, timeout=10.0, check_same_thread=False,
-                factory=_Connection,
-            )
+            # As a URI, with ``%``, ``#`` and ``?`` in the path escaped.
+            conn = _open(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
         else:
-            conn = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False, factory=_Connection)
+            conn = _open(self.path)
             if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
                 # A new file: let pruning hand space back. SQLite takes
                 # this only before the first table and the switch to WAL.
@@ -458,6 +571,7 @@ class StudioStore:
     def _read(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
+            conn.execute("BEGIN")  # one view of the file, while runs are being written
             yield conn
         finally:
             conn.close()
@@ -474,7 +588,10 @@ class StudioStore:
         """Record ``agent`` (``key``, ``name``, ``kind``, ``fingerprint``,
         ``definition``) in the catalog; return its version number. A
         fingerprint not seen before for this agent becomes the next
-        version, with a note on what changed since the previous one."""
+        version, with a note on what changed since the previous one. A
+        version from before tools' descriptions were kept (no second
+        part in its fingerprint) that is the same in all else is this
+        one, and gets them now."""
         key, fingerprint = agent["key"], agent["fingerprint"]
         conn.execute(
             "INSERT INTO agents (project, agent_key, name, kind, first_seen, last_seen)"
@@ -490,6 +607,15 @@ class StudioStore:
         ).fetchone()
         if row is not None:
             return int(row["version"])
+        older, _, tools = fingerprint.partition(".")
+        if tools:
+            adopted = conn.execute(
+                "UPDATE agent_versions SET fingerprint = ?, definition = ?"
+                " WHERE project = ? AND agent_key = ? AND fingerprint = ? RETURNING version",
+                (fingerprint, _dumps(agent["definition"]), project, key, older),
+            ).fetchone()
+            if adopted is not None:
+                return int(adopted["version"])
         prev = conn.execute(
             "SELECT version, definition FROM agent_versions WHERE project = ? AND agent_key = ?"
             " ORDER BY version DESC LIMIT 1",
@@ -515,9 +641,12 @@ class StudioStore:
         trace: Mapping[str, Any],
         spans: Sequence[Mapping[str, Any]],
         agents: Sequence[Mapping[str, Any]],
+        *,
+        search: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         """Insert or replace a trace with its spans, cataloguing every
-        agent / workflow that ran in it."""
+        agent / workflow that ran in it. When ``spans`` are only those
+        that changed since the last call, ``search`` is all of them."""
         project = trace["project"]
         versions: dict[str, int] = {}
         for agent in agents:
@@ -548,7 +677,28 @@ class StudioStore:
         )
         # A finished trace is indexed; its ``running`` row isn't.
         if getattr(conn, "search_ready", False) and row["status"] != "running":
-            _index(conn, trace["trace_id"], search_body(trace, spans))
+            _index(conn, trace["trace_id"], search_body(trace, spans if search is None else search))
+
+    @staticmethod
+    def add_late_step(conn: sqlite3.Connection, run_id: str, span: Mapping[str, Any]) -> None:
+        """Add a step to a run that is already stored (what a judge
+        said about it), under the run's own step."""
+        found = conn.execute(
+            "SELECT trace_id, span_id FROM spans WHERE run_id = ? LIMIT 1", (run_id,)
+        ).fetchone()
+        if found is None:
+            return  # the run wasn't recorded
+        conn.execute(
+            "INSERT OR REPLACE INTO spans (span_id, trace_id, parent_id, name, kind, run_id,"
+            " started_at, ended_at, duration_ms, status, error, attributes, content)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                span["span_id"], found["trace_id"], found["span_id"], span["name"], span["kind"], None,
+                span["started_at"], span["ended_at"], span["duration_ms"], span["status"], span["error"],
+                _dumps(span["attributes"]), _dumps(span["content"]),
+            ),
+        )
+        conn.execute("UPDATE traces SET steps = steps + 1 WHERE trace_id = ?", (found["trace_id"],))
 
     @staticmethod
     def add_score(conn: sqlite3.Connection, score: Mapping[str, Any]) -> None:
@@ -590,6 +740,10 @@ class StudioStore:
 
     @staticmethod
     def add_experiment_case(conn: sqlite3.Connection, case: Mapping[str, Any]) -> None:
+        """Record a case's result. With ``trial`` set it is one run of a
+        case that runs several times: it joins the case's ``trials``,
+        and the row then sums up the runs so far."""
+        trial = case.get("trial")
         trace_id = case.get("trace_id")
         if trace_id is None and case.get("run_id"):
             found = conn.execute(
@@ -599,18 +753,37 @@ class StudioStore:
         if trace_id is None:
             # A run that raised has no run id to go by.
             found = conn.execute(
-                "SELECT trace_id FROM traces WHERE experiment_id = ? AND case_key = ?"
-                " ORDER BY started_at DESC LIMIT 1",
+                "SELECT trace_id, metadata FROM traces WHERE experiment_id = ? AND case_key = ?"
+                " ORDER BY started_at DESC",
+                (case["experiment_id"], case["case_key"]),
+            ).fetchall()
+            trace_id = next(
+                (r["trace_id"] for r in found
+                 if trial is None or (_loads(r["metadata"]) or {}).get("eval.trial") == trial),
+                None,
+            )
+        trials: str | None = None
+        if trial is not None:
+            row = conn.execute(
+                "SELECT trials FROM experiment_cases WHERE experiment_id = ? AND case_key = ?",
                 (case["experiment_id"], case["case_key"]),
             ).fetchone()
-            trace_id = found["trace_id"] if found is not None else None
+            runs = [t for t in (_loads(row["trials"]) if row is not None else None) or [] if t["trial"] != trial]
+            runs.append({
+                "trial": trial, "trace_id": trace_id, "run_id": case.get("run_id"), "output": case.get("output"),
+                "scores": dict(case.get("scores") or {}), "error": case.get("error"),
+            })
+            runs.sort(key=lambda t: int(t["trial"]))
+            trials = _dumps(runs)
+            case = {**case, **_sum_up(runs)}
+            trace_id = runs[0]["trace_id"]
         conn.execute(
             "INSERT OR REPLACE INTO experiment_cases (experiment_id, case_key, position, input,"
-            " expected, output, trace_id, run_id, scores, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " expected, output, trace_id, run_id, scores, error, trials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 case["experiment_id"], case["case_key"], case["position"], case.get("input"),
                 case.get("expected"), case.get("output"), trace_id, case.get("run_id"),
-                _dumps(case.get("scores") or {}), case.get("error"),
+                _dumps(case.get("scores") or {}), case.get("error"), trials,
             ),
         )
 
@@ -626,6 +799,61 @@ class StudioStore:
         conn.execute("DELETE FROM scores WHERE id = ?", (score_id,))
 
     @staticmethod
+    def delete_experiment(conn: sqlite3.Connection, exp_id: str) -> int:
+        """Delete an experiment with its cases, and its runs with their
+        steps, scores and search entries. Returns how many runs."""
+        ids = "SELECT trace_id FROM traces WHERE experiment_id = ?"
+        for table in ("spans", "scores"):
+            conn.execute(f"DELETE FROM {table} WHERE trace_id IN ({ids})", (exp_id,))
+        if _has_table(conn, "search_docs"):
+            # The index goes stale, not wrong, where this SQLite can't change it.
+            with suppress(sqlite3.OperationalError):
+                conn.execute(
+                    f"DELETE FROM search WHERE rowid IN (SELECT doc FROM search_docs WHERE trace_id IN ({ids}))",
+                    (exp_id,),
+                )
+            conn.execute(f"DELETE FROM search_docs WHERE trace_id IN ({ids})", (exp_id,))
+        deleted = conn.execute("DELETE FROM traces WHERE experiment_id = ?", (exp_id,)).rowcount
+        conn.execute("DELETE FROM experiment_cases WHERE experiment_id = ?", (exp_id,))
+        conn.execute("DELETE FROM experiments WHERE id = ?", (exp_id,))
+        return deleted
+
+    @staticmethod
+    def add_dataset(conn: sqlite3.Connection, project: str, name: str) -> str:
+        """The id of the dataset ``name`` in ``project``, created if new."""
+        row = conn.execute("SELECT id FROM datasets WHERE project = ? AND name = ?", (project, name)).fetchone()
+        if row is not None:
+            return str(row["id"])
+        dataset_id = "ds_" + secrets.token_hex(8)
+        conn.execute(
+            "INSERT INTO datasets (id, project, name, created_at) VALUES (?, ?, ?, ?)",
+            (dataset_id, project, name, time.time()),
+        )
+        return dataset_id
+
+    @staticmethod
+    def rename_dataset(conn: sqlite3.Connection, dataset_id: str, name: str) -> bool:
+        """Rename a dataset, and name it so in the experiments run on it,
+        which are compared by dataset name. ``False`` when its project
+        already has a dataset called ``name``."""
+        row = conn.execute("SELECT project, name FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+        if row is None:
+            return False
+        try:
+            conn.execute("UPDATE datasets SET name = ? WHERE id = ?", (name, dataset_id))
+        except sqlite3.IntegrityError:
+            return False
+        conn.execute(
+            "UPDATE experiments SET dataset = ? WHERE project = ? AND dataset = ?", (name, row["project"], row["name"])
+        )
+        return True
+
+    @staticmethod
+    def delete_dataset(conn: sqlite3.Connection, dataset_id: str) -> None:
+        conn.execute("DELETE FROM dataset_cases WHERE dataset_id = ?", (dataset_id,))
+        conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+
+    @staticmethod
     def add_dataset_case(
         conn: sqlite3.Connection,
         *,
@@ -636,383 +864,51 @@ class StudioStore:
         trace_id: str | None,
     ) -> str:
         """Add a case to the dataset named ``dataset`` in ``project``
-        (created if new). Returns the dataset's id."""
-        row = conn.execute(
-            "SELECT id FROM datasets WHERE project = ? AND name = ?", (project, dataset)
-        ).fetchone()
-        now = time.time()
-        if row is None:
-            dataset_id = "ds_" + secrets.token_hex(8)
-            conn.execute(
-                "INSERT INTO datasets (id, project, name, created_at) VALUES (?, ?, ?, ?)",
-                (dataset_id, project, dataset, now),
-            )
-        else:
-            dataset_id = str(row["id"])
+        (created if new); a run already in it has its case updated.
+        Returns the dataset's id."""
+        dataset_id = StudioStore.add_dataset(conn, project, dataset)
+        if trace_id is not None:
+            row = conn.execute(
+                "SELECT id FROM dataset_cases WHERE dataset_id = ? AND trace_id = ?", (dataset_id, trace_id)
+            ).fetchone()
+            if row is not None:
+                StudioStore.save_case(conn, dataset_id, input=input, expected=expected, case_id=row["id"])
+                return dataset_id
+        StudioStore.save_case(conn, dataset_id, input=input, expected=expected, trace_id=trace_id)
+        return dataset_id
+
+    @staticmethod
+    def save_case(
+        conn: sqlite3.Connection,
+        dataset_id: str,
+        *,
+        input: str,
+        expected: str | None,
+        case_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> bool:
+        """Change the dataset's case ``case_id``, or add a case (under
+        that id, or one made from it if another dataset uses it). Returns whether it was
+        already there."""
+        if case_id is not None:
+            # Ids are unique in the file: a case whose id another dataset
+            # uses gets this one, so that importing it again finds it.
+            own_id = f"{case_id}.{dataset_id.removeprefix('ds_')}"
+            for known in (case_id, own_id):
+                if conn.execute(
+                    "UPDATE dataset_cases SET input = ?, expected = ? WHERE id = ? AND dataset_id = ?",
+                    (input, expected, known, dataset_id),
+                ).rowcount:
+                    return True
+            if conn.execute("SELECT 1 FROM dataset_cases WHERE id = ?", (case_id,)).fetchone() is not None:
+                case_id = own_id
         conn.execute(
             "INSERT INTO dataset_cases (id, dataset_id, input, expected, trace_id, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            ("case_" + secrets.token_hex(8), dataset_id, input, expected, trace_id, now),
+            (case_id or "case_" + secrets.token_hex(8), dataset_id, input, expected, trace_id, time.time()),
         )
-        return dataset_id
+        return False
 
     @staticmethod
     def delete_dataset_case(conn: sqlite3.Connection, dataset_id: str, case_id: str) -> None:
         conn.execute("DELETE FROM dataset_cases WHERE id = ? AND dataset_id = ?", (case_id, dataset_id))
-
-    # ---- reads (the web app) -------------------------------------------
-
-    def projects(self) -> list[str]:
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT project FROM traces UNION SELECT project FROM experiments ORDER BY 1"
-            ).fetchall()
-        return [r[0] for r in rows]
-
-    def list_traces(
-        self,
-        *,
-        project: str | None = None,
-        search: str | None = None,
-        agent: str | None = None,
-        user: str | None = None,
-        model: str | None = None,
-        session: str | None = None,
-        status: str | None = None,
-        version: int | None = None,
-        since: float | None = None,
-        problems: bool = False,
-        unscored: bool = False,
-        include_experiments: bool = False,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> dict[str, Any]:
-        """Root runs, newest first, plus totals over every match."""
-        where: list[str] = ["1 = 1"]
-        args: list[Any] = []
-        if project:
-            where.append("project = ?")
-            args.append(project)
-        if not include_experiments:
-            where.append("experiment_id IS NULL")
-        for column, value in (("agent_key", agent), ("user_id", user), ("model", model),
-                              ("session_id", session), ("status", status)):
-            if value:
-                where.append(f"{column} = ?")
-                args.append(value)
-        if version is not None:
-            where.append("agent_version = ?")
-            args.append(version)
-        if since is not None:
-            where.append("started_at >= ?")
-            args.append(since)
-        if problems:
-            where.append("status IN ('error', 'interrupted')")
-        if unscored:
-            where.append("NOT EXISTS (SELECT 1 FROM scores s WHERE s.trace_id = traces.trace_id)")
-        with self._read() as conn:
-            if search:
-                sql, extra = self._search_filter(conn, search)
-                where.append(sql)
-                args.extend(extra)
-            clause = " AND ".join(where)
-            rows = conn.execute(
-                f"SELECT * FROM traces WHERE {clause} ORDER BY started_at DESC LIMIT ? OFFSET ?",
-                (*args, limit, offset),
-            ).fetchall()
-            stats = conn.execute(
-                f"SELECT COUNT(*) AS n, SUM(status = 'error') AS errors,"
-                f" SUM(status = 'interrupted') AS interrupted, SUM(cost_usd) AS cost"
-                f" FROM traces WHERE {clause}",
-                args,
-            ).fetchone()
-            durations = [
-                r[0]
-                for r in conn.execute(
-                    f"SELECT duration_ms FROM traces WHERE {clause} AND duration_ms IS NOT NULL"
-                    " ORDER BY started_at DESC LIMIT 1000",
-                    args,
-                ).fetchall()
-            ]
-            ids = [r["trace_id"] for r in rows]
-            scores = self._scores_for(conn, ids)
-        traces = [self._trace_row(r) for r in rows]
-        for t in traces:
-            t["scores"] = scores.get(t["trace_id"], [])
-        return {
-            "traces": traces,
-            "total": int(stats["n"] or 0),
-            "errors": int(stats["errors"] or 0),
-            "interrupted": int(stats["interrupted"] or 0),
-            "cost_usd": float(stats["cost"] or 0.0),
-            "median_ms": statistics.median(durations) if durations else None,
-        }
-
-    def filter_options(self, project: str | None) -> dict[str, list[str]]:
-        """Distinct agents, users and models seen, for the filter menus."""
-        clause, args = ("WHERE project = ?", [project]) if project else ("", [])
-        with self._read() as conn:
-            def distinct(column: str) -> list[str]:
-                extra = "AND" if clause else "WHERE"
-                return [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT DISTINCT {column} FROM traces {clause} {extra} {column} IS NOT NULL"
-                        f" ORDER BY {column} LIMIT 200",
-                        args,
-                    ).fetchall()
-                ]
-            return {"agents": distinct("agent_key"), "users": distinct("user_id"), "models": distinct("model")}
-
-    def get_trace(self, trace_id: str) -> dict[str, Any] | None:
-        with self._read() as conn:
-            row = conn.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,)).fetchone()
-            if row is None:
-                return None
-            spans = conn.execute(
-                "SELECT * FROM spans WHERE trace_id = ? ORDER BY started_at, rowid", (trace_id,)
-            ).fetchall()
-            scores = self._scores_for(conn, [trace_id]).get(trace_id, [])
-            turns = conn.execute(
-                "SELECT COUNT(*) FROM traces WHERE session_id = ? AND project = ?",
-                (row["session_id"], row["project"]),
-            ).fetchone()[0] if row["session_id"] else 0
-        trace = self._trace_row(row)
-        trace["spans"] = [
-            {
-                **{k: r[k] for k in r.keys() if k not in ("attributes", "content")},
-                "attributes": _loads(r["attributes"]) or {},
-                "content": _loads(r["content"]) or {},
-            }
-            for r in spans
-        ]
-        trace["scores"] = scores
-        trace["thread_runs"] = int(turns)
-        return trace
-
-    def list_agents(self, project: str | None) -> list[dict[str, Any]]:
-        clause, args = ("WHERE a.project = ?", [project]) if project else ("", [])
-        week_ago = time.time() - 7 * 86400
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT a.*, (SELECT MAX(version) FROM agent_versions v"
-                " WHERE v.project = a.project AND v.agent_key = a.agent_key) AS current,"
-                " (SELECT COUNT(*) FROM traces t WHERE t.project = a.project"
-                " AND t.agent_key = a.agent_key AND t.experiment_id IS NULL"
-                " AND t.started_at >= ?) AS runs_week"
-                f" FROM agents a {clause} ORDER BY a.last_seen DESC",
-                (week_ago, *args),
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def agent_versions(self, project: str, agent_key: str) -> list[dict[str, Any]]:
-        """Each version with its run count and error rate (eval runs
-        aside, as in the traces list) and its mean scores (eval runs
-        included: they're often the best measure of a version)."""
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT * FROM agent_versions WHERE project = ? AND agent_key = ? ORDER BY version DESC",
-                (project, agent_key),
-            ).fetchall()
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                stats = conn.execute(
-                    "SELECT COUNT(*) AS n, SUM(status = 'error') AS errors FROM traces"
-                    " WHERE project = ? AND agent_key = ? AND agent_version = ?"
-                    " AND experiment_id IS NULL",
-                    (project, agent_key, r["version"]),
-                ).fetchone()
-                score_rows = conn.execute(
-                    "SELECT s.key, AVG(s.score) AS mean, COUNT(s.score) AS n FROM scores s"
-                    " JOIN traces t ON t.trace_id = s.trace_id"
-                    " WHERE t.project = ? AND t.agent_key = ? AND t.agent_version = ?"
-                    " AND s.score IS NOT NULL GROUP BY s.key ORDER BY n DESC",
-                    (project, agent_key, r["version"]),
-                ).fetchall()
-                out.append({
-                    **{k: r[k] for k in r.keys() if k != "definition"},
-                    "definition": _loads(r["definition"]),
-                    "runs": int(stats["n"] or 0),
-                    "errors": int(stats["errors"] or 0),
-                    "scores": {s["key"]: float(s["mean"]) for s in score_rows},
-                })
-        return out
-
-    def version_definition(self, project: str, agent_key: str, version: int) -> dict[str, Any] | None:
-        """One version's recorded definition (with its ``structure``)."""
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT definition FROM agent_versions WHERE project = ? AND agent_key = ? AND version = ?",
-                (project, agent_key, version),
-            ).fetchone()
-        result: dict[str, Any] | None = _loads(row["definition"]) if row is not None else None
-        return result
-
-    def list_experiments(self, project: str | None) -> list[dict[str, Any]]:
-        clause, args = ("WHERE project = ?", [project]) if project else ("", [])
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT e.*, (SELECT COUNT(*) FROM experiment_cases c WHERE c.experiment_id = e.id) AS cases"
-                f" FROM experiments e {clause} ORDER BY started_at DESC",
-                args,
-            ).fetchall()
-        return [{**dict(r), "summary": _loads(r["summary"]), "metadata": _loads(r["metadata"])} for r in rows]
-
-    def get_experiment(self, exp_id: str) -> dict[str, Any] | None:
-        with self._read() as conn:
-            row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
-            if row is None:
-                return None
-            cases = conn.execute(
-                "SELECT * FROM experiment_cases WHERE experiment_id = ? ORDER BY position", (exp_id,)
-            ).fetchall()
-            durations = {
-                r["trace_id"]: r["duration_ms"]
-                for r in conn.execute(
-                    "SELECT trace_id, duration_ms, cost_usd FROM traces WHERE experiment_id = ?", (exp_id,)
-                ).fetchall()
-            }
-            costs = {
-                r["trace_id"]: r["cost_usd"]
-                for r in conn.execute(
-                    "SELECT trace_id, cost_usd FROM traces WHERE experiment_id = ?", (exp_id,)
-                ).fetchall()
-            }
-        exp = {
-            **dict(row),
-            "summary": _loads(row["summary"]) or {},
-            "metadata": _loads(row["metadata"]) or {},
-            "agent_definition": _loads(row["agent_definition"]),
-        }
-        exp["cases"] = [
-            {
-                **dict(c),
-                "scores": _loads(c["scores"]) or {},
-                "duration_ms": durations.get(c["trace_id"]),
-                "cost_usd": costs.get(c["trace_id"]),
-            }
-            for c in cases
-        ]
-        return exp
-
-    def average_cost(self, project: str, agent_key: str) -> float | None:
-        """What one run of ``agent_key`` cost on average, over its last
-        100 runs that cost anything (``None`` if none did)."""
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT AVG(cost_usd) FROM (SELECT cost_usd FROM traces WHERE project = ? AND agent_key = ?"
-                " AND cost_usd > 0 ORDER BY started_at DESC LIMIT 100)",
-                (project, agent_key),
-            ).fetchone()
-        return None if row is None or row[0] is None else float(row[0])
-
-    def previous_experiment(self, exp: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The run of the same dataset, in the same project, that
-        started last before ``exp``."""
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT id, name, started_at FROM experiments WHERE project = ? AND dataset = ? AND id != ?"
-                " AND started_at < ? ORDER BY started_at DESC LIMIT 1",
-                (exp["project"], exp["dataset"], exp["id"], exp["started_at"]),
-            ).fetchone()
-        return None if row is None else dict(row)
-
-    def score_keys(self, project: str | None) -> list[str]:
-        """Score keys in use, most used first (suggestions for the form)."""
-        clause, args = ("WHERE t.project = ?", [project]) if project else ("", [])
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT s.key FROM scores s JOIN traces t ON t.trace_id = s.trace_id"
-                f" {clause} GROUP BY s.key ORDER BY COUNT(*) DESC LIMIT 50",
-                args,
-            ).fetchall()
-        return [r[0] for r in rows]
-
-    def score_trace(self, score_id: int) -> str | None:
-        with self._read() as conn:
-            row = conn.execute("SELECT trace_id FROM scores WHERE id = ?", (score_id,)).fetchone()
-        return None if row is None else row[0]
-
-    def list_datasets(self, project: str | None) -> list[dict[str, Any]]:
-        clause, args = ("WHERE d.project = ?", [project]) if project else ("", [])
-        with self._read() as conn:
-            if not _has_table(conn, "datasets"):
-                return []
-            rows = conn.execute(
-                "SELECT d.*, (SELECT COUNT(*) FROM dataset_cases c WHERE c.dataset_id = d.id) AS cases,"
-                " (SELECT MAX(created_at) FROM dataset_cases c WHERE c.dataset_id = d.id) AS updated_at"
-                f" FROM datasets d {clause} ORDER BY d.name",
-                args,
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
-        """A dataset with its cases, oldest first; ``trace_exists`` says
-        whether the run a case came from is still recorded."""
-        with self._read() as conn:
-            if not _has_table(conn, "datasets"):
-                return None
-            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
-            if row is None:
-                return None
-            cases = conn.execute(
-                "SELECT c.*, t.trace_id IS NOT NULL AS trace_exists FROM dataset_cases c"
-                " LEFT JOIN traces t ON t.trace_id = c.trace_id"
-                " WHERE c.dataset_id = ? ORDER BY c.created_at, c.rowid",
-                (dataset_id,),
-            ).fetchall()
-        return {**dict(row), "cases": [dict(c) for c in cases]}
-
-    def find_datasets(self, name: str, project: str | None = None) -> list[dict[str, Any]]:
-        clause, args = ("AND project = ?", [project]) if project else ("", [])
-        with self._read() as conn:
-            if not _has_table(conn, "datasets"):
-                return []
-            rows = conn.execute(f"SELECT * FROM datasets WHERE name = ? {clause}", (name, *args)).fetchall()
-        return [dict(r) for r in rows]
-
-    # ---- helpers -------------------------------------------------------
-
-    @staticmethod
-    def _search_filter(conn: sqlite3.Connection, text: str) -> tuple[str, list[Any]]:
-        """The WHERE clause for a search: the full-text index when the
-        file has a complete one this SQLite can read, else a scan of
-        the root input / output and everything any step recorded."""
-        query = _fts_query(text)
-        if query is not None and _meta(conn, "search") == "fts5":
-            try:
-                conn.execute("SELECT 1 FROM search LIMIT 0")
-            except sqlite3.OperationalError:
-                pass  # this SQLite has no FTS5
-            else:
-                return (
-                    "trace_id IN (SELECT trace_id FROM search_docs WHERE doc IN"
-                    " (SELECT rowid FROM search WHERE search MATCH ?))",
-                    [query],
-                )
-        needle = f"%{text}%"
-        return (
-            "(input LIKE ? OR output LIKE ? OR trace_id IN"
-            " (SELECT trace_id FROM spans WHERE content LIKE ? OR name LIKE ?))",
-            [needle] * 4,
-        )
-
-    @staticmethod
-    def _scores_for(conn: sqlite3.Connection, trace_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-        if not trace_ids:
-            return {}
-        marks = ", ".join("?" for _ in trace_ids)
-        rows = conn.execute(
-            f"SELECT * FROM scores WHERE trace_id IN ({marks}) ORDER BY created_at", tuple(trace_ids)
-        ).fetchall()
-        out: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            out.setdefault(r["trace_id"], []).append(dict(r))
-        return out
-
-    @staticmethod
-    def _trace_row(row: sqlite3.Row) -> dict[str, Any]:
-        out = dict(row)
-        out["tags"] = _loads(row["tags"]) or []
-        out["metadata"] = _loads(row["metadata"]) or {}
-        return out

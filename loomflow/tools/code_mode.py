@@ -61,6 +61,7 @@ from typing import Any, cast
 
 import anyio
 
+from ..core._guard import GuardedToolHost, current_guard, stops_while_asking
 from ..core.context import current_tool_gate
 from ..core.ids import new_id
 from ..core.protocols import ToolHost
@@ -337,7 +338,8 @@ def _make_inprocess_run_code(
                 call = ToolCall(id=new_id("code_mode"), tool=tool_name, args=kwargs)
                 result = await gate(call, host)
             else:  # called outside an agent run: no policy to apply
-                result = await host.call(
+                guard = current_guard()
+                result = await (host if guard is None else GuardedToolHost(host, guard)).call(
                     tool_name, kwargs, call_id=f"code_mode:{tool_name}"
                 )
             if not result.ok:
@@ -384,7 +386,7 @@ def _make_inprocess_run_code(
 
         unset = object()
         try:
-            with anyio.fail_after(timeout_s):
+            with anyio.fail_after(timeout_s) as limit, stops_while_asking(limit):
                 # exec-mode code object; with PyCF_ALLOW_TOP_LEVEL_AWAIT
                 # eval() returns a coroutine when the code awaits.
                 maybe_coro = eval(code_obj, namespace)  # noqa: S307

@@ -19,8 +19,10 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from ...core._guard import charge_guard
 from ...core.protocols import Model
 from ...core.types import Episode, Fact, Message, Role
+from ...studio import _hooks as _studio
 from ..facts.base import FactStore, ReplacingFact
 
 _log = logging.getLogger(__name__)
@@ -169,12 +171,16 @@ class Consolidator:
 
     async def _collect_response(self, messages: list[Message]) -> str:
         text_parts: list[str] = []
-        async for chunk in self._model.stream(messages):
-            if chunk.kind == "text" and chunk.text is not None:
-                text_parts.append(chunk.text)
-            if chunk.usage is not None:
-                self.tokens_in += chunk.usage.input_tokens
-                self.tokens_out += chunk.usage.output_tokens
+        with _studio.model_step("fact extraction", self._model, messages, extra=True) as recorded:
+            async for chunk in self._model.stream(messages):
+                recorded.chunk(chunk)
+                if chunk.kind == "text" and chunk.text is not None:
+                    text_parts.append(chunk.text)
+                if chunk.usage is not None:
+                    charge_guard(chunk.usage)
+                    self.tokens_in += chunk.usage.input_tokens
+                    self.tokens_out += chunk.usage.output_tokens
+            recorded.done()
         return "".join(text_parts).strip()
 
     def _parse_response(self, raw: str) -> list[dict[str, Any]]:

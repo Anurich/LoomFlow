@@ -63,9 +63,11 @@ from typing import Any
 
 import anyio
 
+from ...core._tool_lookup import Found, find_tool
 from ...core.errors import ConfigError
 from ...core.protocols import ToolHost
 from ...core.types import ToolDef, ToolEvent, ToolResult
+from ...studio import _hooks as _studio
 from ...tools._process import kill_groups, process_groups
 from ...tools.registry import InProcessToolHost, Tool, ToolArgumentError
 from .base import register_inside
@@ -108,6 +110,9 @@ class SubprocessSandbox:
     async def list_tools(self, *, query: str | None = None) -> list[ToolDef]:
         return await self._inner.list_tools(query=query)
 
+    async def _find_tool(self, name: str) -> Found:
+        return await find_tool(self._inner, name)
+
     async def call(
         self,
         tool: str,
@@ -125,6 +130,7 @@ class SubprocessSandbox:
         try:
             registered = await registered.for_call()
         except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         try:
             output = await _run_in_subprocess(
@@ -141,6 +147,7 @@ class SubprocessSandbox:
                 call_id=call_id, message=str(exc)
             )
         except ToolArgumentError as exc:
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         except (pickle.PickleError, TypeError) as exc:
             return ToolResult.error_(

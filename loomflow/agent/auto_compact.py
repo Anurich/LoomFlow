@@ -64,6 +64,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 from ..core.types import Message, ModelChunk, Role, Usage
+from ..studio import _hooks as _studio
 
 if TYPE_CHECKING:
     from ..core.protocols import Model
@@ -342,19 +343,24 @@ async def maybe_auto_compact(
     try:
         # No temperature: current Claude models reject non-default
         # values with a 400, which silently disabled compaction.
-        async for chunk in summariser.stream(
-            summariser_msgs,
-            tools=None,
-            max_tokens=2048,
-        ):
-            text = getattr(chunk, "text", None)
-            if text:
-                parts.append(text)
-            # The summariser is a paid model call: hand its usage to
-            # the caller rather than dropping it.
-            chunk_usage = getattr(chunk, "usage", None)
-            if on_usage is not None and isinstance(chunk_usage, Usage):
-                on_usage(chunk_usage)
+        with _studio.model_step(
+            "compaction", summariser, summariser_msgs, max_tokens=2048
+        ) as recorded:
+            async for chunk in summariser.stream(
+                summariser_msgs,
+                tools=None,
+                max_tokens=2048,
+            ):
+                recorded.chunk(chunk)
+                text = getattr(chunk, "text", None)
+                if text:
+                    parts.append(text)
+                # The summariser is a paid model call: hand its usage to
+                # the caller rather than dropping it.
+                chunk_usage = getattr(chunk, "usage", None)
+                if on_usage is not None and isinstance(chunk_usage, Usage):
+                    on_usage(chunk_usage)
+            recorded.done()
     except Exception as exc:  # noqa: BLE001 — never kill a turn
         # Graceful no-op, but NOT silent: a summariser that fails on
         # every iteration effectively disables compaction, and the

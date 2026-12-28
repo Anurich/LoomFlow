@@ -19,8 +19,10 @@ from typing import Any, overload
 import anyio
 from pydantic import TypeAdapter, ValidationError
 
+from ..core._tool_lookup import Found
 from ..core.errors import ConfigError
 from ..core.types import ToolDef, ToolEvent, ToolResult
+from ..studio import _hooks as _studio
 
 _PRIMITIVE_TO_JSON_SCHEMA: dict[type, str] = {
     str: "string",
@@ -535,6 +537,9 @@ class InProcessToolHost:
             defs = [d for d in defs if q in d.name.lower() or q in d.description.lower()]
         return defs
 
+    async def _find_tool(self, name: str) -> Found:
+        return None  # it lists every name it answers to
+
     async def call(
         self,
         tool: str,
@@ -548,6 +553,7 @@ class InProcessToolHost:
         try:
             output = await registered.execute(args)
         except Exception as exc:  # noqa: BLE001 — surface failure as ToolResult
+            _studio.raised(exc)
             return ToolResult.from_exception(call_id, exc)
         return ToolResult.success(call_id=call_id, output=output)
 

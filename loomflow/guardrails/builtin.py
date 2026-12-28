@@ -38,7 +38,9 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal
 
+from ..core._guard import charge_guard
 from ..core.types import Message, Role
+from ..studio import _hooks as _studio
 from .base import GuardVerdict
 
 if TYPE_CHECKING:
@@ -420,15 +422,22 @@ class ModerationGuard:
         self.stages = frozenset(stages)
 
     async def _complete_text(self, messages: list[Message]) -> str:
-        complete = getattr(self.model, "complete", None)
-        if callable(complete):
-            text, _calls, _usage, _finish = await complete(messages)
-            return str(text)
-        parts: list[str] = []
-        async for chunk in self.model.stream(messages):
-            if chunk.kind == "text" and chunk.text:
-                parts.append(chunk.text)
-        return "".join(parts)
+        with _studio.model_step("moderation", self.model, messages, extra=True) as recorded:
+            complete = getattr(self.model, "complete", None)
+            if callable(complete):
+                text, _calls, usage, _finish = await complete(messages)
+                recorded.done(text=str(text), usage=usage)
+                charge_guard(usage)
+                return str(text)
+            parts: list[str] = []
+            async for chunk in self.model.stream(messages):
+                recorded.chunk(chunk)
+                if chunk.usage is not None:
+                    charge_guard(chunk.usage)
+                if chunk.kind == "text" and chunk.text:
+                    parts.append(chunk.text)
+            recorded.done()
+            return "".join(parts)
 
     async def check(
         self,

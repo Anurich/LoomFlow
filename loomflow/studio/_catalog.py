@@ -6,7 +6,9 @@ structure (sub-agents, routes, workflow graph, as drawn by
 :mod:`loomflow.graph`) — gathered from the running object, so nothing
 has to be declared. Its
 fingerprint (a hash of the definition) identifies a version: the
-store gives each new fingerprint the next version number.
+store gives each new fingerprint the next version number. The part
+after its dot covers what the tools say about themselves (description
+and parameters); versions recorded before that was kept lack it.
 
 An agent's catalog key is its ``name=``. Unnamed agents are keyed by
 the first line of their instructions, so editing that line starts a
@@ -17,7 +19,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+import re
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ._content import Content
+
+# The catalog key of an unnamed agent. Its label is a line of its prompt.
+_UNNAMED = re.compile(r"agent:[0-9a-f]{8}")
 
 
 def _first_line(text: str) -> str:
@@ -27,9 +36,18 @@ def _first_line(text: str) -> str:
     return ""
 
 
-def _fingerprint(definition: dict[str, Any]) -> str:
-    canonical = json.dumps(definition, sort_keys=True, default=str, separators=(",", ":"))
+def _digest(value: Any) -> str:
+    canonical = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _fingerprint(definition: dict[str, Any]) -> str:
+    tools = definition.get("tools")
+    if not tools:
+        return _digest(definition)
+    names = [{"name": t["name"], "destructive": t["destructive"]} for t in tools]
+    said = [[t["name"], t["description"], t["parameters"]] for t in tools]
+    return f"{_digest({**definition, 'tools': names})}.{_digest(said)[:8]}"
 
 
 def agent_identity(agent: Any) -> tuple[str, str]:
@@ -39,7 +57,7 @@ def agent_identity(agent: Any) -> tuple[str, str]:
         return name, name
     line = _first_line(getattr(agent, "_instructions", "") or "")
     label = line if len(line) <= 48 else line[:47].rstrip() + "…"
-    digest = hashlib.sha1(line.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(line.encode("utf-8", "replace")).hexdigest()[:8]
     return f"agent:{digest}", label or "agent"
 
 
@@ -80,8 +98,16 @@ async def describe_agent(agent: Any) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 — an unreachable MCP server mustn't break the run
             defs = []
         tools = sorted(
-            ({"name": d.name, "destructive": bool(getattr(d, "destructive", False))} for d in defs),
-            key=lambda t: t["name"],
+            (
+                {
+                    "name": d.name,
+                    "destructive": bool(getattr(d, "destructive", False)),
+                    "description": getattr(d, "description", ""),
+                    "parameters": getattr(d, "input_schema", None) or {},
+                }
+                for d in defs
+            ),
+            key=lambda t: str(t["name"]),
         )
     model = getattr(agent, "_model", None)
     architecture = getattr(agent, "_architecture", None)
@@ -133,3 +159,50 @@ async def describe_workflow(workflow: Any) -> dict[str, Any]:
         "definition": definition,
         "fingerprint": _fingerprint(definition),
     }
+
+
+def scrubbed(record: dict[str, Any], content: Content) -> dict[str, Any]:
+    """``record`` as ``content``'s settings let it be stored. Names you
+    gave (agents, tools, nodes) stay; the prompt is redacted, or, when
+    content isn't captured, replaced by digests that still tell one
+    version from another. The fingerprint was taken before this, so
+    versions don't depend on the settings."""
+    key, definition = record["key"], dict(record["definition"])
+    labels: dict[str, str] = {}
+
+    def label(node_key: Any, text: str) -> str:
+        if not _UNNAMED.fullmatch(str(node_key)):
+            return text
+        labels[text] = (content.label(text) or "") if content.capture else str(node_key)
+        return labels[text]
+
+    out = {**record, "name": label(key, record["name"]), "definition": definition}
+    if definition.get("instructions"):
+        if content.capture:
+            definition["instructions"] = content.label(definition["instructions"])
+        else:
+            definition["instructions_digest"] = _digest(definition["instructions"])
+            definition["instructions"] = ""
+    if definition.get("tools"):
+        definition["tools"] = [
+            {**t, "description": content.label(t["description"]), "parameters": content.labels(t["parameters"])}
+            if content.capture
+            else {
+                "name": t["name"],
+                "destructive": t["destructive"],
+                "digest": _digest([t["description"], t["parameters"]]),
+            }
+            for t in definition["tools"]
+        ]
+    graph = definition.get("structure")
+    if graph:
+        nodes = [{**n, "label": label((n.get("keys") or [""])[0], n["label"])} for n in graph["nodes"]]
+        definition["structure"] = {**graph, "title": labels.get(graph["title"], graph["title"]), "nodes": nodes}
+    if definition.get("edges"):  # a workflow's graph as Mermaid text
+        from ..graph import _escape
+
+        for text, kept in labels.items():
+            definition["edges"] = definition["edges"].replace(_escape(text), _escape(kept))
+        if content.capture:
+            definition["edges"] = content.label(definition["edges"])
+    return out

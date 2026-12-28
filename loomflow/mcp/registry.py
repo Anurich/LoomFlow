@@ -45,6 +45,7 @@ from typing import Any
 import anyio
 from anyio.streams.memory import MemoryObjectSendStream
 
+from ..core._tool_lookup import Found
 from ..core.errors import MCPError
 from ..core.types import ToolDef, ToolEvent, ToolResult
 from ._fields import mcp_field
@@ -385,6 +386,10 @@ class MCPRegistry:
                 if q in d.name.lower() or q in d.description.lower()
             ]
         return defs
+
+    async def _find_tool(self, name: str) -> Found:
+        entry = self._tool_index.get(name)
+        return None if entry is None else entry.tool_def
 
     async def call(
         self,

@@ -59,6 +59,8 @@ import anyio
 from pydantic import BaseModel
 
 from ..core._deprecation import warn_legacy_protocol
+from ..core._guard import charge_guard, cleared, current_guard, guard_status, stops_while_asking
+from ..core._tool_lookup import UNSURE, find_tool
 from ..core.context import RunContext, _tool_gate_var, get_run_context
 from ..core.streaming import stream_from
 from ..core.types import (
@@ -94,7 +96,7 @@ if TYPE_CHECKING:
 # protocols (since Python 3.10), so we can reuse a single instance
 # everywhere a hot path wants to *maybe* enter a telemetry span via
 # ``async with (_NULL_CTX if fast else tel.trace(...)):``.
-_NULL_CTX: contextlib.AbstractAsyncContextManager[None] = contextlib.nullcontext()
+_NULL_CTX: contextlib.nullcontext[None] = contextlib.nullcontext()
 
 
 @functools.lru_cache(maxsize=1024)
@@ -276,8 +278,25 @@ async def text_only_model_call(
     (critics, planners, classifiers) must NOT be schema-constrained.
     """
     mdl = model if model is not None else deps.model
-    started_at = _studio.now()
+    with _studio.text_call(
+        step_name, mdl, messages, effort=deps.effort, output_schema=output_schema
+    ) as recorded:
+        text, usage = await _text_only_model_call(
+            deps, step_name, messages, mdl, recorded, output_schema=output_schema
+        )
+        recorded.done(text=text, usage=usage)
+    return text, usage
 
+
+async def _text_only_model_call(
+    deps: Dependencies,
+    step_name: str,
+    messages: list[Message],
+    mdl: Model,
+    recorded: Any,
+    *,
+    output_schema: Any | None,
+) -> tuple[str, Usage]:
     if not deps.streaming and hasattr(mdl, "complete"):
         if deps.fast_runtime:
             text, _tool_calls, usage, _finish_reason = await mdl.complete(
@@ -292,7 +311,7 @@ async def text_only_model_call(
             text, _tool_calls, usage, _finish_reason = (
                 await deps.runtime.step(  # type: ignore[func-returns-value]
                     step_name,
-                    mdl.complete,
+                    recorded.track(mdl.complete),
                     messages,
                     tools=None,
                     output_schema=output_schema,
@@ -301,10 +320,6 @@ async def text_only_model_call(
                     prompt_caching=deps.prompt_caching,
                 )
             )
-        _studio.model_call(
-            None, model=getattr(mdl, "name", None), messages=messages,
-            text=text, usage=usage, started_at=started_at,
-        )
         return text, usage
 
     text_parts: list[str] = []
@@ -312,7 +327,7 @@ async def text_only_model_call(
 
     chunks = deps.runtime.stream_step(
         step_name,
-        mdl.stream,
+        recorded.track(mdl.stream),
         messages,
         tools=None,
         output_schema=output_schema,
@@ -321,17 +336,13 @@ async def text_only_model_call(
         prompt_caching=deps.prompt_caching,
     )
     async for chunk in chunks:
+        recorded.chunk(chunk)
         if chunk.kind == "text" and chunk.text is not None:
             text_parts.append(chunk.text)
         elif chunk.kind == "finish" and chunk.usage is not None:
             usage = chunk.usage
 
-    text = "".join(text_parts)
-    _studio.model_call(
-        None, model=getattr(mdl, "name", None), messages=messages,
-        text=text, usage=usage, started_at=started_at,
-    )
-    return text, usage
+    return "".join(text_parts), usage
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +452,11 @@ async def budget_gate(
     :class:`~loomflow.core.errors.RateLimitExceeded` propagate to
     the caller.
     """
+    if (spent_out := guard_status()) is not None:
+        # The cap over the whole run, sub-agents included (core/_guard.py).
+        session.interrupted = True
+        session.interruption_reason = f"budget:{spent_out.reason}"
+        return True, [Event.budget_exceeded(session.id, spent_out)]
     if not deps.fast_rate_limit and deps.rate_limiter is not None:
         await deps.rate_limiter.acquire(user_id=deps.context.user_id)
     if deps.fast_budget:
@@ -482,6 +498,7 @@ async def consume_usage(
     the turn increment. ReAct increments its turn counter at the
     top of its loop, so it passes ``count_turn=False``.
     """
+    charge_guard(usage)
     if not deps.fast_budget:
         await charge_budget(deps.budget, usage, user_id=deps.context.user_id)
     session.cumulative_usage = add_usage(session.cumulative_usage, usage)
@@ -866,6 +883,42 @@ async def _resolve_ask_decision(
     return False, call, decision.reason
 
 
+async def _identified(
+    deps: Dependencies,
+    call: ToolCall,
+    destructive_map: Mapping[str, bool] | None,
+    tool_defs: Mapping[str, ToolDef] | None,
+) -> tuple[ToolCall, ToolDef | None]:
+    """``call`` under its tool's listed name and marked ``destructive``
+    when the tool is, with the tool's definition: hooks, permissions and
+    approvals go by both.
+
+    Model adapters build a :class:`ToolCall` from the model's reply
+    alone, so neither can be taken from the call. The maps come from the
+    turn's ``list_tools``; a name they lack (an MCP alias, a tool that a
+    call earlier in the same reply added) is looked up on the host.
+    """
+    tool_def = tool_defs.get(call.tool) if tool_defs is not None else None
+    if destructive_map is not None and call.tool in destructive_map:
+        return stamp_destructive(call, destructive_map), tool_def
+    try:
+        found = await find_tool(deps.tools, call.tool)
+    except Exception as exc:  # noqa: BLE001 — host may be flaky; never crash here
+        logging.getLogger("loomflow.architecture.helpers").warning(
+            "list_tools() failed while stamping the destructive flag for tool=%s; failing "
+            "closed (treating call as destructive): %s", call.tool, exc,
+        )
+        found = UNSURE
+    if found is None:  # no such tool: the host says so
+        return call, tool_def
+    if found is UNSURE:
+        # FAIL CLOSED: at worst a person is asked once too often.
+        return call.model_copy(update={"destructive": True}), tool_def
+    if found.name != call.tool or (found.destructive and not call.destructive):
+        call = call.model_copy(update={"tool": found.name, "destructive": call.destructive or found.destructive})
+    return call, (tool_defs or {}).get(found.name, found)
+
+
 async def run_single_tool(
     deps: Dependencies,
     call: ToolCall,
@@ -912,12 +965,14 @@ async def run_single_tool(
     started = anyio.current_time()
     result: ToolResult
     if call.args_error is not None:
-        return ToolResult.error_(
+        result = ToolResult.error_(
             call.id,
             f"invalid tool call: {call.args_error}. The tool was NOT run. "
             "Call it again with complete, valid JSON arguments.",
         )
-    tool_def = tool_defs.get(call.tool) if tool_defs is not None else None
+        _studio.tool_refused(call, result)
+        return result
+    call, tool_def = await _identified(deps, call, destructive_map, tool_defs)
 
     tool_trace: contextlib.AbstractAsyncContextManager[Any] = (
         _NULL_CTX
@@ -932,61 +987,9 @@ async def run_single_tool(
     )
 
     async with tool_trace as tool_span:
+        # Studio: the arguments now, so a cancelled call has them.
+        recorded = _studio.tool_started(call)
         run_user_id = deps.context.user_id
-        # Stamp ``call.destructive`` from the tool host BEFORE any
-        # permission check. Background: ``ToolCall.destructive``
-        # defaults to False, and model adapters (openai, anthropic)
-        # construct ToolCall from the model's tool_use response
-        # without consulting the original Tool's ``destructive``
-        # flag — so a call to a ``destructive=True`` tool would
-        # arrive at permissions.check with ``destructive=False`` and
-        # auto-approve, bypassing the approval handler entirely.
-        # Tool.to_def() now propagates the flag (registry.py), so
-        # any well-behaved adapter could stamp it themselves; this
-        # block is the defensive backstop that fixes the bug for
-        # adapters (current OpenAI/Anthropic ones included) that
-        # don't. Prefer the caller-supplied ``destructive_map``
-        # (built once per turn from an already-fetched list_tools)
-        # over a fresh round-trip to the tool host.
-        if not call.destructive:
-            if destructive_map is not None:
-                if destructive_map.get(call.tool, False):
-                    call = call.model_copy(update={"destructive": True})
-            else:
-                try:
-                    defs = await deps.tools.list_tools()
-                    for d in defs:
-                        if d.name != call.tool:
-                            continue
-                        if tool_def is None:
-                            tool_def = d
-                        if d.destructive:
-                            call = call.model_copy(
-                                update={"destructive": True}
-                            )
-                        break
-                except Exception as exc:  # noqa: BLE001 — host may be flaky; never crash here
-                    # FAIL CLOSED. If we can't fetch the tool defs we
-                    # don't know whether this tool is destructive —
-                    # letting the call proceed as destructive=False
-                    # would silently skip the ask/approval gate for a
-                    # possibly-destructive tool. Stamping True routes
-                    # it through the approval handler; the worst case
-                    # of the wrong polarity is an unnecessary
-                    # approval prompt, not an ungated destructive
-                    # call.
-                    logging.getLogger(
-                        "loomflow.architecture.helpers"
-                    ).warning(
-                        "list_tools() failed while stamping the "
-                        "destructive flag for tool=%s; failing "
-                        "closed (treating call as destructive): %s",
-                        call.tool,
-                        exc,
-                    )
-                    call = call.model_copy(
-                        update={"destructive": True}
-                    )
         if deps.fast_hooks:
             hook_decision: PermissionDecision = PermissionDecision.allow_()
         else:
@@ -1024,6 +1027,8 @@ async def run_single_tool(
             # block below. ``execute_call`` stays True only when
             # every gate (deny / ask) approved.
             execute_call = True
+            guard = current_guard()
+            policy_asked = False  # a policy's "ask" the guard's person answers
             # An ``ask`` from permissions ALWAYS routes through the
             # approval handler. The hook layer cannot pre-approve it:
             # ``HookRegistry.pre_tool`` is "first deny wins, otherwise
@@ -1045,6 +1050,8 @@ async def run_single_tool(
                     call.id, perm.reason or "denied by policy"
                 )
                 execute_call = False
+            elif perm.ask and guard is not None and guard.answers_for(deps.approval_handler):
+                policy_asked = True
             elif perm.ask:
                 # Permissions returned ``ask`` — route the decision
                 # through the configured approval handler. When no
@@ -1054,12 +1061,13 @@ async def run_single_tool(
                 # (edit-args, remember-decision) and returns the
                 # possibly-edited call to execute.
                 original_call = call
-                approved, call, ask_reason = await _resolve_ask_decision(
-                    call,
-                    deps.approval_handler,
-                    run_user_id,
-                    approval_memory=deps.approval_memory,
-                )
+                with _studio.waiting(recorded):
+                    approved, call, ask_reason = await _resolve_ask_decision(
+                        call,
+                        deps.approval_handler,
+                        run_user_id,
+                        approval_memory=deps.approval_memory,
+                    )
                 set_span_attributes(tool_span, {
                     "loom.approval": "approved" if approved else "declined",
                     "loom.approval.edited": call is not original_call or None,
@@ -1076,7 +1084,9 @@ async def run_single_tool(
                         ),
                     )
                     execute_call = False
-                elif call is not original_call and not deps.fast_audit:
+                elif call is not original_call:
+                    _studio.tool_edited(call)
+                if approved and call is not original_call and not deps.fast_audit:
                     # The approval handler edited the args — leave an
                     # explicit audit entry so the trail reflects the
                     # call that actually executed, not just the
@@ -1095,6 +1105,20 @@ async def run_single_tool(
                         },
                         user_id=run_user_id,
                     )
+            if execute_call and guard is not None:
+                # Last, on the arguments that would run: it can only refuse.
+                waits = guard.asks_about(call, policy_asked=policy_asked) is not None
+                with _studio.waiting(recorded if waits else None):
+                    asked, refusal = await guard.review(
+                        call, policy_asked=policy_asked, policy_reason=perm.reason
+                    )
+                if asked:
+                    set_span_attributes(tool_span, {
+                        "loom.approval": "approved" if refusal is None else "declined",
+                    })
+                if refusal is not None:
+                    result = ToolResult.denied_(call.id, refusal)
+                    execute_call = False
             if execute_call:
                 resolved_step = (
                     step_name
@@ -1153,14 +1177,19 @@ async def run_single_tool(
                 exec_began = anyio.current_time()
                 try:
                     if timeout_s is None:
-                        result = await _call_host()
+                        with _NULL_CTX if guard is None else cleared(call):
+                            result = await _call_host()
                     else:
                         # ``move_on_after`` + ``cancelled_caught``, not
                         # ``fail_after``: only OUR deadline counts as
                         # the tool timing out. A ``TimeoutError`` the
                         # tool (or its host) raised itself is an
                         # ordinary tool failure, reported as such.
-                        with anyio.move_on_after(timeout_s) as timeout_scope:
+                        with (
+                            anyio.move_on_after(timeout_s) as timeout_scope,
+                            stops_while_asking(timeout_scope),
+                            _NULL_CTX if guard is None else cleared(call),
+                        ):
                             result = await _call_host()
                         if timeout_scope.cancelled_caught:
                             result = ToolResult.error_(
@@ -1168,6 +1197,7 @@ async def run_single_tool(
                                 _timeout_message(timeout_s, tool_def),
                             )
                 except Exception as exc:  # noqa: BLE001
+                    _studio.raised(exc)
                     result = ToolResult.from_exception(call.id, exc)
                 finally:
                     _tool_gate_var.reset(gate_token)
@@ -1219,6 +1249,7 @@ async def run_single_tool(
         result.output is not None if result.ok else result.error
     ):
         result = await _guard_tool_result(deps, result)
+    _studio.tool_finished(recorded, result)
     return result
 
 
@@ -1401,7 +1432,8 @@ async def run_gated_tool(
     do — so architectures that execute planned tool calls outside a
     ReAct turn (ReWOO) leave the same audit trail.
     """
-    call = stamp_destructive(call, destructive_map)
+    if call.args_error is None:
+        call, _ = await _identified(deps, call, destructive_map, tool_defs)
     if not deps.fast_audit:
         await audit(
             deps.audit_log,

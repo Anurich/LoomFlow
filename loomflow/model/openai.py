@@ -27,6 +27,7 @@ import anyio
 from ..core._loop_clients import LoopClients, loop_bound_http
 from ..core.ids import new_id
 from ..core.types import Message, ModelChunk, Role, ToolCall, ToolDef, Usage
+from ..studio import _hooks as _studio
 from ._names import canonical_model_name
 from ._pricing import bills_cache_writes, estimate_cost
 from ._timeout import deadline_from, iter_with_deadline, timeout_error
@@ -371,6 +372,7 @@ class OpenAIModel:
             kwargs["timeout"] = timeout_s
 
         client = self._client_for_loop()
+        _studio.request_sent(kwargs)
         try:
             if timeout_s is not None:
                 with anyio.fail_after(timeout_s):
@@ -519,6 +521,7 @@ class OpenAIModel:
         saw_usage = False
 
         client = self._client_for_loop()
+        _studio.request_sent(kwargs)
         try:
             if deadline is not None:
                 with anyio.fail_after(
@@ -628,6 +631,7 @@ async def _consume_stream(
     usage = Usage()
     finish_reason = "stop"
     async for chunk in chunks:
+        _studio.drained(chunk)
         if chunk.kind == "text" and chunk.text is not None:
             text_parts.append(chunk.text)
         elif (

@@ -31,8 +31,10 @@ import warnings
 from contextvars import ContextVar
 from typing import Any
 
+from ..core._guard import charge_guard
 from ..core.protocols import Model
 from ..core.types import Event, Message, Role, RunResult, Usage
+from ..studio import _hooks as _studio
 from .dataset import Case
 
 __all__ = ["JudgeParseError", "LLMJudge", "record_metric_usage"]
@@ -63,6 +65,7 @@ def record_metric_usage(usage: Usage | None) -> None:
     sink = _metric_usage_var.get()
     if sink is not None and usage is not None:
         sink.append(usage)
+        charge_guard(usage)
 
 
 def _add_usage(a: Usage, b: Usage) -> Usage:
@@ -184,8 +187,10 @@ class LLMJudge:
         self.neutral_score = neutral_score
         self.usage = Usage()
 
-    async def _ask(self, messages: list[Message]) -> str:
-        reply, usage = await _complete_text(self.model, messages)
+    async def _ask(self, messages: list[Message], run_id: str | None = None) -> str:
+        with _studio.judge_step(run_id, f"LLM judge {self.name}", self.model, messages) as recorded:
+            reply, usage = await _complete_text(self.model, messages)
+            recorded.done(text=reply, usage=usage)
         if usage is not None:
             self.usage = _add_usage(self.usage, usage)
             record_metric_usage(usage)
@@ -213,7 +218,8 @@ class LLMJudge:
 
     async def score(self, case: Case, result: RunResult, events: list[Event]) -> float:
         messages = self._messages(case, result)
-        reply = await self._ask(messages)
+        run_id = getattr(result, "run_id", None)
+        reply = await self._ask(messages, run_id)
         parsed = _parse_score_line(reply)
         if parsed is not None:
             return parsed
@@ -223,7 +229,7 @@ class LLMJudge:
             Message(role=Role.ASSISTANT, content=reply),
             Message(role=Role.USER, content=_RETRY_NUDGE),
         ]
-        reply = await self._ask(retry_messages)
+        reply = await self._ask(retry_messages, run_id)
         parsed = _parse_score_line(reply)
         if parsed is not None:
             return parsed

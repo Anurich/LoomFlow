@@ -23,7 +23,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any
 
+from ..core._tool_lookup import UNSURE, Found, find_tool
 from ..core.types import ToolDef, ToolEvent, ToolResult
+from ..studio import _hooks as _studio
 
 if TYPE_CHECKING:
     from ..core.protocols import ToolHost
@@ -81,6 +83,11 @@ class ExtendedToolHost:
                 defs.append(d)
         return defs
 
+    async def _find_tool(self, name: str) -> Found:
+        found = await find_tool(self._base, name)
+        # The base's own name for it is an extra here, a different tool.
+        return UNSURE if isinstance(found, ToolDef) and found.name in self._extras_by_name else found
+
     async def call(
         self,
         tool: str,
@@ -93,6 +100,7 @@ class ExtendedToolHost:
             try:
                 output = await extra.execute(args)
             except Exception as exc:  # noqa: BLE001
+                _studio.raised(exc)
                 return ToolResult.from_exception(call_id, exc)
             if isinstance(output, ToolResult):
                 # The extra's fn already built a ToolResult — pass
