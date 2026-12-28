@@ -100,13 +100,14 @@ def start_page(
     return f"""<div class="crumbs"><a href="/agents">Agents</a><span aria-hidden="true">/</span><span>Try it</span></div>
 <div class="head"><h1>Try {e(target["name"])}</h1>{pick}</div>
 {_problem(error)}
-<form class="stack try-form" id="try-form" method="post" action="/try">{_token_field(token)}
+<form class="with-aside" id="try-form" method="post" action="/try"><div class="main stack">{_token_field(token)}
 <input type="hidden" name="agent" value="{e(target["key"])}">
 <label for="try-say">Your message</label>
 <textarea id="try-say" name="message" rows="4" required autofocus>
 {e(values.get("message"))}</textarea>
 <div class="row-gap"><button class="btn primary" type="submit">Send</button><span class="hint try-keys">Enter sends, Shift+Enter starts a new line.</span></div>
-<h2 class="try-how">How it runs</h2>
+</div>
+<aside class="stack" aria-label="How it runs"><h2>How it runs</h2>
 <div class="try-can">{target["tools"]}</div>
 <label for="t-user">User ID</label>
 <input id="t-user" class="try-short" type="text" name="user" value="{e(values.get("user"))}" maxlength="200" autocomplete="off"
@@ -114,7 +115,7 @@ def start_page(
 <p class="hint" id="t-user-hint">Leave it empty to talk as a throwaway user, erased from the agent's memory afterwards.
 With a real user's ID the agent reads what it remembers of them, and <strong>this conversation is really written to
 their memory</strong>. Studio never erases it.</p>
-{_settings(values)}
+{_settings(values)}</aside>
 </form>"""
 
 
@@ -148,14 +149,14 @@ then start Studio again.</p>"""
 <a class="mono" href="{e(url)}">{e(trace["trace_id"][:12])}</a><span aria-hidden="true">/</span><span>Run again</span></div>
 <div class="head"><h1>Run it again with {e(target["name"])}</h1></div>
 {_problem(error)}
-<form class="stack try-form" method="post" action="{e(url)}/rerun">{_token_field(token)}
+<form class="with-aside" method="post" action="{e(url)}/rerun"><div class="main stack">{_token_field(token)}
 {message}
 {noted}
 <details class="try-change"{" open" if change else ""}><summary>Change the instructions or the model first</summary>
-<div class="stack">{changing}</div></details>
-<div class="try-can">{target["tools"]}</div>
-{_settings(values)}
-<div class="row-gap"><button class="btn primary" type="submit">Run it again</button><a class="btn" href="{e(url)}">Back to the run</a></div>
+<div class="stack">{changing}</div></details></div>
+<aside class="stack" aria-label="How it runs"><h2>How it runs</h2><div class="try-can">{target["tools"]}</div>
+{_settings(values)}</aside>
+<div class="row-gap then"><button class="btn primary" type="submit">Run it again</button><a class="btn" href="{e(url)}">Back to the run</a></div>
 </form>"""
 
 
@@ -220,13 +221,14 @@ def conversation_page(
 </div>"""
     return f"""<div class="crumbs">{crumbs}<span aria-hidden="true">/</span><span>{"Run again" if c.rerun_of else "Try it"}</span></div>
 <div class="head"><h1>{e(title)}</h1><div class="row-gap">{fresh}</div></div>
-<dl class="meta">{"".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in facts)}
+<div class="with-aside"><aside aria-label="How it runs"><dl class="facts">{"".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in facts)}
 <div data-part="spent"><dt>Spent</dt><dd>{e(fmt_cost(spent))}</dd></div></dl>
-<details class="fold-text try-toolbox"><summary>What its tools do here</summary><div class="try-can">{tools}</div></details>
-<ol class="turns try-turns" data-part="turns">{"".join(_turn(t) for t in done)}</ol>
+<details class="fold-text try-toolbox wide-open"><summary>What its tools do here</summary><h3>What its tools do here</h3>
+<div class="try-can">{tools}</div></details></aside>
+<div class="main"><ol class="turns try-turns" data-part="turns">{"".join(_turn(t) for t in done)}</ol>
 <ol class="turns try-turns" data-part="now" start="{len(done) + 1}">{_turn(now, stop=_stop(base, now, token)) if now is not None else ""}</ol>
 <div class="try-asks" data-part="asks" aria-live="assertive">{"".join(_ask(base, a, token) for a in asking)}</div>
-{rerun}{composer}"""
+{rerun}{composer}</div></div>"""
 
 
 def _stop(base: str, turn: Turn, token: str) -> str:
@@ -261,10 +263,10 @@ def _turn(t: Turn, *, stop: str = "") -> str:
     if t.trace_id and (not working or took > 3):  # the first steps are on disk by then
         link = f'<a href="{href("/traces/" + quote(t.trace_id))}">Open run<span class="sr"> {t.number}</span></a>'
     return f"""<li class="turn panel" id="t-{t.number}">
-<div class="turn-head"><span class="faint">{t.number}</span><span class="turn-facts">{"".join(f"<span>{f}</span>" for f in facts if f)}</span>{link}{stop}</div>
-<div class="msg"><span class="role">you</span><div class="body"><div class="text">{e(t.message)}</div></div></div>
+<div class="turn-head"><strong class="turn-no">{t.number}</strong><span class="turn-facts">{"".join(f"<span>{f}</span>" for f in facts if f)}</span>{link}{stop}</div>
+<div class="msg said"><span class="role">You</span><div class="body"><div class="text">{e(t.message)}</div></div></div>
 {_steps(t, open_=working)}
-<div class="msg"><span class="role">reply</span><div class="body">{reply}</div></div></li>"""
+<div class="msg"><span class="role">Reply</span><div class="body">{reply}</div></div></li>"""
 
 
 def _steps(t: Turn, *, open_: bool) -> str:
@@ -285,7 +287,7 @@ def _steps(t: Turn, *, open_: bool) -> str:
         trouble = f' <span class="bad">{fmt_int(bad)} didn\'t work</span>' if bad else ""
         body = (f'<details class="fold-text" id="tools-{t.number}"><summary><span class="mono">{e(names)}</span>{trouble}</summary>'
                 f"{body}</details>")
-    return f'<div class="msg"><span class="role">tools</span><div class="body">{body}</div></div>'
+    return f'<div class="msg"><span class="role">Tools</span><div class="body">{body}</div></div>'
 
 
 def _step(s: Step, several: bool, *, held: bool) -> str:
@@ -296,7 +298,7 @@ def _step(s: Step, several: bool, *, held: bool) -> str:
         took += f", after waiting {fmt_ms(s.waited_ms)} for an answer"
     by = f"{e(s.agent)}: " if several and s.agent else ""
     result = value_html(s.result, View(left=2_000)) if s.result not in (None, "") else ""
-    return (f'<div class="call"><div class="call-line"><span class="soft">{by}</span><span class="mono">{e(visible(call_text(s.name, s.args)))}</span></div>'
+    return (f'<div class="call"><div class="call-line"><span class="soft">{by}</span><span class="mono">{e(visible(s.name if held else call_text(s.name, s.args)))}</span></div>'
             f'<div class="answer"><span class="{"bad" if s.status in ("failed", "denied") else "faint"}">{word}{e(took)}</span>'
             f"{result}</div></div>")
 

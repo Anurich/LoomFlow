@@ -197,6 +197,7 @@ def create_app(
         return pages.layout(
             title=title, active=active, body=body, project=project,
             projects=projects, db_path=shown_path, version=__version__, live=live, reload=reload,
+            can_try=trying is not None,
         )
 
     def shown(answer: _try.Answer, store: StudioStore | None) -> _Response:
@@ -208,14 +209,21 @@ def create_app(
         return _Response(page(answer.title, answer.active, answer.body, answer.project, store, live=answer.live,
                               reload=answer.reload), status=answer.status)
 
+    def recorded() -> StudioStore | None:
+        """The file, once there is something in it to read: a run that
+        is just starting makes the file first and its tables after."""
+        if not db_path.is_file() or not db_path.stat().st_size:
+            return None
+        store = StudioStore(db_path, readonly=True)
+        return None if store.is_blank() else store
+
     def runs_nothing(title: str) -> _Response:
         """Why this Studio runs no agents."""
         why = ("This Studio is read-only." if read_only and targets else html.escape(runs_off) if runs_off else
                "Start Studio with the agents it may run, for example "
                "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
                "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
-        store = StudioStore(db_path, readonly=True) if db_path.is_file() else None
-        return _Response(page(title, "agents", _pages_try.cannot_run_page(title, why), None, store))
+        return _Response(page(title, "agents", _pages_try.cannot_run_page(title, why), None, recorded()))
 
     def respond(path_info: str, query: dict[str, list[str]]) -> _Response:
         def arg(name: str) -> str | None:
@@ -237,10 +245,9 @@ def create_app(
         if path_info == "/try" or path_info.startswith("/try/"):
             if trying is None:
                 return runs_nothing("Try an agent")
-            there = StudioStore(db_path, readonly=True) if db_path.is_file() and db_path.stat().st_size else None
             answer = trying.page(path_info, arg)
             if answer is not None:
-                return shown(answer, there)
+                return shown(answer, recorded())
         loaded = _pages_try.loaded_html(trying.loadable(None)) if trying is not None else ""
         if not db_path.is_file():
             return _Response(page("No runs yet", "traces", pages.empty_db(shown_path) + loaded, None, None))
@@ -290,7 +297,8 @@ def create_app(
                 if added is not None:
                     notice = pages.added_notice(added, updated=arg("updated") == "1")
             steps = ([s["span_id"] for s in trace["spans"]] if whole
-                     else pages.steps_to_read(trace, pages.chosen_step(trace, arg("span"))))
+                     else [*dict.fromkeys(pages.steps_to_read(trace, pages.chosen_step(trace, arg("span")))
+                                       + pages.steps_to_preview(trace))])
             body = pages.trace_page(
                 trace, selected=arg("span"), contents=store.span_contents(trace["trace_id"], steps),
                 agent_labels=labels, structure=structure, token=form_token,
@@ -575,7 +583,7 @@ def create_app(
         if not hmac.compare_digest(field("token", 200).encode("utf-8", "replace"), token.encode("ascii")):
             return _form_error("This page is out of date (Studio restarted since it loaded). Reload it and try "
                                "again.", "/traces", status=403)
-        there = StudioStore(db_path, readonly=True) if db_path.is_file() and db_path.stat().st_size else None
+        there = recorded()
         if trying is not None and (answer := trying.post(path_info, field, there)) is not None:
             return shown(answer, there)
         if there is None:
@@ -995,7 +1003,7 @@ def _traces(
             filters["compare"] = "pick"
     body = pages.traces_page(
         data, filters=filters, options=store.filter_options(project), project=project, page_size=PAGE_SIZE,
-        agent_labels=labels, window=win, picking=picking,
+        agent_labels=labels, window=win, picking=picking, shapes=store.shapes([t["trace_id"] for t in data["traces"]]),
     )
     running = any(t["status"] == "running" and not t["stopped"] for t in data["traces"])
     return body, 5 if running and not data["offset"] else None

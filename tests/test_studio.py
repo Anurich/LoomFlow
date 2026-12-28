@@ -632,7 +632,7 @@ async def test_the_pages_draw_the_architecture(tmp_path: Path) -> None:
     assert "Architecture of billing v1" in body and "tools: lookup" in body
     first, *_, last = _traces(db)
     status, _, body = await _get(app, f"/traces/{first['trace_id']}")
-    assert status == 200 and "Highlighted: the agents" in body and "dg-on" in body
+    assert status == 200 and "What this run used is highlighted" in body and "dg-on" in body
     status, _, body = await _get(app, f"/traces/{last['trace_id']}")
     assert '<g class="dg-node dg-subagent dg-on"><title>billing</title>' in body
     assert '<g class="dg-node dg-subagent dg-off"><title>tech</title>' in body

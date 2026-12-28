@@ -125,7 +125,7 @@ def _text(body: str) -> str:
 def _listed(body: str) -> list[str]:
     """The ids of the runs in the list, in order."""
     found = re.search(r'<table class="runs.*?<tbody.*?>(.*?)</tbody>', body, re.S)
-    return re.findall(r'class="c-input"[^>]*><a href="/traces/([0-9a-f]{32})', found[1]) if found else []
+    return re.findall(r'class="c-input"[^>]*>.*?<a href="/traces/([0-9a-f]{32})', found[1]) if found else []
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +281,7 @@ async def test_a_model_call_shows_its_reply_first_and_each_result_by_its_call(db
 async def test_parents_sum_their_steps_and_the_first_problem_is_linked(db: Db) -> None:
     body = await db.page(f"/traces/{_shipping(db)}")
     rows = re.findall(r'tl-tokens">([^<]*)<', body)
-    assert "214" in rows and rows.count("107") == 3  # the run; its turn and both model calls
+    assert "214" in rows and rows.count("107") == 2  # the run; both model calls (a turn has no row)
     assert "$0.040" in _text(body)
     assert "1 tool call failed, though the run ended ok" in _text(body)
     assert re.search(r'<a href="[^"]*span=a2[^"]*">Go to the first problem', body)
