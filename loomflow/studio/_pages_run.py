@@ -73,24 +73,40 @@ def _ordered(spans: Sequence[Span]) -> list[tuple[Span, int]]:
     return out
 
 
-def _spent(ordered: Sequence[tuple[Span, int]]) -> dict[str, tuple[int, float]]:
+def _spent(ordered: Sequence[tuple[Span, int]], *, older: bool = False) -> dict[str, tuple[int, float]]:
     """Tokens and cost of every step: a model call's own, and for the
-    others the sum of what ran under them. An agent that finished has
-    its own totals recorded, which also hold calls no step covers."""
-    spent: dict[str, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
+    others the sum of what ran under them, so that they add up to the
+    run's total (``TraceState.totals`` counts the same way).
+
+    An agent that finished has its result's totals recorded. Those may
+    hold calls no step covers, and leave out helper calls and agents
+    called from a plain tool: the larger of the two counts. A replayed
+    call wasn't paid again, and a judge's belongs to its eval.
+    ``older``: a run recorded before steps left cached input out of
+    their input tokens, so only agents' own totals can be trusted."""
+    # Under each step: calls agents' results know, others, replays.
+    sums: dict[str, list[tuple[int, float]]] = defaultdict(lambda: [(0, 0.0)] * 3)
+    spent: dict[str, tuple[int, float]] = {}
     for span, _ in reversed(ordered):  # what ran under a step comes after it
-        attrs, own = span.get("attributes") or {}, spent[span["span_id"]]
+        attrs, own = span.get("attributes") or {}, sums[span["span_id"]]
         if span["kind"] == "model":
-            own = (own[0] + (attrs.get("gen_ai.usage.input_tokens") or 0)
-                   + (attrs.get("gen_ai.usage.output_tokens") or 0), own[1] + (attrs.get("cost_usd") or 0.0))
+            used = ((attrs.get("gen_ai.usage.input_tokens") or 0) + (attrs.get("gen_ai.usage.output_tokens") or 0),
+                    attrs.get("cost_usd") or 0.0)
+            which = 2 if attrs.get("replayed") else 1 if attrs.get("outside_result") else 0
+            own[which] = _plus(own[which], used)
         elif span["kind"] == "agent" and attrs.get("tokens_in") is not None:
-            own = ((attrs.get("tokens_in") or 0) + (attrs.get("tokens_out") or 0), attrs.get("cost_usd") or 0.0)
-        spent[span["span_id"]] = own
+            known = (attrs["tokens_in"] + (attrs.get("tokens_out") or 0) - own[2][0],
+                     (attrs.get("cost_usd") or 0.0) - own[2][1])
+            own[0] = known if older else (max(known[0], own[0][0]), max(known[1], own[0][1]))
+        spent[span["span_id"]] = _plus(own[0], own[1])
         parent = span.get("parent_id")
-        if parent:
-            above = spent[parent]
-            spent[parent] = (above[0] + own[0], above[1] + own[1])
+        if parent and not attrs.get("after_run"):
+            sums[parent] = [_plus(a, b) for a, b in zip(sums[parent], own, strict=True)]
     return spent
+
+
+def _plus(a: tuple[int, float], b: tuple[int, float]) -> tuple[int, float]:
+    return a[0] + b[0], a[1] + b[1]
 
 
 def _first_problem(ordered: Sequence[tuple[Span, int]]) -> Span | None:
@@ -358,7 +374,7 @@ def _timeline(
     if trace.get("status") == "running":
         t1 = max(t1, now if live else trace.get("heartbeat_at") or t1)
     window = max(t1 - t0, 1e-6)
-    spent = _spent(ordered)
+    spent = _spent(ordered, older=trace.get("heartbeat_at") is None)
     chosen_id = chosen["span_id"] if chosen is not None else None
     rows = [_timeline_row(s, depth, s["span_id"] == chosen_id, spent[s["span_id"]], t0, t1, window, live, link)
             for s, depth in ordered]
@@ -470,6 +486,7 @@ def _facts(span: Span, content: Mapping[str, Any]) -> list[tuple[str, Any]]:
             ("First word after", fmt_ms(ttft) if isinstance(ttft, int | float) else None),
             ("Attempts", tried if tried and tried > 1 else None),
             ("Replayed", "yes, from an earlier run's journal" if attrs.get("replayed") else None),
+            ("Counted", "with its eval, not in this run's total" if attrs.get("after_run") else None),
             ("Stopped because", _listed(attrs.get("gen_ai.response.finish_reasons"))),
         ]
     elif kind == "tool":
@@ -593,7 +610,7 @@ def _whole_run(
     to bottom and for the browser's own find. A model call shows only
     the messages its agent's previous call didn't already have."""
     by_id = {s["span_id"]: s for s, _ in ordered}
-    spent = _spent(ordered)
+    spent = _spent(ordered, older=trace.get("heartbeat_at") is None)
     previous: dict[str | None, Mapping[str, Any]] = {}
 
     def agent_of(span: Span) -> str | None:

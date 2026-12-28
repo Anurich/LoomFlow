@@ -33,7 +33,7 @@ SORT_LABELS = {
     "most-tokens": "Most tokens first", "fewest-tokens": "Fewest tokens first",
 }
 STATUS_LABELS = {
-    "ok": "ok", "error": "error", "interrupted": "interrupted", "tool-errors": "failed tool calls",
+    "ok": "ok", "error": "error", "interrupted": "interrupted", "paused": "paused", "tool-errors": "failed tool calls",
     "running": "running", "stopped": "stopped reporting",
 }
 

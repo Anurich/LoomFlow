@@ -1021,3 +1021,101 @@ async def test_scores_that_arent_finite(tmp_path: Path) -> None:
         json.loads(row["scores"], parse_constant=lambda c: pytest.fail(f"{c} in JSON"))
 
 
+
+
+# ---------------------------------------------------------------------------
+# What the pages make of it
+# ---------------------------------------------------------------------------
+
+
+async def _open(app: Any, url: str) -> tuple[int, str]:
+    path, _, query = url.partition("?")
+    out: dict[str, Any] = {"body": b""}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        out["status"] = message.get("status", out.get("status"))
+        out["body"] += message.get("body", b"")
+
+    scope = {"type": "http", "method": "GET", "path": path, "raw_path": path.encode(), "root_path": "",
+             "query_string": query.encode(), "headers": [(b"host", b"127.0.0.1:7631")]}
+    await app(scope, receive, send)
+    return out["status"], out["body"].decode()
+
+
+async def test_every_recorded_run_has_a_page_whose_steps_add_up(tmp_path: Path) -> None:
+    from loomflow import InMemoryMemory, Mode, StandardPermissions, pause_for_approval
+    from loomflow.guardrails import ModerationGuard
+    from loomflow.runtime import SqliteRuntime
+    from loomflow.studio import _pages_run
+    from loomflow.studio.web import create_app
+    from loomflow.workflow import InMemoryCheckpointer, pause
+
+    db = tmp_path / "s.db"
+    studio.enable(db, redact="pii")
+
+    @tool(name="echo", destructive=True)
+    def ask_first(x: str) -> str:
+        """Ask first."""
+        return x
+
+    @tool
+    async def inner(q: str) -> str:
+        """An agent the caller's result knows nothing of."""
+        return (await _agent([_say("inner")], name="inner").run(q)).output
+
+    @tool
+    def long() -> str:
+        """Long."""
+        return "word " * 500
+
+    @tool
+    async def hang() -> str:
+        """Hang."""
+        await anyio.sleep(30)
+        return ""
+
+    for answer in (None, True):  # paused for approval, then resumed: a replayed call
+        turns = [_call("echo", x="1")] if answer is None else [_say("end")]
+        agent = _agent(turns, tools=[ask_first], permissions=StandardPermissions(mode=Mode.DEFAULT),
+                       runtime=SqliteRuntime(tmp_path / "j.db"), approval_handler=pause_for_approval)
+        await (agent.run("go", session_id="s") if answer is None else agent.resume(session_id="s", answer=answer))
+    await _agent([_call("inner", q="x"), _say("bob@example.com")], tools=[inner]).run("go")
+    helped = Agent(
+        "You help.", name="a", model=ScriptedModel([_call("long"), _say("end"), _say("[]")]), tools=[long],
+        memory=InMemoryMemory(), auto_extract=True, tool_result_summarizer=ScriptedModel([_say("short")]),
+        guardrails=[ModerationGuard(ScriptedModel([_say("score: 0")]), stages=("input",))],
+    )
+    await helped.run("go")
+    await helped.aclose()
+    with pytest.raises(Exception, match="timeout"):
+        await _agent([_call("hang")], tools=[hang], timeout=0.1).run("go")
+    await Workflow.chain([lambda _: pause({"q": "ok?"})], name="p").run(
+        "in", session_id="w", checkpointer=InMemoryCheckpointer()
+    )
+    await EvalHarness(_agent([_say("x")]), [LLMJudge(ScriptedModel([_say("score: 1")]))]).run(
+        Dataset([Case(input="q")])
+    )
+
+    traces, app, store = _traces(db), create_app(db), StudioStore(db, readonly=True)
+    assert [t["status"] for t in traces] == ["paused", "ok", "ok", "ok", "error", "paused", "ok"]
+    assert [t["tokens_in"] for t in traces] == [100, 100, 300, 500, 100, 0, 100]
+    for row in traces:
+        trace = store.get_trace(row["trace_id"])
+        assert trace is not None
+        ordered = _pages_run._ordered(trace["spans"])
+        spent = _pages_run._spent(ordered)
+        [root] = [s for s, depth in ordered if depth == 0]
+        tokens, cost = spent[root["span_id"]]
+        assert tokens == row["tokens_in"] + row["tokens_out"] and cost == pytest.approx(row["cost_usd"])
+        page = f"/traces/{row['trace_id']}"
+        for url in (page, f"{page}?view=all", *(f"{page}?span={s['span_id']}" for s in trace["spans"])):
+            status, body = await _open(app, url)
+            assert status == 200, (url, body[:300])
+            assert "bob@example.com" not in body
+    status, body = await _open(app, "/traces?status=paused")
+    assert status == 200 and [t["trace_id"] in body for t in traces] == [
+        t["status"] == "paused" for t in traces
+    ]

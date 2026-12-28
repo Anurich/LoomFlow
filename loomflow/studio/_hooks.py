@@ -277,6 +277,8 @@ def _model_step(
         span = state.start(name, {k: v for k, v in attrs.items() if v is not None}, kind="model")
         if span is not None:
             span.extra = extra
+            if extra:
+                span.note(outside_result=True)
     except Exception as exc:  # noqa: BLE001
         _skipped(state, "a model call", exc)
     step = ModelStep(state, span)
@@ -304,7 +306,8 @@ def model_step(
 ) -> contextlib.AbstractContextManager[ModelStep | _Off]:
     """Around a model call without a telemetry span of its own, made
     for ``purpose`` (the step's name). ``extra``: the call isn't in the
-    ``RunResult`` totals of the agent it is made for."""
+    ``RunResult`` totals of the agent it is made for (its step says so:
+    ``outside_result``)."""
     state = _state.trace_var.get()
     if state is None:
         return _OFF

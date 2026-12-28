@@ -165,7 +165,7 @@ def _summary(
     first row of steps that differs. Small changes of time and cost are
     left to the table."""
     ended = {"ok": "ended ok", "error": "ended in an error", "interrupted": "was interrupted",
-             "running": "is still running"}
+             "paused": "is waiting for an answer", "running": "is still running"}
     how_a, how_b = (ended.get(r.get("status") or "", "didn't finish") for r in (a, b))
     said = "" if how_a == how_b else f"A {how_a}, B {how_b}. "
     if replies[0] or replies[1]:
