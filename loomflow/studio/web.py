@@ -22,12 +22,17 @@ Routes (``GET``): ``/traces`` (filter with ``q``, ``agent``, ``user``,
 ``version``, ``range``, ``project``, ``page``), ``/traces/{id}``
 (``?span=`` selects a step), ``/traces/{id}.json``, ``/agents``,
 ``/agents/{key}``, ``/experiments``, ``/experiments/{id}``,
-``/experiments/compare?a=&b=&show=all|changed|regressed``,
-``/datasets``, ``/datasets/{id}``, ``/datasets/{id}.jsonl``,
-``/evals/new``, ``/health``. ``POST``: ``/traces/{id}/scores``,
-``/traces/{id}/datasets``, ``/scores/{n}/delete``,
-``/datasets/{id}/cases/{case}/delete``, ``/evals``,
-``/experiments/{id}/cancel``.
+(``?show=all|problems|errored|sometimes``),
+``/experiments/compare?a=&b=&show=all|changed|regressed|improved|single``,
+``/datasets``, ``/datasets/new``, ``/datasets/{id}``,
+``/datasets/{id}.jsonl``, ``/evals/new``, ``/health``; ``/delete``
+after an experiment or dataset asks before it goes. ``POST``:
+``/traces/{id}/scores``, ``/traces/{id}/datasets``,
+``/scores/{n}/delete``, ``/evals``, ``/experiments/{id}/cancel``,
+``/experiments/{id}/delete``, ``/datasets``, ``/datasets/{id}/cases``
+(add a case, or change the one named by ``case``),
+``/datasets/{id}/cases/delete``, ``/datasets/{id}/import``,
+``/datasets/{id}/rename``, ``/datasets/{id}/delete``.
 
 With ``agents=``, the page can run evals on those agents (see
 :mod:`loomflow.studio._evals`).
@@ -47,11 +52,13 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import anyio
+import anyio.from_thread
 
 from ..serve.auth import route_path
 from . import _evals
 from . import _pages as pages
 from ._assets import CSS
+from ._outcomes import experiment_state, is_long_expected
 from ._script import JS
 from ._state import DEFAULT_PATH
 from ._store import StudioStore
@@ -188,7 +195,7 @@ def create_app(
             elif arg("added"):
                 added = store.get_dataset(arg("added") or "")
                 if added is not None:
-                    notice = pages.added_notice(added)
+                    notice = pages.added_notice(added, updated=arg("updated") == "1")
             body = pages.trace_page(
                 trace, selected=arg("span"), agent_labels=labels, structure=structure, token=form_token,
                 notice=notice, score_keys=store.score_keys(trace["project"]),
@@ -209,84 +216,222 @@ def create_app(
                 evaluable=runner is not None and selected is not None and selected["agent_key"] in runner.targets,
             )
             return _Response(page("Agents", "agents", body, project, store))
+        if path_info == "/experiments" or path_info.startswith("/experiments/"):
+            return experiments(path_info, arg, project, store)
+        if path_info == "/evals/new":
+            return new_eval(arg, project, store)
+        if path_info == "/datasets" or path_info.startswith("/datasets/"):
+            return datasets(path_info, arg, project, store)
+        return _Response(page("Not found", "traces", pages.not_found("Page"), project, store), status=404)
+
+    def experiments(
+        path_info: str, arg: Callable[[str], str | None], project: str | None, store: StudioStore
+    ) -> _Response:
+        def missing() -> _Response:
+            return _Response(page("Not found", "experiments", pages.not_found("Experiment"), project, store), status=404)
+
+        busy = runner.busy() if runner is not None else None
         if path_info == "/experiments":
-            body = pages.experiments_page(store.list_experiments(project), project=project, can_run=runner is not None)
+            body = pages.experiments_page(
+                store.list_experiments(project), project=project, can_run=runner is not None,
+                running=busy.id if busy else None, writable=form_token is not None,
+                has_cases=any(d["cases"] for d in store.list_datasets(project)),
+                notice="Deleted the experiment and its runs." if arg("deleted") else None,
+            )
             return _Response(page("Experiments", "experiments", body, project, store))
         if path_info == "/experiments/compare":
-            a = store.get_experiment(arg("a") or "")
-            b = store.get_experiment(arg("b") or "")
+            a, b = store.get_experiment(arg("a") or ""), store.get_experiment(arg("b") or "")
             if a is None or b is None:
-                return _Response(page("Not found", "experiments", pages.not_found("Experiment"), project, store),
-                                 status=404)
-            show = arg("show") if arg("show") in ("all", "changed", "regressed") else "all"
-            body = pages.compare_page(a, b, show=show or "all")
+                return missing()
+            body = pages.compare_page(a, b, show=arg("show") or "all", page=max(_int(arg("page")) or 0, 0))
             return _Response(page("Compare", "experiments", body, b["project"], store))
-        if path_info.startswith("/experiments/"):
-            exp_id = path_info[len("/experiments/"):]
-            exp = store.get_experiment(exp_id)
-            run = runner.runs.get(exp_id) if runner is not None else None
-            if exp is None and run is not None:
-                body = pages.starting_page({"name": run.name, "agent": run.target.name, "dataset": run.dataset})
-                return _Response(page(run.name, "experiments", body, project, store, refresh=2))
-            if exp is None:
-                return _Response(page("Not found", "experiments", pages.not_found("Experiment"), project, store),
-                                 status=404)
-            # Until the file says it ended: one this app started is about
-            # to; one started elsewhere might have stopped without saying.
-            refresh = None
-            if exp.get("ended_at") is None:
-                if run is not None:
-                    refresh = 3 if run.running else 1
-                elif time.time() - exp["started_at"] < 3600:
-                    refresh = 5
-            body = pages.experiment_page(
-                exp, token=form_token, cancellable=run is not None and run.running,
-                previous=store.previous_experiment(exp), refreshing=refresh is not None,
-            )
-            return _Response(page(exp["name"], "experiments", body, exp["project"], store, refresh=refresh))
-        if path_info == "/evals/new":
-            if runner is None:
-                why = ("This Studio is read-only." if read_only and targets else
-                       "Start Studio with the agents it may run, for example "
-                       "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
-                       "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
-                body = f'<div class="head"><h1>Run an eval</h1></div><div class="panel empty"><p>{why}</p></div>'
-                return _Response(page("Run an eval", "experiments", body, project, store))
-            datasets = store.list_datasets(None)
-            chosen = next((d for d in datasets if d["id"] == arg("dataset")), None) or next(
-                (d for d in datasets if d.get("cases")), None)
-            cost_project = chosen["project"] if chosen else project
-            info = [
-                {"key": t.key, "name": t.name, "spec": t.spec,
-                 "cost": store.average_cost(cost_project, t.key) if cost_project else None}
-                for t in runner.targets.values()
-            ]
-            busy = runner.busy()
-            body = pages.eval_form(
-                info, datasets, token=token, dataset_id=chosen["id"] if chosen else None, agent_key=arg("agent"),
-                metrics=_evals.METRICS, busy={"id": busy.id, "name": busy.name} if busy else None,
-            )
+        exp_id, _, action = path_info[len("/experiments/"):].partition("/")
+        exp = store.get_experiment(exp_id)
+        run = runner.runs.get(exp_id) if runner is not None else None
+        if exp is None and run is not None:
+            body = pages.starting_page({"name": run.name, "agent": run.target.name, "dataset": run.dataset})
+            return _Response(page(run.name, "experiments", body, project, store))
+        if exp is None or action not in ("", "delete") or (action and form_token is None):
+            return missing()
+        if action:
+            body = pages.delete_experiment_page(exp, token=token)
+            return _Response(page(f"Delete {exp['name']}", "experiments", body, exp["project"], store))
+        # Until the file says it ended: one this app started is about to.
+        alive = None if run is None else True
+        refresh = None
+        if experiment_state(exp, alive=alive).key == "running":
+            refresh = 5 if run is None else 3 if run.running else 1
+        found = store.find_datasets(exp["dataset"], exp["project"])
+        dataset = store.get_dataset(found[0]["id"]) if found else None
+        again = None
+        if runner is not None and dataset is not None and exp.get("agent_key") in runner.targets:
+            again = pages.href("/evals/new", dataset=dataset["id"], agent=exp["agent_key"],
+                               repeats=exp["metadata"].get("repeats"))
+        body = pages.experiment_page(
+            exp, token=form_token, cancellable=run is not None and run.running, alive=alive,
+            previous=store.previous_experiment(exp), refresh=refresh, show=arg("show") or "all",
+            page=max(_int(arg("page")) or 0, 0), dataset=dataset, run_again=again,
+        )
+        return _Response(page(exp["name"], "experiments", body, exp["project"], store))
+
+    def target_info(target: _evals.Target, project: str | None, store: StudioStore) -> dict[str, Any]:
+        """What the eval pages say about an agent. Listing its tools can
+        mean calling an MCP server, on the app's event loop."""
+        return {
+            "key": target.key, "name": target.name, "spec": target.spec,
+            "cost": store.average_cost(project, target.key) if project else None,
+            "abilities": anyio.from_thread.run(_evals.abilities, target.agent),
+        }
+
+    def new_eval(arg: Callable[[str], str | None], project: str | None, store: StudioStore) -> _Response:
+        if runner is None:
+            why = ("This Studio is read-only." if read_only and targets else
+                   "Start Studio with the agents it may run, for example "
+                   "<span class=\"mono\">loom studio --agent app.agents:billing</span>, or list them under "
+                   "<span class=\"mono\">[tool.loomflow.studio] agents</span> in pyproject.toml.")
+            body = f'<div class="head"><h1>Run an eval</h1></div><div class="panel empty"><p>{why}</p></div>'
             return _Response(page("Run an eval", "experiments", body, project, store))
+        found = store.list_datasets(None)
+        chosen = next((d for d in found if d["id"] == arg("dataset")), None) or next(
+            (d for d in found if d.get("cases")), None)
+        info = [target_info(t, chosen["project"] if chosen else project, store) for t in runner.targets.values()]
+        busy = runner.busy()
+        body = pages.eval_form(
+            info, found, token=token, dataset_id=chosen["id"] if chosen else None, agent_key=arg("agent"),
+            metrics=_evals.METRICS, busy={"id": busy.id, "name": busy.name} if busy else None,
+            repeats=min(max(_int(arg("repeats")) or 1, 1), pages.MAX_REPEATS),
+        )
+        return _Response(page("Run an eval", "experiments", body, project, store))
+
+    def datasets(
+        path_info: str, arg: Callable[[str], str | None], project: str | None, store: StudioStore
+    ) -> _Response:
         if path_info == "/datasets":
-            body = pages.datasets_page(store.list_datasets(project), project=project, writable=form_token is not None)
+            body = pages.datasets_page(
+                store.list_datasets(project), project=project, writable=form_token is not None,
+                notice="Deleted the dataset." if arg("deleted") else None,
+            )
             return _Response(page("Datasets", "datasets", body, project, store))
-        if path_info.startswith("/datasets/"):
-            dataset_id = path_info[len("/datasets/"):]
-            as_jsonl = dataset_id.endswith(".jsonl")
-            dataset = store.get_dataset(dataset_id.removesuffix(".jsonl"))
-            if dataset is None:
-                return _Response(page("Not found", "datasets", pages.not_found("Dataset"), project, store),
-                                 status=404)
-            if as_jsonl:
-                return _Response(
-                    pages.dataset_jsonl(dataset),
-                    content_type="application/jsonl; charset=utf-8",
-                    headers=[(b"content-disposition",
-                              f'attachment; filename="{pages.safe_name(dataset["name"])}.jsonl"'.encode("latin-1"))],
-                )
-            body = pages.dataset_page(dataset, token=form_token, can_run=runner is not None)
-            return _Response(page(dataset["name"], "datasets", body, dataset["project"], store))
-        return _Response(page("Not found", "traces", pages.not_found("Page"), project, store), status=404)
+        if path_info == "/datasets/new" and form_token is not None:
+            body = pages.new_dataset_page(projects=store.projects(), project=project, token=token)
+            return _Response(page("New dataset", "datasets", body, project, store))
+        dataset_id, _, action = path_info[len("/datasets/"):].partition("/")
+        dataset = store.get_dataset(dataset_id.removesuffix(".jsonl"))
+        if dataset is None or action not in ("", "delete") or (action and form_token is None):
+            return _Response(page("Not found", "datasets", pages.not_found("Dataset"), project, store), status=404)
+        if action:
+            body = pages.delete_dataset_page(dataset, token=token)
+            return _Response(page(f"Delete {dataset['name']}", "datasets", body, dataset["project"], store))
+        if dataset_id.endswith(".jsonl"):
+            return _Response(
+                pages.dataset_jsonl(dataset),
+                content_type="application/jsonl; charset=utf-8",
+                headers=[(b"content-disposition",
+                          f'attachment; filename="{pages.safe_name(dataset["name"])}.jsonl"'.encode("latin-1"))],
+            )
+        notice = {
+            "made": "Made the dataset.", "added": "Added the case.", "changed": "Saved. Evals from now on use the new text.",
+            "removed": "Removed the case.", "renamed": "Renamed.",
+        }.get(arg("saved") or "")
+        if arg("saved") == "import":
+            added, changed = _int(arg("new")) or 0, _int(arg("changed")) or 0
+            made = [f"{word} {n} case{'' if n == 1 else 's'}" for word, n in (("added", added), ("updated", changed)) if n]
+            notice = " and ".join(made or ["added no cases"]).capitalize() + "."
+            if arg("tools"):
+                notice += (" Studio datasets don't keep expected_tools; run the file with loom eval's own metrics "
+                           "for those.")
+        body = pages.dataset_page(
+            dataset, token=form_token, can_run=runner is not None, editing=arg("edit"), notice=notice,
+        )
+        return _Response(page(dataset["name"], "datasets", body, dataset["project"], store))
+
+    def save_dataset(
+        path_info: str, field: Callable[[str, int], str], reader: StudioStore
+    ) -> _Response | None:
+        """The posts that change datasets; ``None`` for any other."""
+
+        def add_cases(dataset_id: str, text: str) -> str:
+            """Add pasted JSONL to a dataset; returns what the page says."""
+            cases = _evals.read_cases(text)
+            changed = 0
+            with StudioStore(db_path).write() as conn:
+                have = {(c["input"], c["expected"]) for c in (reader.get_dataset(dataset_id) or {"cases": []})["cases"]}
+                for case in cases:
+                    named = "id" in case.model_fields_set
+                    if not named and (case.input, case.expected) in have:
+                        changed += 1  # pasted again: it's there already
+                        continue
+                    have.add((case.input, case.expected))
+                    changed += StudioStore.save_case(
+                        conn, dataset_id, input=case.input, expected=case.expected, case_id=case.id if named else None,
+                    )
+            tools = "&tools=1" if any(c.expected_tools for c in cases) else ""
+            return f"saved=import&new={len(cases) - changed}&changed={changed}{tools}"
+
+        if path_info == "/datasets":
+            name, project, text = field("name", 100), field("project", 100), field("jsonl", MAX_FORM)
+            error = None
+            if not name or not project:
+                error = "A dataset needs a name and a project."
+            elif reader.find_datasets(name, project):
+                error = f"There's already a dataset named {name} in {project}."
+            elif text:
+                try:
+                    _evals.read_cases(text)
+                except ValueError as exc:
+                    error = str(exc)
+            if error:
+                body = pages.new_dataset_page(projects=reader.projects(), project=project or None, token=token,
+                                              error=error, name=name, text=text)
+                return _Response(page("New dataset", "datasets", body, None, reader), status=400)
+            with StudioStore(db_path).write() as conn:
+                dataset_id = StudioStore.add_dataset(conn, project, name)
+            return _redirect(f"/datasets/{quote(dataset_id)}?{add_cases(dataset_id, text) if text else 'saved=made'}")
+        match = re.fullmatch(rf"/datasets/({_ID})/(cases|cases/delete|import|rename|delete)", path_info)
+        # The path the first version posted a case's removal to.
+        old = re.fullmatch(rf"/datasets/({_ID})/cases/({_ID})/delete", path_info)
+        found = match or old
+        if found is None:
+            return None
+        dataset = reader.get_dataset(found[1])
+        if dataset is None:
+            return _form_error("That dataset doesn't exist.", "/datasets", status=404)
+        back, action = f"/datasets/{quote(dataset['id'])}", match[2] if match else "cases/delete"
+        case_id = old[2] if old else field("case", 1000)
+        if action == "cases":
+            text = field("input", 100_000)
+            if not text:
+                return _form_error("A case needs an input.", back)
+            if case_id and all(c["id"] != case_id for c in dataset["cases"]):
+                return _form_error("That case isn't in the dataset any more.", back, status=404)
+            with StudioStore(db_path).write() as conn:
+                StudioStore.save_case(conn, dataset["id"], input=text, expected=field("expected", 100_000) or None,
+                                      case_id=case_id or None)
+            return _redirect(f"{back}?saved={'changed' if case_id else 'added'}")
+        if action == "cases/delete":
+            with StudioStore(db_path).write() as conn:
+                StudioStore.delete_dataset_case(conn, dataset["id"], case_id)
+            return _redirect(f"{back}?saved=removed")
+        if action == "import":
+            text = field("jsonl", MAX_FORM)
+            try:
+                return _redirect(f"{back}?{add_cases(dataset['id'], text)}")
+            except ValueError as exc:
+                body = pages.dataset_page(dataset, token=token, can_run=runner is not None, pasted=text,
+                                          error=f"Nothing was added. {exc}")
+                return _Response(page(dataset["name"], "datasets", body, dataset["project"], reader), status=400)
+        if action == "rename":
+            name = field("name", 100)
+            if not name:
+                return _form_error("A dataset needs a name.", back)
+            if name != dataset["name"]:
+                with StudioStore(db_path).write() as conn:
+                    if not StudioStore.rename_dataset(conn, dataset["id"], name):
+                        return _form_error(f"There's already a dataset named {name} in {dataset['project']}.", back)
+            return _redirect(f"{back}?saved=renamed")
+        with StudioStore(db_path).write() as conn:
+            StudioStore.delete_dataset(conn, dataset["id"])
+        return _redirect("/datasets?deleted=1")
 
     def respond_post(path_info: str, form: dict[str, list[str]]) -> _Response:
         def field(name: str, limit: int) -> str:
@@ -331,12 +476,17 @@ def create_app(
             name, case_input = field("dataset", 100), field("input", 100_000)
             if not name or not case_input:
                 return _form_error("A case needs a dataset name and an input.", back)
+            known = any(
+                c["trace_id"] == trace["trace_id"]
+                for d in reader.find_datasets(name, trace["project"])
+                for c in (reader.get_dataset(d["id"]) or {"cases": []})["cases"]
+            )
             with StudioStore(db_path).write() as conn:
                 dataset_id = StudioStore.add_dataset_case(
                     conn, project=trace["project"], dataset=name, input=case_input,
                     expected=field("expected", 100_000) or None, trace_id=trace["trace_id"],
                 )
-            return _redirect(f"{back}?added={quote(dataset_id)}")
+            return _redirect(f"{back}?added={quote(dataset_id)}{'&updated=1' if known else ''}")
         if match := re.fullmatch(r"/scores/(\d{1,18})/delete", path_info):
             trace_id = reader.score_trace(int(match[1]))
             with StudioStore(db_path).write() as conn:
@@ -353,12 +503,22 @@ def create_app(
                 return _redirect(f"/experiments/{quote(exp_id)}")
 
             return _Response(b"", then=cancel)
-        if match := re.fullmatch(rf"/datasets/({_ID})/cases/({_ID})/delete", path_info):
-            if reader.get_dataset(match[1]) is None:
-                return _form_error("That dataset doesn't exist.", "/datasets", status=404)
+        if match := re.fullmatch(rf"/experiments/({_ID})/delete", path_info):
+            exp = reader.get_experiment(match[1])
+            back = f"/experiments/{quote(match[1])}"
+            if exp is None:
+                return _form_error("That experiment isn't recorded any more.", "/experiments", status=404)
+            run = runner.runs.get(exp["id"]) if runner is not None else None
+            if experiment_state(exp, alive=run.running if run is not None else None).key == "running":
+                return _form_error("It's still running. Cancel it, or wait for it to finish, before you delete it.",
+                                   back, status=409)
             with StudioStore(db_path).write() as conn:
-                StudioStore.delete_dataset_case(conn, match[1], match[2])
-            return _redirect(f"/datasets/{quote(match[1])}")
+                StudioStore.delete_experiment(conn, exp["id"])
+            if runner is not None:
+                runner.forget(exp["id"])
+            return _redirect("/experiments?deleted=1")
+        if (saved := save_dataset(path_info, field, reader)) is not None:
+            return saved
         return _Response("Not found.", status=404, content_type=_TEXT)
 
     def start_eval(
@@ -388,6 +548,26 @@ def create_app(
             cap = -1.0
         if cap is not None and not cap > 0:
             return _form_error("The spending limit has to be an amount above 0, or empty for no limit.", back)
+        raw_repeats = field("repeats", 6) or "1"
+        repeats = int(raw_repeats) if raw_repeats.isascii() and raw_repeats.isdigit() else 0
+        if not 1 <= repeats <= pages.MAX_REPEATS:
+            return _form_error(f"Runs per case has to be a whole number from 1 to {pages.MAX_REPEATS}.", back)
+        # Stop to check when the agent's tools may do harm, or when the
+        # scores would say little.
+        info = target_info(target, dataset["project"], reader)
+        long = sum(1 for c in dataset["cases"] if is_long_expected(c["expected"]))
+        text_metric = {"contains", "exact"} & set(form.get("metrics", []))
+        warning = pages.long_expected_warning(dataset["name"], long, len(dataset["cases"])) if long and text_metric else None
+        checked, ok = field("checked", 1) == "1", field("tools_ok", 1) == "1"
+        if (info["abilities"].needs_ok and not ok) or (warning and not checked):
+            body = pages.check_page(
+                target=info, dataset={"name": dataset["name"], "cases": len(dataset["cases"])},
+                fields=[(k, v) for k, vs in form.items() if k not in ("token", "checked", "tools_ok") for v in vs],
+                repeats=repeats, cap=cap, warning=warning, token=token, missed=checked,
+                back=back + ("&" if "?" in back else "?") + f"agent={quote(target.key)}&repeats={repeats}",
+            )
+            return _Response(page("Check before you start", "experiments", body, dataset["project"], reader),
+                             status=400 if checked else 200)
         name = field("name", 100) or f"{target.name} {time.strftime('%b %d %H:%M')}"
 
         def start() -> _Response:
@@ -397,7 +577,7 @@ def create_app(
                                    f"/experiments/{quote(busy.id)}", status=409)
             run = runner.start(
                 target=target, dataset=dataset["name"], project=dataset["project"], total=len(dataset["cases"]),
-                metrics=metrics, name=name, concurrency=concurrency, max_cost_usd=cap,
+                metrics=metrics, name=name, concurrency=concurrency, max_cost_usd=cap, repeats=repeats,
             )
             return _redirect(f"/experiments/{quote(run.id)}")
 
