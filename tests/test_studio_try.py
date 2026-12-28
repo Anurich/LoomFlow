@@ -710,3 +710,25 @@ async def test_a_mounted_studio_runs_agents_under_its_prefix(tmp_path: Path) -> 
     status, headers, _ = await _get(mounted, "/try", "POST", form={"token": _token(body), "agent": "solo", "message": "x"})
     assert status == 303 and headers["location"].startswith("/studio/try/")
     await _live(app).aclose()
+
+
+async def test_a_stopped_tool_that_goes_on_is_said_to(tmp_path: Path) -> None:
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    @tool
+    def crunch() -> str:
+        """Blocks."""
+        started.set()
+        release.wait(5)
+        finished.set()
+        return "crunched"
+
+    page = await _try(create_app(tmp_path / "s.db", agents=[solo(call("crunch"), "done", tools=[crunch])]), "solo")
+    assert await anyio.to_thread.run_sync(started.wait, 5)
+    await page.post(page.at + "/stop", turn="1")
+    body = await page.done()
+    assert not finished.is_set()
+    assert "crunch was running when you stopped" in body and "may still finish" in body
+    assert "didn&#x27;t work" not in body and "didn't work" not in body and "cut off" in body
+    release.set()
+    assert await anyio.to_thread.run_sync(finished.wait, 5)

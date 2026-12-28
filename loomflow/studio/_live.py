@@ -72,7 +72,8 @@ class Step:
 
     name: str
     agent: str
-    status: Literal["running", "ok", "failed", "denied"]
+    # ``cut``: the run was stopped while it worked.
+    status: Literal["running", "ok", "failed", "denied", "cut"]
     args: Any = None
     result: Any = None
     duration_ms: float | None = None
@@ -117,6 +118,8 @@ class Turn:
     approvals: list[Approval] = field(default_factory=list)
     stopping: bool = False
     stop_reason: str = "You stopped it."
+    # The tools that were working when it was stopped.
+    cut_off: list[str] = field(default_factory=list)
     metadata: AskedMetadata = field(default_factory=AskedMetadata, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     _partial: list[str] = field(default_factory=list, repr=False)
@@ -179,10 +182,11 @@ def _steps_of(trace: Any) -> list[Step]:
         content = dict(span.content)
         failed = content.get("error") or span.error
         denied = bool(content.get("denied") or span.attributes.get("denied"))
+        cut = isinstance(failed, str) and failed.startswith("CancelledError")
         steps.append(Step(
             name=span.name, agent=_agent_over(spans, span.span_id), args=content.get("args"),
-            status="running" if span.ended_at is None else "denied" if denied else "failed" if failed else "ok",
-            result=content.get("reason") if denied else failed or content.get("result"), duration_ms=span.duration_ms,
+            status="running" if span.ended_at is None else "denied" if denied else "cut" if cut else "failed" if failed else "ok",
+            result=content.get("reason") if denied else None if cut else failed or content.get("result"), duration_ms=span.duration_ms,
         ))
     return steps
 
@@ -339,6 +343,9 @@ class Live:
             return False
         if not turn.stopping:
             turn.stopping, turn.stop_reason = True, reason or turn.stop_reason
+            held = [a.request.call.tool for a in turn.waiting]
+            turn.cut_off = list(dict.fromkeys(
+                s.name for s in turn.steps if s.status == "running" and s.name not in held))
             for approval in turn.waiting:
                 approval.state = "stopped"
                 approval.answer.set_result("the run was stopped")
@@ -369,9 +376,10 @@ class Live:
             status, turn.problem, turn.hint = _ended(result, conversation.limit)
         except asyncio.CancelledError:
             status, turn.problem = "stopped", turn.stop_reason
-            if busy := [s.name for s in turn.steps if s.status == "running"]:
-                turn.hint = (f"{', '.join(dict.fromkeys(busy))} was running. A tool that isn't async can't be "
-                             "interrupted, so it may still finish what it was doing.")
+            if turn.cut_off:
+                turn.hint = (f"{', '.join(turn.cut_off)} {'was' if len(turn.cut_off) == 1 else 'were'} running when "
+                             "you stopped. A tool that isn't async can't be interrupted, so it may still finish what "
+                             "it was doing.")
         except Exception as exc:  # noqa: BLE001 — shown on the page
             _LOG.info("A run started from Studio failed", exc_info=True)
             turn.problem, turn.hint = explain(exc)

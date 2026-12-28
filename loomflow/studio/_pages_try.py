@@ -289,7 +289,7 @@ def _steps(t: Turn, *, open_: bool) -> str:
 
 
 def _step(s: Step, several: bool, *, held: bool) -> str:
-    word = "waiting for your answer" if held else {"running": "running", "ok": "answered", "failed": "failed", "denied": "refused"}[s.status]
+    word = "waiting for your answer" if held else {"running": "running", "ok": "answered", "failed": "failed", "denied": "refused", "cut": "cut off"}[s.status]
     took = f" in {fmt_ms(s.duration_ms)}" if s.duration_ms is not None and s.status in ("ok", "failed") else ""
     by = f"{e(s.agent)}: " if several and s.agent else ""
     result = value_html(s.result, View(left=2_000)) if s.result not in (None, "") else ""
