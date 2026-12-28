@@ -170,3 +170,44 @@ def test_colours_can_be_told_apart() -> None:
             assert ratio("madder", ground) >= 4.5 and ratio("weld-ink", ground) >= 4.5
             assert min(ratio(dye, ground) for dye in ("indigo", "weld", "madder", "control")) >= 3, ground
         assert ratio("on-accent", "indigo") >= 4.5 and ratio("on-accent", "madder") >= 4.5
+
+
+async def test_studio_brings_its_own_font(db: Db, tmp_path: Path) -> None:  # noqa: F811
+    from loomflow.studio import _fonts
+
+    db.run()
+    _, headers, css = await db.ask("/static/studio.css")
+    named = re.findall(r'url\("([^"]+)"\)', css)
+    assert {f"fonts/{name}" for name in _fonts.NAMES} == set(named) and len(named) == 4
+    assert "http" not in " ".join(re.findall(r"url\([^)]*\)", css))
+    _, headers, page = await db.ask("/traces")
+    assert "font-src 'self'" in headers["content-security-policy"]
+    assert re.findall(r'rel="preload" href="/static/fonts/([^"]+)"', page) == [_fonts.FIRST]
+    for name in _fonts.NAMES:
+        assert (_fonts.read(name) or b"").startswith(b"wOF2"), name
+    # Behind a token the login page has the font as well, and nothing else opens.
+    locked = create_app(db.path, access_token="a-long-enough-token")
+    assert (await db.ask(f"/static/fonts/{_fonts.FIRST}", app=locked))[0] == 200
+    for other in ("nope.woff2", "../web.py", "..%2fweb.py", "OFL-atkinson-hyperlegible-next.txt", ""):
+        assert (await db.ask(f"/static/fonts/{other}", app=locked))[0] == 401, other
+        assert (await db.ask(f"/static/fonts/{other}"))[0] == 404, other
+        assert _fonts.read(other) is None
+
+
+def test_the_fonts_licence_is_shipped_with_them() -> None:
+    from loomflow.studio import _fonts
+
+    for part in ("next", "mono"):
+        text = (Path(_fonts.__file__).parent / "fonts" / f"OFL-atkinson-hyperlegible-{part}.txt").read_text()
+        assert "SIL OPEN FONT LICENSE Version 1.1" in text
+
+
+def test_the_box_around_a_team_fits_in_the_picture() -> None:
+    from loomflow.studio._diagram import render
+
+    drawn = render({"nodes": [{"id": "a", "label": "lead", "kind": "agent"}, {"id": "b", "label": "billing", "kind": "agent"}],
+                    "edges": [{"source": "a", "target": "b"}],
+                    "subgraphs": [{"id": "g", "label": "workers", "members": ["b"]}]}, uid="x", title="lead")
+    height = float(re.search(r'<svg[^>]* height="(\d+)"', drawn)[1])  # type: ignore[index]
+    y, h = map(float, re.search(r'dg-group"><rect[^>]* y="([\d.]+)"[^>]* height="([\d.]+)"', drawn).groups())  # type: ignore[union-attr]
+    assert y + h < height

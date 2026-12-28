@@ -77,7 +77,7 @@ import anyio
 import anyio.from_thread
 
 from ..serve.auth import is_loopback_host, route_path
-from . import _access, _evals, _pages_try, _trends, _try
+from . import _access, _evals, _fonts, _pages_try, _trends, _try
 from . import _pages as pages
 from ._assets import CSS
 from ._catalog import agent_identity
@@ -107,7 +107,7 @@ _HTML = "text/html; charset=utf-8"
 _TEXT = "text/plain; charset=utf-8"
 _ID = r"[A-Za-z0-9_-]{1,80}"
 _CSP = ("default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; "
-        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        "font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 # A root-relative URL in a link, stylesheet, image or form attribute. Text
 # from runs never matches: pages escape it, so its quotes are ``&quot;``.
 _ROOT_RELATIVE = re.compile(rb'(\s(?:href|src|action)=")/(?!/)')
@@ -238,6 +238,8 @@ def create_app(
         if path_info == "/static/studio.js":
             return _Response(JS, content_type="text/javascript; charset=utf-8",
                              headers=[(b"cache-control", b"max-age=300")])
+        if path_info in _fonts.PATHS and (font := _fonts.read(path_info.removeprefix("/static/fonts/"))) is not None:
+            return _Response(font, content_type="font/woff2", headers=[(b"cache-control", b"max-age=604800")])
         if path_info == "/health":
             return _Response(json.dumps({"ok": True, "db": shown_path, "exists": db_path.exists()}),
                              content_type="application/json")
@@ -792,7 +794,7 @@ def create_app(
                                  "it with the name you use.", status=421, content_type=_TEXT)
         elif access is not None and method == "POST" and path == "/login":
             response = await _post(path, receive, request, lambda _, form: _Response(b"", then=lambda: log_in(scope, form)))
-        elif access is not None and path != "/static/studio.css" and not access.allows(request, cookie(scope)):
+        elif access is not None and path != "/static/studio.css" and path not in _fonts.PATHS and not access.allows(request, cookie(scope)):
             if path == "/health":
                 response = _Response(json.dumps({"ok": True}), content_type="application/json")
             else:

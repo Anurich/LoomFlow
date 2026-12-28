@@ -10,6 +10,8 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from . import _fonts
+
 # ---------------------------------------------------------------------------
 # Formatting
 # ---------------------------------------------------------------------------
@@ -195,6 +197,7 @@ def layout(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(title)} · Loomflow Studio</title>{refresh}
 <link rel="stylesheet" href="/static/studio.css">
+<link rel="preload" href="/static/fonts/{_fonts.FIRST}" as="font" type="font/woff2" crossorigin>
 <script src="/static/studio.js" defer></script>
 </head>
 <body>

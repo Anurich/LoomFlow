@@ -81,6 +81,9 @@ that affects agents with MCP tools, so upgrade if you use those.
   beside each input. Tools have their own colour, and red now only means
   trouble. The menu moved to the top, which leaves the full width for
   your runs. Filters apply as you pick them, and `/` jumps to the search.
+  Studio also brings its own font, Atkinson Hyperlegible, so it looks the
+  same on every computer. The font adds about 90 KB to the package, and
+  the pages still load nothing from the internet.
 
 ### Fixed
 

@@ -95,7 +95,7 @@ class Db:
         scope = {"type": "http", "method": "GET" if form is None else "POST", "path": unquote(path),
                  "raw_path": path.encode(), "query_string": query.encode(), "headers": headers}
         await (app or self.app)(scope, receive, send)
-        return out["status"], out["headers"], out["body"].decode()
+        return out["status"], out["headers"], out["body"].decode(errors="replace")
 
     async def page(self, url: str) -> str:
         status, _, body = await self.ask(url)

@@ -1,8 +1,9 @@
-"""The web app's stylesheet. No web fonts: the page makes no
-request beyond the app itself (Atkinson Hyperlegible is used when it's
-installed locally)."""
+"""The web app's stylesheet. The page makes no request beyond the app
+itself, which serves the fonts too (:mod:`loomflow.studio._fonts`)."""
 
 from __future__ import annotations
+
+from . import _fonts
 
 _BASE = """
 /* Indigo, madder and weld are the three old loom dyes: indigo is the
@@ -678,4 +679,4 @@ html:not(.js) .try-keys { display: none; }
 }
 """
 
-CSS = _BASE + _RUNS + _EVALS + _TRY
+CSS = _fonts.CSS + _BASE + _RUNS + _EVALS + _TRY
