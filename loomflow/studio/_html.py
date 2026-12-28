@@ -47,7 +47,26 @@ def fmt_ms(ms: float | None) -> str:
     if seconds < 60:
         return f"{seconds:.1f} s"
     minutes, rest = divmod(int(seconds), 60)
-    return f"{minutes} m {rest} s"
+    if minutes < 60:
+        return f"{minutes} m {rest} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} m" if hours < 48 else f"{hours // 24} days"
+
+
+def fmt_elapsed(seconds: float) -> str:
+    """Time that is still passing: whole seconds, ``12 s``."""
+    return f"{int(seconds)} s" if 0 <= seconds < 60 else fmt_ms(max(seconds, 0.0) * 1000)
+
+
+def fmt_day(ts: float) -> str:
+    """A local date, with the year when it isn't this one."""
+    moment = datetime.fromtimestamp(ts)
+    return f"{moment:%b} {moment.day}" + ("" if moment.year == datetime.now().year else f", {moment.year}")
+
+
+def plural(count: int, noun: str) -> str:
+    """``1 run``, ``2 runs``."""
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
 def fmt_cost(cost: float | None) -> str:
@@ -67,6 +86,13 @@ def fmt_int(n: Any) -> str:
         return ""
 
 
+def fmt_count(n: int) -> str:
+    """A large count in few characters: ``8,240``, ``98k``, ``1.2M``."""
+    if n < 10_000:
+        return f"{n:,}"
+    return f"{n / 1000:.0f}k" if n < 999_500 else f"{n / 1_000_000:.1f}M"
+
+
 def fmt_score(score: Mapping[str, Any]) -> str:
     if score.get("value") is not None:
         return str(score["value"])
@@ -77,6 +103,8 @@ def fmt_score(score: Mapping[str, Any]) -> str:
 
 
 def status_html(status: str | None) -> str:
+    """A run's or step's status: a word, so it never rests on colour.
+    ``stopped`` is a run whose process went quiet before it ended."""
     status = status or "ok"
     if status == "ok":
         return '<span class="status"><span class="dot" aria-hidden="true"></span>ok</span>'
@@ -131,21 +159,24 @@ def layout(
     projects: Sequence[str],
     db_path: str,
     version: str,
-    refresh: int | None = None,
+    live: int | None = None,
 ) -> str:
-    """The page around ``body``; ``refresh`` reloads it every that many
-    seconds (an eval's page while it runs)."""
+    """The page around ``body``. ``live``: what it shows is still
+    changing. The page's script fetches it again every that many
+    seconds; without scripts the browser reloads it."""
     def item(path: str, label: str, key: str) -> str:
         current = ' aria-current="page"' if key == active else ""
         return f'<a class="item" href="{href(path, project=project)}"{current}>{e(label)}</a>'
 
+    # Picking a project stays on the section you're reading.
+    section = "/" + active if active in ("traces", "agents", "experiments", "datasets") else "/traces"
     project_links = "".join(
-        f'<a class="item" href="{href("/traces", project=p)}"'
+        f'<a class="item" href="{href(section, project=p)}"'
         f'{current(p == project, "page")}>{e(p)}</a>'
         for p in projects
     )
     all_link = (
-        f'<a class="item" href="/traces"{current(not project, "page")}>'
+        f'<a class="item" href="{section}"{current(not project, "page")}>'
         "All projects</a>"
         if len(projects) > 1
         else ""
@@ -155,29 +186,34 @@ def layout(
         if projects
         else ""
     )
+    chosen = project or ("All projects" if len(projects) > 1 else projects[0] if projects else "About this file")
+    reload = f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>' if live else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{e(title)} · Loomflow Studio</title>{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}
+<title>{e(title)} · Loomflow Studio</title>{reload}
 <link rel="stylesheet" href="/static/studio.css">
 <script src="/static/studio.js" defer></script>
 </head>
 <body>
+<a class="skip" href="#main">Skip to the page</a>
 <div class="shell">
 <nav class="nav" aria-label="Studio">
   <a class="brand" href="{href("/traces", project=project)}">{_MARK}<span>Loomflow Studio</span></a>
-  <div class="nav-group">
+  <div class="nav-group nav-main">
     {item("/traces", "Traces", "traces")}
     {item("/agents", "Agents", "agents")}
     {item("/experiments", "Experiments", "experiments")}
     {item("/datasets", "Datasets", "datasets")}
   </div>
+  <details class="nav-more wide-open"><summary>{e(chosen)}</summary>
   {projects_html}
   <div class="nav-foot"><span>Reading</span><span class="mono soft">{e(db_path)}</span><span>loomflow {e(version)}</span></div>
+  </details>
 </nav>
-<main>
+<main id="main" tabindex="-1"{f' data-live="{int(live)}"' if live else ""}>
 {body}
 </main>
 </div>
@@ -185,16 +221,32 @@ def layout(
 </html>"""
 
 
-def empty_db(db_path: str) -> str:
+def empty_db(db_path: str, *, exists: bool = False) -> str:
+    """The page when there is nothing to show: no file at ``db_path``, or
+    one with no runs in it."""
+    what = (f'<p><span class="mono path">{e(db_path)}</span> has no runs in it yet.</p>' if exists else
+            f'<p>There is no file at <span class="mono path">{e(db_path)}</span>.</p>'
+            '<p>If you expected runs here, check the path: start <span class="mono">loom studio</span> from the '
+            'folder your app runs in, or pass <span class="mono">--db</span> with the full path of its file.</p>')
     return f"""<div class="head"><h1>No runs recorded yet</h1></div>
 <div class="panel empty">
-  <p>Studio reads <span class="mono">{e(db_path)}</span>, which has no runs in it yet.</p>
-  <p>Turn recording on in the app you want to watch, then run it:</p>
+  {what}
+  <p>To record runs, turn recording on in the app you want to watch, then run it:</p>
   <pre class="code">export LOOMFLOW_STUDIO=1          # or, in code:
 import loomflow.studio
 loomflow.studio.enable()</pre>
-  <p class="soft">Runs show up here as they finish. Start <span class="mono">loom studio</span> from the same folder,
-  or pass <span class="mono">--db</span> with the file's path.</p>
+  <p class="soft">Runs show up here as they happen. Reload this page to look again.</p>
+</div>"""
+
+
+def bad_db(db_path: str, reason: str) -> str:
+    """The page when the file can't be read as a Studio file."""
+    return f"""<div class="head"><h1>Studio can't read this file</h1></div>
+<div class="panel empty">
+  <p><span class="mono path">{e(db_path)}</span> isn't a file Studio recorded, or it is damaged
+  ({e(reason)}).</p>
+  <p>Pass <span class="mono">--db</span> with the path of the file your app records to
+  (<span class="mono">.loomflow/studio.db</span> in its folder, unless you chose another).</p>
 </div>"""
 
 

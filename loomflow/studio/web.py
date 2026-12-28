@@ -29,8 +29,11 @@ at 127.0.0.1, read it.
 
 Routes (``GET``): ``/traces`` (filter with ``q``, ``agent``, ``user``,
 ``model``, ``status``, ``problems``, ``unscored``, ``session``,
-``version``, ``range``, ``project``, ``page``), ``/traces/{id}``
-(``?span=`` selects a step), ``/traces/{id}.json``, ``/agents``,
+``version``, ``range`` or ``from`` and ``to``, ``project``; ``sort``,
+``page``), ``/traces/{id}`` (``?span=`` selects a step, ``?view=all``
+shows every step, ``?list=`` is the list it was opened from),
+``/traces/{id}.json``, ``/threads/{session id}``, ``/compare?a=&b=``
+(two runs), ``/agents``,
 ``/agents/{key}``, ``/experiments``, ``/experiments/{id}``,
 (``?show=all|problems|errored|sometimes``),
 ``/experiments/compare?a=&b=&show=all|changed|regressed|improved|single``,
@@ -57,20 +60,22 @@ import logging
 import math
 import re
 import secrets
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import anyio
 import anyio.from_thread
 
 from ..serve.auth import is_loopback_host, route_path
-from . import _access, _evals
+from . import _access, _evals, _trends
 from . import _pages as pages
 from ._assets import CSS
 from ._outcomes import experiment_state, is_long_expected
+from ._queries_runs import SORTS, dumps_strict, replace_page_score
 from ._script import JS
 from ._state import DEFAULT_PATH
 from ._store import StudioStore
@@ -151,7 +156,7 @@ def create_app(
     from .. import __version__
 
     db_path = Path(path).expanduser() if path is not None else DEFAULT_PATH
-    shown_path = str(db_path)
+    shown_path = str(db_path.absolute())
     token = secrets.token_urlsafe(24)
     form_token = None if read_only else token
     hosts = {h.lower().strip("[]") for h in (allowed_hosts if allowed_hosts is not None else LOOPBACK_HOSTS)}
@@ -175,12 +180,12 @@ def create_app(
 
     def page(
         title: str, active: str, body: str, project: str | None, store: StudioStore | None,
-        refresh: int | None = None,
+        live: int | None = None,
     ) -> str:
         projects = store.projects() if store is not None else []
         return pages.layout(
             title=title, active=active, body=body, project=project,
-            projects=projects, db_path=shown_path, version=__version__, refresh=refresh,
+            projects=projects, db_path=shown_path, version=__version__, live=live,
         )
 
     def respond(path_info: str, query: dict[str, list[str]]) -> _Response:
@@ -200,21 +205,35 @@ def create_app(
             return _Response(json.dumps({"ok": True, "db": shown_path, "exists": db_path.exists()}),
                              content_type="application/json")
         project = arg("project")
-        if not db_path.exists():
+        if not db_path.is_file():
             return _Response(page("No runs yet", "traces", pages.empty_db(shown_path), None, None))
         store = StudioStore(db_path, readonly=True)
-        labels = {a["agent_key"]: a["name"] for a in store.list_agents(None)}
+        try:
+            labels = store.agent_labels()
+        except sqlite3.DatabaseError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                raise
+            if "no such table" in str(exc) and db_path.stat().st_size == 0:
+                return _Response(page("No runs yet", "traces", pages.empty_db(shown_path, exists=True), None, None))
+            return _Response(page("Can't read the file", "traces", pages.bad_db(shown_path, str(exc)), None, None),
+                             status=500)
 
         if path_info == "/traces":
-            return _Response(page("Traces", "traces", _traces(store, query, arg, project, labels), project, store))
+            body, live = _traces(store, query, arg, project, labels)
+            return _Response(page("Traces", "traces", body, project, store, live=live))
+        if path_info == "/compare":
+            return compare_runs(store, arg("a"), arg("b"), project, labels)
+        if path_info.startswith("/threads/"):
+            return thread(store, path_info[len("/threads/"):] or arg("id") or "", arg, project, labels)
         if path_info.startswith("/traces/"):
             trace_id = path_info[len("/traces/"):]
             as_json = trace_id.endswith(".json")
-            trace = store.get_trace(trace_id.removesuffix(".json"))
+            whole = arg("view") == "all"
+            trace = store.get_trace(trace_id.removesuffix(".json"), contents=as_json)
             if trace is None:
                 return _Response(page("Not found", "traces", pages.not_found("Trace"), project, store), status=404)
             if as_json:
-                return _Response(json.dumps(trace, indent=2, default=str), content_type="application/json")
+                return _Response(dumps_strict(trace), content_type="application/json")
             structure = None
             if trace.get("agent_key") and trace.get("agent_version"):
                 definition = store.version_definition(trace["project"], trace["agent_key"], trace["agent_version"])
@@ -222,22 +241,32 @@ def create_app(
             notice = None
             if arg("saved") == "score":
                 notice = "Score saved."
+            elif arg("saved") == "previous":
+                notice = "Score saved. This is the next run."
             elif arg("added"):
                 added = store.get_dataset(arg("added") or "")
                 if added is not None:
                     notice = pages.added_notice(added, updated=arg("updated") == "1")
+            steps = ([s["span_id"] for s in trace["spans"]] if whole
+                     else pages.steps_to_read(trace, pages.chosen_step(trace, arg("span"))))
             body = pages.trace_page(
-                trace, selected=arg("span"), agent_labels=labels, structure=structure, token=form_token,
+                trace, selected=arg("span"), contents=store.span_contents(trace["trace_id"], steps),
+                agent_labels=labels, structure=structure, token=form_token,
                 notice=notice, score_keys=store.score_keys(trace["project"]),
                 datasets=[d["name"] for d in sorted(store.list_datasets(trace["project"]),
                                                     key=lambda d: d.get("updated_at") or 0, reverse=True)],
+                around=_around(store, trace["trace_id"], arg("list")), whole=whole,
+                keep={"list": arg("list"), "text": "plain" if arg("text") == "plain" else None,
+                      "then": "next" if arg("then") == "next" else None},
             )
             return _Response(page(pages.first_line(trace.get("input"), 60) or "Trace", "traces", body,
-                                  trace["project"], store))
+                                  trace["project"], store, live=_live(trace)))
         if path_info == "/agents" or path_info.startswith("/agents/"):
             agents = store.list_agents(project)
-            key = unquote(path_info[len("/agents/"):]) if path_info.startswith("/agents/") else None
-            selected = next((a for a in agents if a["agent_key"] == key), None) if key else (agents[0] if agents else None)
+            key = path_info[len("/agents/"):] or None if path_info.startswith("/agents/") else None
+            # The server decoded the path once; a client may have encoded it twice.
+            selected = next((a for k in (key, unquote(key)) for a in agents if a["agent_key"] == k), None) if key else (
+                agents[0] if agents else None)
             if key and selected is None:
                 return _Response(page("Not found", "agents", pages.not_found("Agent"), project, store), status=404)
             versions = store.agent_versions(selected["project"], selected["agent_key"]) if selected else []
@@ -463,6 +492,38 @@ def create_app(
             StudioStore.delete_dataset(conn, dataset["id"])
         return _redirect("/datasets?deleted=1")
 
+    def thread(
+        store: StudioStore, session: str, arg: Callable[[str], str | None], project: str | None, labels: dict[str, str]
+    ) -> _Response:
+        """One conversation. The same session id can exist in several
+        projects; without ``project`` the page asks which."""
+        found = store.thread_projects(session)
+        if project is not None:
+            found = [p for p in found if p["project"] == project]
+        if not found:
+            return _Response(page("Not found", "traces", pages.not_found("Conversation"), project, store), status=404)
+        if len(found) > 1:
+            return _Response(page("Conversation", "traces", pages.threads_choice_page(session, found), None, store))
+        data = store.get_thread(session, found[0]["project"], limit=50, offset=_page(arg("page")) * 50,
+                                around=arg("run") if not arg("page") else None)
+        keep = {"text": "plain" if arg("text") == "plain" else None}
+        body = pages.thread_page(data, agent_labels=labels, keep=keep, here=arg("run"))
+        live = min((n for n in map(_live, data["traces"]) if n), default=None)
+        return _Response(page(f"Conversation {session[:40]}", "traces", body, data["project"], store, live=live))
+
+    def compare_runs(
+        store: StudioStore, a: str | None, b: str | None, project: str | None, labels: dict[str, str]
+    ) -> _Response:
+        if not a or not b:
+            body = pages.compare_problem("Choose the two runs first.")
+            return _Response(page("Compare", "traces", body, project, store), status=400)
+        run_a, run_b = store.get_trace(a), store.get_trace(b)
+        if run_a is None or run_b is None:
+            body = pages.compare_problem("One of these runs isn't recorded (any more).")
+            return _Response(page("Not found", "traces", body, project, store), status=404)
+        return _Response(page("Compare", "traces", pages.compare_runs_page(run_a, run_b, agent_labels=labels),
+                              run_b["project"], store))
+
     def respond_post(path_info: str, form: dict[str, list[str]]) -> _Response:
         def field(name: str, limit: int) -> str:
             values = form.get(name)
@@ -470,7 +531,7 @@ def create_app(
 
         if not db_path.exists():
             return _form_error("There's no Studio file to save to yet.", "/traces", status=404)
-        if not hmac.compare_digest(field("token", 200), token):
+        if not hmac.compare_digest(field("token", 200).encode("utf-8", "replace"), token.encode("ascii")):
             return _form_error("This page is out of date (Studio restarted since it loaded). Reload it and try "
                                "again.", "/traces", status=403)
         reader = StudioStore(db_path, readonly=True)
@@ -478,7 +539,7 @@ def create_app(
             trace = reader.get_trace(match[1])
             if trace is None:
                 return _form_error("That run isn't recorded any more.", "/traces", status=404)
-            back = f"/traces/{quote(trace['trace_id'])}"
+            back = _run_url(trace["trace_id"], field)
             key = field("key", 64) or "review"
             verdict = field("verdict", 10)
             value: bool | float | str
@@ -492,17 +553,26 @@ def create_app(
                     value = float(raw)
                 except ValueError:
                     value = raw
+                else:
+                    if not math.isfinite(value):
+                        return _form_error(f"{raw} isn't a number a score can have. Enter an ordinary number, "
+                                           "such as 4 or 0.8, or a label.", back)
             from ._hooks import _score_row
 
+            went = field("then", 10) == "next"
+            around = _around(reader, trace["trace_id"], field("list", 4000)) if went else None
             row = _score_row(trace.get("run_id"), key, value, field("comment", 2000) or None, "ui")
             with StudioStore(db_path).write() as conn:
+                replace_page_score(conn, trace["trace_id"], key)
                 StudioStore.add_score(conn, {**row, "trace_id": trace["trace_id"]})
-            return _redirect(back + "?saved=score")
+            if around and around["next"]:
+                return _redirect(_run_url(around["next"], field, span=None, then="next", saved="previous"))
+            return _redirect(_run_url(trace["trace_id"], field, saved="score"))
         if match := re.fullmatch(rf"/traces/({_ID})/datasets", path_info):
             trace = reader.get_trace(match[1])
             if trace is None:
                 return _form_error("That run isn't recorded any more.", "/traces", status=404)
-            back = f"/traces/{quote(trace['trace_id'])}"
+            back = _run_url(trace["trace_id"], field)
             name, case_input = field("dataset", 100), field("input", 100_000)
             if not name or not case_input:
                 return _form_error("A case needs a dataset name and an input.", back)
@@ -516,12 +586,12 @@ def create_app(
                     conn, project=trace["project"], dataset=name, input=case_input,
                     expected=field("expected", 100_000) or None, trace_id=trace["trace_id"],
                 )
-            return _redirect(f"{back}?added={quote(dataset_id)}{'&updated=1' if known else ''}")
+            return _redirect(_run_url(trace["trace_id"], field, added=dataset_id, updated="1" if known else None))
         if match := re.fullmatch(r"/scores/(\d{1,18})/delete", path_info):
             trace_id = reader.score_trace(int(match[1]))
             with StudioStore(db_path).write() as conn:
                 StudioStore.delete_score(conn, int(match[1]))
-            return _redirect(f"/traces/{quote(trace_id)}" if trace_id else "/traces")
+            return _redirect(_run_url(trace_id, field) if trace_id else "/traces")
         if path_info == "/evals":
             return start_eval(form, field, reader)
         if match := re.fullmatch(rf"/experiments/({_ID})/cancel", path_info):
@@ -762,10 +832,83 @@ def _host_name(host: str) -> str:
 
 
 def _int(value: str | None) -> int | None:
+    """``value`` as an integer SQLite can hold; a larger one is the
+    largest, which matches nothing."""
     try:
-        return int(value) if value else None
+        return min(max(int(value), -(2**63)), 2**63 - 1) if value else None
     except ValueError:
         return None
+
+
+def _page(value: str | None) -> int:
+    return min(max(_int(value) or 0, 0), 10_000_000)
+
+
+def _live(trace: Mapping[str, Any]) -> int | None:
+    """How often a run's page looks for news, in seconds: a long one is
+    more work to build. One that stopped reporting might come back."""
+    if trace.get("status") != "running":
+        return None
+    if trace.get("stopped"):
+        return 30
+    return 2 if len(trace.get("spans") or ()) < 500 else 5
+
+
+def _run_url(trace_id: str, field: Callable[[str, int], str], **changes: str | None) -> str:
+    """A run's address after a form on its page: on the same step, and
+    still in the list it was opened from."""
+    kept: dict[str, str | None] = {"span": field("span", 80), "list": field("list", 4000), "text": field("text", 10),
+                                   **changes}
+    clean = {k: v for k, v in kept.items() if v}
+    return f"/traces/{quote(trace_id)}" + (f"?{urlencode(clean)}" if clean else "")
+
+
+def _filters(arg: Callable[[str], str | None]) -> dict[str, Any]:
+    """The runs list's parameters, as its links write them back: the
+    unknown ones dropped, the defaults left out."""
+    start, end = _trends.parse_time(arg("from")), _trends.parse_time(arg("to"))
+    given = {
+        "q": arg("q"), "agent": arg("agent"), "user": arg("user"), "model": arg("model"),
+        "status": arg("status"), "problems": "1" if arg("problems") == "1" else None,
+        "unscored": "1" if arg("unscored") == "1" else None,
+        "session": arg("session"), "version": _int(arg("version")),
+        "range": arg("range") if arg("range") in pages.RANGES and arg("range") != "all" else None,
+        "from": arg("from") if start is not None else None, "to": arg("to") if end is not None else None,
+        "sort": arg("sort") if arg("sort") in SORTS and arg("sort") != "newest" else None,
+        "compare": arg("compare"),
+    }
+    return {k: v for k, v in given.items() if v not in (None, "")}
+
+
+def _matching(filters: Mapping[str, Any], project: str | None, win: _trends.Window) -> dict[str, Any]:
+    """:func:`_filters` as the store's queries take them."""
+    return {
+        "project": project, "search": filters.get("q"), "agent": filters.get("agent"), "user": filters.get("user"),
+        "model": filters.get("model"), "session": filters.get("session"), "status": filters.get("status"),
+        "version": filters.get("version"), "problems": bool(filters.get("problems")),
+        "unscored": bool(filters.get("unscored")), "since": win.since, "until": win.until,
+    }
+
+
+def _window(filters: Mapping[str, Any], now: float) -> _trends.Window:
+    return _trends.window(filters.get("range") or "all", _trends.parse_time(filters.get("from")),
+                          _trends.parse_time(filters.get("to")), now)
+
+
+def _around(store: StudioStore, trace_id: str, came_from: str | None) -> dict[str, Any] | None:
+    """The run's place in the list it was opened from (``came_from``:
+    that list's query string)."""
+    if not came_from:
+        return None
+    query = parse_qs(came_from)
+
+    def arg(name: str) -> str | None:
+        values = query.get(name)
+        return values[0].strip() or None if values else None
+
+    filters = _filters(arg)
+    return store.neighbours(trace_id, sort=filters.get("sort", "newest"),
+                            **_matching(filters, arg("project"), _window(filters, time.time())))
 
 
 def _traces(
@@ -774,46 +917,27 @@ def _traces(
     arg: Callable[[str], str | None],
     project: str | None,
     labels: dict[str, str],
-) -> str:
-    try:
-        page_no = max(int(arg("page") or 0), 0)
-    except ValueError:
-        page_no = 0
-    try:
-        version = int(arg("version") or "") if arg("version") else None
-    except ValueError:
-        version = None
-    rng = arg("range") if arg("range") in pages.RANGES else "all"
-    seconds = pages.RANGES[rng or "all"][1]
-    filters: dict[str, Any] = {
-        "q": arg("q"), "agent": arg("agent"), "user": arg("user"), "model": arg("model"),
-        "status": arg("status"), "problems": "1" if arg("problems") == "1" else None,
-        "unscored": "1" if arg("unscored") == "1" else None,
-        "session": arg("session"), "version": version, "range": rng if rng != "all" else None,
-    }
+) -> tuple[str, int | None]:
+    """The runs list, and how often it looks for news."""
+    now = time.time()
+    filters = _filters(arg)
+    win = _window(filters, now)
     data = store.list_traces(
-        project=project,
-        search=filters["q"],
-        agent=filters["agent"],
-        user=filters["user"],
-        model=filters["model"],
-        session=filters["session"],
-        status=filters["status"],
-        version=version,
-        since=time.time() - seconds if seconds else None,
-        problems=bool(filters["problems"]),
-        unscored=bool(filters["unscored"]),
-        limit=PAGE_SIZE,
-        offset=page_no * PAGE_SIZE,
+        sort=filters.get("sort", "newest"), limit=PAGE_SIZE, offset=_page(arg("page")) * PAGE_SIZE,
+        edges=_trends.cutter(win, now), previous=win.previous, **_matching(filters, project, win),
     )
-    if not data["total"] and not any(v for k, v in filters.items() if k != "range") and not store.projects():
-        return pages.empty_db(str(store.path))
-    return pages.traces_page(
-        data,
-        filters={k: v for k, v in filters.items() if v not in (None, "")},
-        options=store.filter_options(project),
-        project=project,
-        page=page_no,
-        page_size=PAGE_SIZE,
-        agent_labels=labels,
+    if not data["total"] and not filters and not store.projects():
+        return pages.empty_db(str(store.path.absolute()), exists=True), None
+    picking = None
+    if filters.get("compare") not in (None, "pick"):
+        first = store.get_trace(filters["compare"], contents=False)
+        if first is not None:
+            picking = {"trace": first, "same": store.same_input(first)}
+        else:
+            filters["compare"] = "pick"
+    body = pages.traces_page(
+        data, filters=filters, options=store.filter_options(project), project=project, page_size=PAGE_SIZE,
+        agent_labels=labels, window=win, picking=picking,
     )
+    running = any(t["status"] == "running" and not t["stopped"] for t in data["traces"])
+    return body, 5 if running and not data["offset"] else None
