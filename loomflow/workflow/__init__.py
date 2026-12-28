@@ -378,6 +378,7 @@ async def _run_branches(
                 session_id=ctx.session_id,
                 pattern="workflow",
             ):
+                _studio.step_input(values[i])
                 try:
                     results[i] = await fns[i](values[i])
                 except BaseException as exc:
@@ -385,7 +386,9 @@ async def _run_branches(
                     if signal is None:
                         raise
                     pauses[i] = signal
+                    _studio.step_paused(signal)
                     return
+                _studio.step_output(results[i])
             if isinstance(results[i], _Interrupted):
                 # An interrupted Agent / Workflow branch stops the
                 # run, as an interrupted node does: nothing downstream
@@ -834,6 +837,11 @@ def step(
                 else contextlib.nullcontext()
             )
             async with trace:
+                if traced:
+                    _studio.step_input(
+                        args[0] if len(args) == 1 and not kwargs
+                        else {"args": args, **kwargs} if args else kwargs
+                    )
                 await _audit("step_started")
                 try:
                     out = await f(*args, **kwargs)
@@ -841,6 +849,8 @@ def step(
                     await _audit("step_failed", error=str(exc))
                     raise
                 await _audit("step_completed")
+                if traced:
+                    _studio.step_output(out)
                 return out
 
         # Preserve the original name for introspection helpers.
@@ -2333,6 +2343,7 @@ class Workflow:
                             session_id=sid,
                             pattern="workflow",
                         ):
+                            _studio.step_input(val)
                             await self._audit(
                                 ctx, "step_started", {"node": node}
                             )
@@ -2352,6 +2363,7 @@ class Workflow:
                             except BaseException as exc:
                                 signal = _as_pause(exc)
                                 if signal is not None:
+                                    _studio.step_paused(signal)
                                     await self._audit(ctx, "step_paused", {"node": node})
                                     await send.send(("paused", node, wave, signal))
                                     return
@@ -2362,6 +2374,7 @@ class Workflow:
                                         {"node": node, "error": str(exc)},
                                     )
                                 raise
+                            _studio.step_output(out)
                             await self._audit(
                                 ctx, "step_completed", {"node": node}
                             )

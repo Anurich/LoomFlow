@@ -777,7 +777,9 @@ def test_keep_days_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert _state.settings_from_env().keep_days == 14.0  # type: ignore[union-attr]
     monkeypatch.setenv(studio.KEEP_DAYS_ENV_VAR, "soon")
     with pytest.raises(ValueError, match=studio.KEEP_DAYS_ENV_VAR):
-        _state.settings_from_env()
+        studio.enable(tmp_path / "s.db")
+    # A run reads the variables too, and mustn't fail over a bad one.
+    assert _state.settings_from_env().keep_days is None  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------------------
@@ -1068,7 +1070,8 @@ async def test_an_unfinished_experiment_page_refreshes_until_the_file_says_it_en
     assert 'content="5"' in (await _get(other, f"/experiments/{exp_id}"))[2]
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE experiments SET started_at = ? WHERE id = ?", (exp["started_at"] - 7200, exp_id))
-        conn.execute("UPDATE traces SET started_at = started_at - 7200, ended_at = ended_at - 7200")
+        conn.execute("UPDATE traces SET started_at = started_at - 7200, ended_at = ended_at - 7200,"
+                     " heartbeat_at = heartbeat_at - 7200")
     _, _, body = await _get(other, f"/experiments/{exp_id}")
     assert 'http-equiv="refresh"' not in body and "Stopped: The process running it ended" in body
 

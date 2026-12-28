@@ -1,7 +1,7 @@
 """Studio's storage: one SQLite file.
 
 The recording process writes it from a single background thread
-(:class:`~loomflow.studio._recorder.Recorder`); the ``loom studio``
+(:class:`~loomflow.studio._writer.Writer`); the ``loom studio``
 web app reads it, and writes only what people add from its pages
 (scores, dataset cases). WAL mode lets them run at once, in one
 process or several.
@@ -18,9 +18,11 @@ compact ``json.dumps`` text.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -29,6 +31,8 @@ from typing import Any
 
 from ._queries import StudioQueries
 from ._sql import _dumps, _has_column, _has_table, _loads, _meta, _set_meta
+
+_LOG = logging.getLogger("loomflow.studio")
 
 SCHEMA_VERSION = 3
 
@@ -200,9 +204,26 @@ _SEARCH_DOCS = "CREATE TABLE IF NOT EXISTS search_docs (trace_id TEXT PRIMARY KE
 _SEARCH_MAX = 100_000
 
 
+# Held to open or close a connection: SQLite 3.51.0 and 3.51.1 can
+# deadlock when one thread opens a file as another closes it.
+opening = threading.Lock()
+
+
 class _Connection(sqlite3.Connection):
     # Whether this (writer) connection keeps the search index up to date.
     search_ready = False
+
+    def close(self) -> None:
+        with opening:
+            super().close()
+
+
+def _open(target: str | Path, *, timeout: float = 10.0, uri: bool = False) -> _Connection:
+    with opening:
+        conn: _Connection = sqlite3.connect(
+            target, timeout=timeout, uri=uri, check_same_thread=False, factory=_Connection
+        )
+    return conn
 
 
 def _use_wal(conn: sqlite3.Connection) -> None:
@@ -316,13 +337,23 @@ def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
     for key in ("model", "architecture", "classifier"):
         if old.get(key) != new.get(key) and (old.get(key) or new.get(key)):
             parts.append(f"{key.capitalize()} {old.get(key) or 'none'} to {new.get(key) or 'none'}.")
-    old_tools = {t["name"] for t in old.get("tools") or []}
-    new_tools = {t["name"] for t in new.get("tools") or []}
-    if added := sorted(new_tools - old_tools):
+    old_tools = {t["name"]: t for t in old.get("tools") or []}
+    new_tools = {t["name"]: t for t in new.get("tools") or []}
+    if added := sorted(new_tools.keys() - old_tools.keys()):
         parts.append(f"Tool{'s' if len(added) > 1 else ''} added: {', '.join(added)}.")
-    if removed := sorted(old_tools - new_tools):
+    if removed := sorted(old_tools.keys() - new_tools.keys()):
         parts.append(f"Tool{'s' if len(removed) > 1 else ''} removed: {', '.join(removed)}.")
-    if old.get("instructions") != new.get("instructions"):
+    # Versions from before a tool's description was kept don't have it.
+    if edited := sorted(
+        name for name in old_tools.keys() & new_tools.keys()
+        if any(
+            field in old_tools[name] and field in new_tools[name]
+            and old_tools[name][field] != new_tools[name][field]
+            for field in ("destructive", "description", "parameters", "digest")
+        )
+    ):
+        parts.append(f"Tool{'s' if len(edited) > 1 else ''} changed: {', '.join(edited)}.")
+    if any(old.get(key) != new.get(key) for key in ("instructions", "instructions_digest")):
         parts.append("Instructions edited.")
     if old.get("nodes") != new.get("nodes") or old.get("edges") != new.get("edges"):
         parts.append("Graph changed.")
@@ -330,11 +361,41 @@ def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
         parts.append("Team or routing changed.")
     elif old.get("structure") != new.get("structure") and not (added or removed):
         parts.append("A team member's tools changed.")
-    shown = {"model", "architecture", "classifier", "tools", "instructions", "nodes", "edges", "structure"}
+    shown = {
+        "model", "architecture", "classifier", "tools", "instructions", "instructions_digest", "nodes",
+        "edges", "structure",
+    }
     others = sorted(k for k in set(old) | set(new) if k not in shown and old.get(k) != new.get(k))
     if others:
         parts.append(f"Changed: {', '.join(others)}.")
     return " ".join(parts) or "No visible change."
+
+
+def newer_schema(path: Path, version: int) -> str:
+    return (
+        f"{path} was written by a newer loomflow (Studio schema {version}, this one knows {SCHEMA_VERSION})."
+        " Upgrade loomflow here; until then parts of it may be missing or fail to show."
+    )
+
+
+def check_file(path: Path) -> None:
+    """Raise if runs can't be recorded to ``path``: a folder that can't
+    be made or written, a file that isn't a Studio database. A new file
+    gets its schema. Anything slow (a lock another process holds, an
+    upgrade of a large older file) is left to the writer thread."""
+    if not path.exists() or path.stat().st_size == 0:
+        StudioStore(path)
+        return
+    conn = _open(path, timeout=0.2)
+    try:
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+    finally:
+        conn.close()
 
 
 class StudioStore(StudioQueries):
@@ -350,6 +411,8 @@ class StudioStore(StudioQueries):
     def __init__(self, path: str | Path, *, readonly: bool = False) -> None:
         self.path = Path(path)
         self.readonly = readonly
+        if readonly:
+            self._warn_if_newer()
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # A new file holds prompts and replies: for its owner only.
@@ -357,17 +420,36 @@ class StudioStore(StudioQueries):
             # -shm files the same one.)
             with suppress(FileExistsError):
                 os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            with self._connect() as conn:
-                _add_columns(conn)
-                conn.executescript(_SCHEMA)
-                conn.execute(
-                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-                conn.execute(
-                    "UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
-                    (str(SCHEMA_VERSION), SCHEMA_VERSION),
-                )
+            conn = self._connect()
+            try:
+                self._upgrade(conn)
+            finally:
+                conn.close()
+
+    def _warn_if_newer(self) -> None:
+        with suppress(sqlite3.Error, ValueError), self._read() as conn:
+            found = int(_meta(conn, "schema_version") or 0)
+            if found > SCHEMA_VERSION:
+                _LOG.warning(newer_schema(self.path, found))
+
+    def _upgrade(self, conn: _Connection) -> None:
+        """Create what the file lacks of this version's schema."""
+        found = _meta(conn, "schema_version") if _has_table(conn, "meta") else None
+        _add_columns(conn)
+        conn.executescript(_SCHEMA)
+        if found is not None and int(found) >= SCHEMA_VERSION:
+            if int(found) > SCHEMA_VERSION:
+                _LOG.warning(newer_schema(self.path, int(found)))
+            return
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
+                (str(SCHEMA_VERSION), SCHEMA_VERSION),
+            )
 
     # ---- connections ---------------------------------------------------
 
@@ -375,14 +457,11 @@ class StudioStore(StudioQueries):
         # ``timeout`` waits out another process's lock (several
         # processes may record to one file), including while the
         # first of them switches the file to WAL.
-        conn: _Connection
         if self.readonly:
-            conn = sqlite3.connect(
-                f"file:{self.path}?mode=ro", uri=True, timeout=10.0, check_same_thread=False,
-                factory=_Connection,
-            )
+            # As a URI, with ``%``, ``#`` and ``?`` in the path escaped.
+            conn = _open(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
         else:
-            conn = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False, factory=_Connection)
+            conn = _open(self.path)
             if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
                 # A new file: let pruning hand space back. SQLite takes
                 # this only before the first table and the switch to WAL.
@@ -502,7 +581,10 @@ class StudioStore(StudioQueries):
         """Record ``agent`` (``key``, ``name``, ``kind``, ``fingerprint``,
         ``definition``) in the catalog; return its version number. A
         fingerprint not seen before for this agent becomes the next
-        version, with a note on what changed since the previous one."""
+        version, with a note on what changed since the previous one. A
+        version from before tools' descriptions were kept (no second
+        part in its fingerprint) that is the same in all else is this
+        one, and gets them now."""
         key, fingerprint = agent["key"], agent["fingerprint"]
         conn.execute(
             "INSERT INTO agents (project, agent_key, name, kind, first_seen, last_seen)"
@@ -518,6 +600,15 @@ class StudioStore(StudioQueries):
         ).fetchone()
         if row is not None:
             return int(row["version"])
+        older, _, tools = fingerprint.partition(".")
+        if tools:
+            adopted = conn.execute(
+                "UPDATE agent_versions SET fingerprint = ?, definition = ?"
+                " WHERE project = ? AND agent_key = ? AND fingerprint = ? RETURNING version",
+                (fingerprint, _dumps(agent["definition"]), project, key, older),
+            ).fetchone()
+            if adopted is not None:
+                return int(adopted["version"])
         prev = conn.execute(
             "SELECT version, definition FROM agent_versions WHERE project = ? AND agent_key = ?"
             " ORDER BY version DESC LIMIT 1",
@@ -543,9 +634,12 @@ class StudioStore(StudioQueries):
         trace: Mapping[str, Any],
         spans: Sequence[Mapping[str, Any]],
         agents: Sequence[Mapping[str, Any]],
+        *,
+        search: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         """Insert or replace a trace with its spans, cataloguing every
-        agent / workflow that ran in it."""
+        agent / workflow that ran in it. When ``spans`` are only those
+        that changed since the last call, ``search`` is all of them."""
         project = trace["project"]
         versions: dict[str, int] = {}
         for agent in agents:
@@ -576,7 +670,28 @@ class StudioStore(StudioQueries):
         )
         # A finished trace is indexed; its ``running`` row isn't.
         if getattr(conn, "search_ready", False) and row["status"] != "running":
-            _index(conn, trace["trace_id"], search_body(trace, spans))
+            _index(conn, trace["trace_id"], search_body(trace, spans if search is None else search))
+
+    @staticmethod
+    def add_late_step(conn: sqlite3.Connection, run_id: str, span: Mapping[str, Any]) -> None:
+        """Add a step to a run that is already stored (what a judge
+        said about it), under the run's own step."""
+        found = conn.execute(
+            "SELECT trace_id, span_id FROM spans WHERE run_id = ? LIMIT 1", (run_id,)
+        ).fetchone()
+        if found is None:
+            return  # the run wasn't recorded
+        conn.execute(
+            "INSERT OR REPLACE INTO spans (span_id, trace_id, parent_id, name, kind, run_id,"
+            " started_at, ended_at, duration_ms, status, error, attributes, content)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                span["span_id"], found["trace_id"], found["span_id"], span["name"], span["kind"], None,
+                span["started_at"], span["ended_at"], span["duration_ms"], span["status"], span["error"],
+                _dumps(span["attributes"]), _dumps(span["content"]),
+            ),
+        )
+        conn.execute("UPDATE traces SET steps = steps + 1 WHERE trace_id = ?", (found["trace_id"],))
 
     @staticmethod
     def add_score(conn: sqlite3.Connection, score: Mapping[str, Any]) -> None:

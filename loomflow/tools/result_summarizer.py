@@ -147,6 +147,7 @@ async def summarize_tool_result(
         return content
 
     from ..core.types import Message, Role
+    from ..studio import _hooks as _studio
 
     prompt = _SUMMARY_TEMPLATE.format(
         tool_name=tool_name,
@@ -165,14 +166,19 @@ async def summarize_tool_result(
     # under the threshold to be re-summarisation-eligible itself.
     parts: list[str] = []
     try:
-        async for chunk in summarizer.stream(
-            messages,
-            tools=None,
-            max_tokens=512,
-        ):
-            text = getattr(chunk, "text", None)
-            if text:
-                parts.append(text)
+        with _studio.model_step(
+            "tool result summary", summarizer, messages, max_tokens=512
+        ) as recorded:
+            async for chunk in summarizer.stream(
+                messages,
+                tools=None,
+                max_tokens=512,
+            ):
+                recorded.chunk(chunk)
+                text = getattr(chunk, "text", None)
+                if text:
+                    parts.append(text)
+            recorded.done()
     except Exception:  # noqa: BLE001 — fall back to original
         return content
 

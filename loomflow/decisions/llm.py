@@ -30,6 +30,7 @@ from typing import Any
 
 from ..core.protocols import Model
 from ..core.types import Image, Message, Role, Usage
+from ..studio import _hooks as _studio
 from .base import DecisionError, DecisionState
 from .types import (
     Box,
@@ -147,21 +148,25 @@ class LLMDecisionModel:
         ``text_only_model_call``) — use it when present, else drain
         the stream.
         """
-        if hasattr(self._model, "complete"):
-            text, _calls, usage, _finish = await self._model.complete(
-                messages
-            )
-            return text, usage
-        parts: list[str] = []
-        usage = Usage()
-        async for chunk in self._model.stream(messages):
-            if chunk.kind == "text" and chunk.text:
-                parts.append(chunk.text)
-            # Usage rides the "finish" chunk (ModelChunk is
-            # kind-discriminated; there is no separate usage kind).
-            if chunk.usage is not None:
-                usage = chunk.usage
-        return "".join(parts), usage
+        with _studio.model_step("decision", self._model, messages) as recorded:
+            if hasattr(self._model, "complete"):
+                text, _calls, usage, _finish = await self._model.complete(
+                    messages
+                )
+                recorded.done(text=text, usage=usage)
+                return text, usage
+            parts: list[str] = []
+            usage = Usage()
+            async for chunk in self._model.stream(messages):
+                recorded.chunk(chunk)
+                if chunk.kind == "text" and chunk.text:
+                    parts.append(chunk.text)
+                # Usage rides the "finish" chunk (ModelChunk is
+                # kind-discriminated; there is no separate usage kind).
+                if chunk.usage is not None:
+                    usage = chunk.usage
+            recorded.done()
+            return "".join(parts), usage
 
 
 class _Renderer:
