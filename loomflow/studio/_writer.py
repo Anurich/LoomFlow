@@ -105,6 +105,8 @@ class Writer:
         self._io = threading.Lock()
         self._items: deque[tuple[Any, ...]] = deque()
         self._live: dict[str, TraceState] = {}
+        # Traces that ended with steps still going in the background.
+        self._late: dict[str, TraceState] = {}
         self._unfinished = 0
         self._idle = False
         self._tick_at = 0.0
@@ -169,6 +171,10 @@ class Writer:
     def finish(self, state: TraceState) -> None:
         """Write ``state`` for good (again, if a step ended late)."""
         self._live.pop(state.trace_id, None)
+        if state.open > 0:
+            self._late[state.trace_id] = state
+        else:
+            self._late.pop(state.trace_id, None)
         self.submit(("finish", state))
 
     def warn_once(self, key: str, message: str) -> None:
@@ -215,7 +221,7 @@ class Writer:
 
     def end_live(self) -> None:
         """The process is exiting: runs still going stop with it."""
-        for state in list(self._live.values()):
+        for state in [*self._live.values(), *self._late.values()]:
             state.stopped("process_exit", "the process ended before this step did")
             self.finish(state)
 

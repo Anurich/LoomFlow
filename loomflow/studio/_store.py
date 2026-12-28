@@ -375,6 +375,8 @@ class StudioStore(StudioQueries):
     def __init__(self, path: str | Path, *, readonly: bool = False) -> None:
         self.path = Path(path)
         self.readonly = readonly
+        if readonly:
+            self._warn_if_newer()
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # A new file holds prompts and replies: for its owner only.
@@ -387,6 +389,12 @@ class StudioStore(StudioQueries):
                 self._upgrade(conn)
             finally:
                 conn.close()
+
+    def _warn_if_newer(self) -> None:
+        with suppress(sqlite3.Error, ValueError), self._read() as conn:
+            found = int(_meta(conn, "schema_version") or 0)
+            if found > SCHEMA_VERSION:
+                _LOG.warning(newer_schema(self.path, found))
 
     def _upgrade(self, conn: _Connection) -> None:
         """Create what the file lacks of this version's schema."""

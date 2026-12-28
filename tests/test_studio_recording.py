@@ -480,6 +480,38 @@ async def test_an_agent_inside_a_plain_tool_counts(tmp_path: Path) -> None:
     assert _totals(trace) == (300, 30, 21, 0.003)
 
 
+async def test_a_run_that_outlives_its_trace_completes_it(tmp_path: Path) -> None:
+    import asyncio
+
+    db = tmp_path / "s.db"
+    studio.enable(db)
+    gate, tasks = anyio.Event(), []
+
+    async def later() -> None:
+        class Slow(ScriptedModel):
+            async def complete(self, messages: Any, **kwargs: Any) -> Any:
+                await gate.wait()
+                return await super().complete(messages, **kwargs)
+
+        await _agent([], model=Slow([_say("late")]), name="late").run("go")
+
+    @tool
+    async def start() -> str:
+        """Start."""
+        tasks.append(asyncio.create_task(later()))
+        await anyio.sleep(0.01)
+        return "started"
+
+    await _agent([_call("start"), _say("end")], tools=[start]).run("go")
+    [trace] = _traces(db)
+    assert trace["status"] == "ok" and trace["tokens_in"] == 200
+    assert {s["status"] for s in _spans(db) if s["name"] == "late"} == {"running"}
+    gate.set()
+    await tasks[0]
+    assert _totals(_traces(db)[0]) == (300, 30, 21, 0.003)
+    assert all(s["ended_at"] and s["status"] == "ok" for s in _spans(db))
+
+
 async def test_resume_counts_the_first_part_in_its_own_trace_only(tmp_path: Path) -> None:
     from loomflow import Tuning
     from loomflow.runtime import SqliteRuntime

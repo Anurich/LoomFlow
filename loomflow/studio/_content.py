@@ -37,7 +37,7 @@ _ERROR_TYPE = re.compile(r"[A-Za-z_][\w.]*")
 
 # Step attributes that hold names and settings, not text from a run.
 _PLAIN_ATTRIBUTES = frozenset({
-    "model", "tool", "step", "call_id", "architecture", "pattern", "workflow", "error.type",
+    "model", "tool", "step", "call_id", "architecture", "pattern", "workflow", "error.type", "purpose",
     "loom.permission", "loom.approval", "fingerprint", "agent_key", "run_id",
 })
 
