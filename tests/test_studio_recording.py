@@ -1119,3 +1119,17 @@ async def test_every_recorded_run_has_a_page_whose_steps_add_up(tmp_path: Path) 
     assert status == 200 and [t["trace_id"] in body for t in traces] == [
         t["status"] == "paused" for t in traces
     ]
+
+
+async def test_a_run_survives_a_recorder_that_cannot_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loomflow.studio._recorder import Recorder
+
+    def broken(self: Any, state: Any) -> None:
+        raise RuntimeError("broken on purpose")
+
+    studio.enable(tmp_path / "studio.db")
+    monkeypatch.setattr(Recorder, "finish", broken)
+    agent = Agent("Help.", name="a", model=ScriptedModel([ScriptedTurn(text="done")]))
+    assert (await agent.run("hi")).output == "done"

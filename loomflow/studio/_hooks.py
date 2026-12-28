@@ -80,7 +80,10 @@ async def _trace_root() -> AsyncIterator[Any]:
     finally:
         _state.reset(_state.parent_var, parent_token)
         _state.reset(_state.trace_var, trace_token)
-        state.recorder.finish(state)
+        try:
+            state.recorder.finish(state)
+        except Exception as problem:  # noqa: BLE001 — recording must never break a run
+            _skipped(state, "a finished run", problem)
 
 
 _NOTHING: contextlib.AbstractAsyncContextManager[Any] = contextlib.nullcontext()
