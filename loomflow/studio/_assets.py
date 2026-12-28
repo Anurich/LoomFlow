@@ -4,7 +4,7 @@ installed locally)."""
 
 from __future__ import annotations
 
-CSS = """
+_BASE = """
 :root {
   --bg: #fcfcfe; --surface: #f3f4f9; --raised: #ffffff; --hover: #f3f4f9; --selected: #eef0f7;
   --ink: #1b1d33; --body: #2a2d47; --soft: #464a66; --faint: #62668a;
@@ -205,3 +205,14 @@ svg.diagram { display: block; max-width: none; font-family: var(--sans); }
 .ver-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 720px) { main { padding: 20px 16px 40px; } .nav { max-width: none; } dl.grid { grid-template-columns: minmax(0, 1fr); } }
 """
+
+# The runs list, one run, conversations and comparing runs.
+_RUNS = ""
+
+# Experiments, datasets and evals.
+_EVALS = ""
+
+# Trying an agent from the page.
+_TRY = ""
+
+CSS = _BASE + _RUNS + _EVALS + _TRY

@@ -6,9 +6,9 @@ ASGI server. ``loom studio`` runs it with uvicorn on 127.0.0.1.
 
 The app reads recorded runs and changes only what people add on its
 pages: scores, and cases in datasets (``read_only=True`` turns that
-off). It serves no scripts; every recorded value is HTML-escaped and
-the pages carry a Content-Security-Policy that forbids scripts. It has
-no login: keep it on localhost, or behind your own authentication,
+off). Every recorded value is HTML-escaped, and the pages carry a
+Content-Security-Policy that runs only the app's own script file, never
+one inside a page, and lets no other site frame them. It has no login: keep it on localhost, or behind your own authentication,
 because traces hold prompts, replies and tool payloads.
 
 Forms post back with a token only this app's pages carry, and a
@@ -52,6 +52,7 @@ from ..serve.auth import route_path
 from . import _evals
 from . import _pages as pages
 from ._assets import CSS
+from ._script import JS
 from ._state import DEFAULT_PATH
 from ._store import StudioStore
 
@@ -72,7 +73,8 @@ LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _HTML = "text/html; charset=utf-8"
 _TEXT = "text/plain; charset=utf-8"
 _ID = r"[A-Za-z0-9_-]{1,80}"
-_CSP = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'"
+_CSP = ("default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; "
+        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 # A root-relative URL in a link, stylesheet, image or form attribute. Text
 # from runs never matches: pages escape it, so its quotes are ``&quot;``.
 _ROOT_RELATIVE = re.compile(rb'(\s(?:href|src|action)=")/(?!/)')
@@ -153,6 +155,9 @@ def create_app(
             return _Response(b"", status=302, headers=[(b"location", b"/traces")])
         if path_info == "/static/studio.css":
             return _Response(CSS, content_type="text/css; charset=utf-8",
+                             headers=[(b"cache-control", b"max-age=300")])
+        if path_info == "/static/studio.js":
+            return _Response(JS, content_type="text/javascript; charset=utf-8",
                              headers=[(b"cache-control", b"max-age=300")])
         if path_info == "/health":
             return _Response(json.dumps({"ok": True, "db": shown_path, "exists": db_path.exists()}),
@@ -439,6 +444,7 @@ def create_app(
             (b"content-length", str(len(response.body)).encode("latin-1")),
             (b"content-security-policy", _CSP.encode("latin-1")),
             (b"x-content-type-options", b"nosniff"),
+            (b"x-frame-options", b"DENY"),
             (b"referrer-policy", b"no-referrer"),
             *response.headers,
         ]

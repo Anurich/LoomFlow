@@ -585,7 +585,11 @@ async def test_the_web_app_pages(tmp_path: Path) -> None:
     app = create_app(db)
     status, headers, body = await _get(app, "/traces")
     assert status == 200 and "billing" in body and "resolved: yes" in body
-    assert "script-src" not in headers["content-security-policy"] and "default-src 'none'" in headers["content-security-policy"]
+    # Only the app's own script file runs, and no site can frame a page.
+    policy = headers["content-security-policy"].split("; ")
+    assert {"default-src 'none'", "script-src 'self'", "frame-ancestors 'none'"} <= set(policy)
+    assert headers["x-frame-options"] == "DENY"
+    assert body.count("<script") == 1 and '<script src="/static/studio.js" defer></script>' in body
     assert "<script>alert(1)</script>" not in body and "&lt;script&gt;" in body
     status, _, body = await _get(app, f"/traces/{trace_id}")
     assert status == 200 and "Timeline" in body and "lookup" in body and "&lt;script&gt;" in body
