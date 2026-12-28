@@ -115,6 +115,7 @@ dl.grid { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1
 .split > .wide { flex: 3 1 600px; min-width: 0; }
 .split > .side { flex: 2 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 20px; }
 .split > .list { flex: 1 1 250px; max-width: 340px; min-width: 0; }
+@media (max-width: 760px) { .split > .list { flex-basis: 100%; max-width: none; } }
 .panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--soft); }
@@ -228,7 +229,7 @@ _RUNS = """
 .ranges a:focus-visible { outline-offset: -3px; }
 .ranges a[aria-current="true"]:focus-visible { outline-color: var(--on-accent); }
 .pick { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; line-height: 1.6; }
-form.filters { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+form.run-filters { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
 .filter-search { display: flex; gap: 8px; }
 .filter-row { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
 .filters .filter-row select, .filters .filter-row input[type="text"] { min-height: 34px; padding: 0 8px; }
@@ -423,6 +424,7 @@ svg.bars { display: block; overflow: visible; margin-top: 4px; }
 .pair .text { max-height: 60vh; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .pair mark { background: var(--selected); color: var(--ink); box-shadow: inset 0 -2px 0 var(--indigo); border-radius: 2px; }
 .pair > div:first-child mark { box-shadow: inset 0 -2px 0 var(--madder); }
+.pair + .hint { margin-top: 8px; font-size: 13px; color: var(--soft); }
 .cmp-lead { margin-top: -8px; display: flex; flex-direction: column; gap: 6px; } .cmp-lead p { font-size: 15px; }
 
 /* ---- agents ---- */

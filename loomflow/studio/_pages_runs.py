@@ -72,7 +72,7 @@ def _filters_form(
     in_use = sum(1 for k in ("agent", "user", "model", "status", "problems", "unscored") if filters.get(k))
     agents = [(a, agent_labels.get(a, a)) for a in options.get("agents", [])]
     clear = href("/traces", project=project, compare=filters.get("compare"))
-    return f"""<form class="filters" method="get" action="/traces" role="search">
+    return f"""<form class="filters run-filters" method="get" action="/traces" role="search">
 {kept}
 <div class="filter-search"><label class="sr" for="f-q">Search runs</label>
 <input id="f-q" type="search" name="q" value="{e(filters.get("q"))}" placeholder="Search inputs, replies, tool calls">

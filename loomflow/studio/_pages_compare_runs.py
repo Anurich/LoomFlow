@@ -158,24 +158,28 @@ def _root(run: Run) -> Mapping[str, Any]:
     return (root.get("content") or {}) if root is not None else {}
 
 
-def _summary(a: Run, b: Run, replies: tuple[Any, Any], first: str | None) -> str:
-    """What changed from A to B, in a sentence or two. ``first`` is how
-    their first differing steps differ."""
+def _summary(
+    a: Run, b: Run, replies: tuple[Any, Any], first: tuple[Step | None, Step | None, str | None] | None
+) -> str:
+    """What changed from A to B, in a sentence or two. ``first`` is the
+    first row of steps that differs. Small changes of time and cost are
+    left to the table."""
     ended = {"ok": "ended ok", "error": "ended in an error", "interrupted": "was interrupted",
              "running": "is still running"}
     how_a, how_b = (ended.get(r.get("status") or "", "didn't finish") for r in (a, b))
     said = "" if how_a == how_b else f"A {how_a}, B {how_b}. "
     if replies[0] or replies[1]:
         said += "Both gave the same reply." if _same(*replies) else "Their replies differ."
-    changes = [f"{verb} {words}" for verb, words in (
-        ("took", _delta(a.get("duration_ms"), b.get("duration_ms"), fmt_ms)),
-        ("cost", _delta(a.get("cost_usd"), b.get("cost_usd"), fmt_cost)),
-    ) if words and words != "the same"]
+    changes = [f"{verb} {_delta(a.get(key), b.get(key), show)}" for verb, key, show in (
+        ("took", "duration_ms", fmt_ms), ("cost", "cost_usd", fmt_cost),
+    ) if a.get(key) and b.get(key) is not None and abs(b[key] - a[key]) >= 0.05 * a[key]]
     then = f"B {' and '.join(changes)}. " if changes else ""
-    then += (f'They <a href="#first-difference">first went different ways</a> in a step that is {e(first)}.'
-             if first and first.startswith("only") else
-             f'Their <a href="#first-difference">first difference</a>: {e(first)}.' if first else
-             "They took the same steps.")
+    if first is None:
+        then += "They took the same steps."
+    else:
+        step = first[0] or first[1] or {}
+        then += (f'The steps first differ at <a href="#first-difference"><span class="mono">{e(_step_name(step))}</span></a>: '
+                 f"{e(first[2])}.")
     return f'<div class="cmp-lead"><h2>{e(said.strip())}</h2><p>{then}</p></div>'
 
 
@@ -230,7 +234,7 @@ def compare_runs_page(a: Run, b: Run, *, agent_labels: Mapping[str, str]) -> str
 <div class="head"><h1>Two runs compared</h1><div class="row-gap">
 <a class="btn small" href="{href("/compare", a=b["trace_id"], b=a["trace_id"])}">Swap A and B</a>
 <a class="btn small" href="{href("/traces", project=a["project"], agent=a.get("agent_key"), compare=a["trace_id"])}">Pick another B</a></div></div>
-{_summary(a, b, (text(a, root_a, "output"), text(b, root_b, "output")), None if first is None else rows[first][2])}
+{_summary(a, b, (text(a, root_a, "output"), text(b, root_b, "output")), None if first is None else rows[first])}
 <div class="panel scroll"><table class="cmp-facts"><thead><tr><td></td>{head(a, "A")}{head(b, "B")}<th>B against A</th></tr></thead>
 <tbody>{fact_rows}</tbody></table></div>
 {_texts("Input", text(a, root_a, "input"), text(b, root_b, "input"))}
