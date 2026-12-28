@@ -59,6 +59,7 @@ import anyio
 from pydantic import BaseModel
 
 from ..core._deprecation import warn_legacy_protocol
+from ..core._guard import charge_guard, cleared, guard_status, run_guard_var, stops_while_asking
 from ..core.context import RunContext, _tool_gate_var, get_run_context
 from ..core.streaming import stream_from
 from ..core.types import (
@@ -94,7 +95,7 @@ if TYPE_CHECKING:
 # protocols (since Python 3.10), so we can reuse a single instance
 # everywhere a hot path wants to *maybe* enter a telemetry span via
 # ``async with (_NULL_CTX if fast else tel.trace(...)):``.
-_NULL_CTX: contextlib.AbstractAsyncContextManager[None] = contextlib.nullcontext()
+_NULL_CTX: contextlib.nullcontext[None] = contextlib.nullcontext()
 
 
 @functools.lru_cache(maxsize=1024)
@@ -450,6 +451,11 @@ async def budget_gate(
     :class:`~loomflow.core.errors.RateLimitExceeded` propagate to
     the caller.
     """
+    if (spent_out := guard_status()) is not None:
+        # The cap over the whole run, sub-agents included (core/_guard.py).
+        session.interrupted = True
+        session.interruption_reason = f"budget:{spent_out.reason}"
+        return True, [Event.budget_exceeded(session.id, spent_out)]
     if not deps.fast_rate_limit and deps.rate_limiter is not None:
         await deps.rate_limiter.acquire(user_id=deps.context.user_id)
     if deps.fast_budget:
@@ -491,6 +497,7 @@ async def consume_usage(
     the turn increment. ReAct increments its turn counter at the
     top of its loop, so it passes ``count_turn=False``.
     """
+    charge_guard(usage)
     if not deps.fast_budget:
         await charge_budget(deps.budget, usage, user_id=deps.context.user_id)
     session.cumulative_usage = add_usage(session.cumulative_usage, usage)
@@ -1037,6 +1044,8 @@ async def run_single_tool(
             # block below. ``execute_call`` stays True only when
             # every gate (deny / ask) approved.
             execute_call = True
+            guard = run_guard_var.get()
+            policy_asked = False  # a policy's "ask" the guard's person answers
             # An ``ask`` from permissions ALWAYS routes through the
             # approval handler. The hook layer cannot pre-approve it:
             # ``HookRegistry.pre_tool`` is "first deny wins, otherwise
@@ -1058,6 +1067,8 @@ async def run_single_tool(
                     call.id, perm.reason or "denied by policy"
                 )
                 execute_call = False
+            elif perm.ask and guard is not None and guard.answers_for(deps.approval_handler):
+                policy_asked = True
             elif perm.ask:
                 # Permissions returned ``ask`` — route the decision
                 # through the configured approval handler. When no
@@ -1067,12 +1078,13 @@ async def run_single_tool(
                 # (edit-args, remember-decision) and returns the
                 # possibly-edited call to execute.
                 original_call = call
-                approved, call, ask_reason = await _resolve_ask_decision(
-                    call,
-                    deps.approval_handler,
-                    run_user_id,
-                    approval_memory=deps.approval_memory,
-                )
+                with _studio.waiting(recorded):
+                    approved, call, ask_reason = await _resolve_ask_decision(
+                        call,
+                        deps.approval_handler,
+                        run_user_id,
+                        approval_memory=deps.approval_memory,
+                    )
                 set_span_attributes(tool_span, {
                     "loom.approval": "approved" if approved else "declined",
                     "loom.approval.edited": call is not original_call or None,
@@ -1110,6 +1122,20 @@ async def run_single_tool(
                         },
                         user_id=run_user_id,
                     )
+            if execute_call and guard is not None:
+                # Last, on the arguments that would run: it can only refuse.
+                waits = guard.asks_about(call, policy_asked=policy_asked) is not None
+                with _studio.waiting(recorded if waits else None):
+                    asked, refusal = await guard.review(
+                        call, policy_asked=policy_asked, policy_reason=perm.reason
+                    )
+                if asked:
+                    set_span_attributes(tool_span, {
+                        "loom.approval": "approved" if refusal is None else "declined",
+                    })
+                if refusal is not None:
+                    result = ToolResult.denied_(call.id, refusal)
+                    execute_call = False
             if execute_call:
                 resolved_step = (
                     step_name
@@ -1168,14 +1194,19 @@ async def run_single_tool(
                 exec_began = anyio.current_time()
                 try:
                     if timeout_s is None:
-                        result = await _call_host()
+                        with _NULL_CTX if guard is None else cleared(call):
+                            result = await _call_host()
                     else:
                         # ``move_on_after`` + ``cancelled_caught``, not
                         # ``fail_after``: only OUR deadline counts as
                         # the tool timing out. A ``TimeoutError`` the
                         # tool (or its host) raised itself is an
                         # ordinary tool failure, reported as such.
-                        with anyio.move_on_after(timeout_s) as timeout_scope:
+                        with (
+                            anyio.move_on_after(timeout_s) as timeout_scope,
+                            stops_while_asking(timeout_scope),
+                            _NULL_CTX if guard is None else cleared(call),
+                        ):
                             result = await _call_host()
                         if timeout_scope.cancelled_caught:
                             result = ToolResult.error_(

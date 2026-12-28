@@ -122,9 +122,12 @@ def agents_page(
     if selected is None or not versions:
         return intro + f'<div class="split"><section class="panel list" aria-label="Agent list">{picks}</section></div>'
     base = "/agents/" + quote(selected["agent_key"], safe="")
+    # A version from "Change and run again" is in nobody's code.
+    now = next((v for v in versions if not v.get("tried")), versions[0])
     row_parts: list[str] = []
-    for i, v in enumerate(versions):
-        badge = ' <span class="status interrupted">current</span>' if i == 0 else ""
+    for v in versions:
+        badge = (' <span class="status interrupted">current</span>' if v is now else
+                 ' <span class="soft try-small">only tried in Studio</span>' if v.get("tried") else "")
         runs_link = href("/traces", project=selected["project"], agent=selected["agent_key"], version=v["version"])
         error_rate = f"{100 * v['errors'] / v['runs']:.1f}%" if v["runs"] else ""
         row_parts.append(
@@ -136,7 +139,7 @@ def agents_page(
             f"<td>{e(v['changes'])}</td></tr>"
         )
     rows = "".join(row_parts)
-    latest = next((v for v in versions if v["version"] == shown_version), versions[0])
+    latest = next((v for v in versions if v["version"] == shown_version), now)
     definition = latest["definition"] or {}
     if definition.get("kind") == "workflow":
         pairs = [("Nodes", ", ".join(definition.get("nodes") or [])), ("Max steps", definition.get("max_steps"))]
@@ -168,7 +171,8 @@ def agents_page(
         definition.get("structure"), uid=f"a{latest['version']}", title=f"{selected['name']} v{latest['version']}"
     )
     evaluate = (
-        f'<a class="btn small" href="{href("/evals/new", agent=selected["agent_key"])}">Evaluate on a dataset</a>'
+        f'<div class="row-gap"><a class="btn small" href="{href("/try", agent=selected["agent_key"])}">Try it</a>'
+        f'<a class="btn small" href="{href("/evals/new", agent=selected["agent_key"])}">Evaluate on a dataset</a></div>'
         if evaluable
         else ""
     )

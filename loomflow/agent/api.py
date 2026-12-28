@@ -58,6 +58,13 @@ from ..architecture.helpers import (
 )
 from ..architecture.helpers import audit as _append_audit
 from ..architecture.tool_host_wrappers import ExtendedToolHost
+from ..core._guard import (
+    GuardedToolHost,
+    charge_guard,
+    guard_status,
+    run_guard_var,
+    stops_while_asking,
+)
 from ..core.context import RunContext, get_run_context, set_run_context
 from ..core.errors import AgentPauseError, OutputValidationError, RunTimeout
 from ..core.ids import new_id
@@ -529,6 +536,9 @@ class Agent:
         # Workflow node's name, and Studio's key for grouping this
         # agent's runs and versions.
         self._name: str | None = name
+        # What was passed in, apart from the sections added below: the
+        # part :meth:`variant` replaces.
+        self._own_instructions = instructions
         self._instructions = instructions
         if has_skills:
             # Append the skill catalog to the system prompt — the
@@ -567,18 +577,10 @@ class Agent:
             model, effort=effort, strict_effort=strict_effort,
         )
         self._model: Model = _resolve_model(model, secrets=self._secrets)
-        self._retry_policy: RetryPolicy = (
-            retry_policy
-            if retry_policy is not None
-            else _default_retry_policy_for(self._model)
-        )
-        if self._retry_policy.is_enabled():
-            from ..model.retrying import RetryingModel
-            self._wrapped_model: Model = RetryingModel(
-                self._model, self._retry_policy
-            )
-        else:
-            self._wrapped_model = self._model
+        self._given_retry_policy: RetryPolicy | None = retry_policy
+        self._retry_policy: RetryPolicy
+        self._wrapped_model: Model
+        self._wrap_model()
         # Telemetry is initialised *before* the memory wrapping so
         # the AutoExtractMemory wrapper (below) can take a reference
         # and emit duration / extraction-count metrics. The resolver
@@ -992,6 +994,7 @@ class Agent:
         # when ``session.messages`` accumulates past the threshold.
         # See :mod:`loomflow.agent.auto_compact` for the
         # compaction algorithm and trigger semantics.
+        self._auto_compact_follows_model: bool = auto_compact_at_tokens == "auto"
         if isinstance(auto_compact_at_tokens, str):
             if auto_compact_at_tokens != "auto":
                 raise ValueError(
@@ -999,26 +1002,9 @@ class Agent:
                     'threshold, the string "auto", or None '
                     f"(got {auto_compact_at_tokens!r})"
                 )
-            # ``"auto"`` opts into the derived default. Only models
-            # with a KNOWN window resolve to a threshold — for
-            # unrecognised model names we keep auto-compact DISABLED
-            # (None) rather than deriving a too-small threshold from
-            # ``context_window_for``'s conservative 8k fallback.
             # Explicit ``auto_compact_at_tokens=<int>`` always wins
             # by construction (this branch never sees an int).
-            from .auto_compact import (
-                _KNOWN_CONTEXT_WINDOWS,
-                DEFAULT_AUTO_COMPACT_PCT,
-                context_window_for,
-            )
-            lowered_name = self._model.name.lower()
-            if any(h in lowered_name for h in _KNOWN_CONTEXT_WINDOWS):
-                auto_compact_at_tokens = int(
-                    context_window_for(self._model.name)
-                    * DEFAULT_AUTO_COMPACT_PCT
-                )
-            else:
-                auto_compact_at_tokens = None
+            auto_compact_at_tokens = _auto_compact_threshold(self._model)
         if (
             auto_compact_at_tokens is not None
             and auto_compact_at_tokens <= 0
@@ -1035,6 +1021,7 @@ class Agent:
         # (``auto_compact_at_tokens=N``) for the common case;
         # users who want a cheaper model (Haiku for an Opus
         # main) pass ``auto_compact_summariser="haiku"``.
+        self._given_compact_summariser: bool = auto_compact_summariser is not None
         if auto_compact_summariser is None:
             self._auto_compact_summariser: Model | None = (
                 None if auto_compact_at_tokens is None
@@ -1076,6 +1063,92 @@ class Agent:
         # ``Agent.run`` calls IS the feature.
         from .worker_registry import _WorkerHandle  # noqa: I001 — local to avoid circ
         self._worker_registry: dict[str, _WorkerHandle] = {}
+
+    def _wrap_model(self) -> None:
+        """``_wrapped_model`` for the current ``_model``: with retries
+        when the caller's policy, or the default for that kind of model,
+        says so."""
+        self._retry_policy = (
+            self._given_retry_policy
+            if self._given_retry_policy is not None
+            else _default_retry_policy_for(self._model)
+        )
+        if self._retry_policy.is_enabled():
+            from ..model.retrying import RetryingModel
+
+            self._wrapped_model = RetryingModel(self._model, self._retry_policy)
+        else:
+            self._wrapped_model = self._model
+
+    def variant(
+        self,
+        *,
+        instructions: str | None = None,
+        model: Model | str | dict[str, Any] | None = None,
+    ) -> Agent:
+        """A copy of this agent with other instructions, another model, or
+        both, to compare with it. This agent stays as it is::
+
+            shorter = agent.variant(instructions="Answer in one sentence.")
+            cheaper = agent.variant(model="gpt-6-luna")
+            before, after = await agent.run(q), await shorter.run(q)
+
+        ``instructions`` replaces the text the agent was built with; the
+        sections Loomflow adds to it (skills, workspace, living plan)
+        stay. ``model`` takes what ``Agent(model=)`` takes, finds its API
+        key where this agent does, and keeps this agent's ``effort``
+        unless the dict form names another.
+
+        Everything else is shared, not copied: the tools, memory, budget,
+        hooks, permissions, runtime and sub-agents. So a tool or hook
+        added to one is added to both, and both remember and spend
+        together. Facts are still extracted for memory with this agent's
+        model. The copy keeps the ``name``, so Studio records it as
+        another version of this agent.
+
+        Raises ``ValueError`` when given nothing to change, and
+        :class:`~loomflow.core.errors.ConfigError` for a model that can't
+        be used (an unknown name, a missing API key).
+        """
+        if instructions is None and model is None:
+            raise ValueError("variant() needs something to change: instructions=, model= or both")
+        if instructions is not None and not isinstance(instructions, str):
+            raise TypeError(f"instructions must be a string, not {type(instructions).__name__}")
+        import copy
+
+        changed = copy.copy(self)
+        if instructions is not None:
+            sections = self._added_instructions()
+            changed._own_instructions = instructions
+            changed._instructions = f"{instructions.rstrip()}{sections}" if sections else instructions
+        if model is not None:
+            from ..model._effort import validate_effort
+
+            spec, effort, strict_effort = _normalize_model_spec(model, effort=None, strict_effort=False)
+            validate_effort(effort)
+            changed._model = _resolve_model(spec, secrets=self._secrets)
+            changed._wrap_model()
+            if effort is not None:
+                changed._default_effort = effort
+                changed._strict_effort = strict_effort or self._strict_effort
+            if self._auto_compact_follows_model:
+                changed._auto_compact_at_tokens = _auto_compact_threshold(changed._model)
+            if not self._given_compact_summariser:
+                from .auto_compact import CachingSummariser
+
+                compacts = changed._auto_compact_at_tokens is not None
+                changed._auto_compact_summariser = changed._model if compacts else None
+                changed._compact_summariser = (
+                    cast("Model", CachingSummariser(changed._model)) if compacts else None
+                )
+        return changed
+
+    def _added_instructions(self) -> str:
+        """The sections Loomflow appended to the instructions, or ``""``."""
+        own = self._own_instructions.rstrip()
+        if self._instructions == self._own_instructions or not self._instructions.startswith(own):
+            return ""
+        return self._instructions[len(own):]
 
     # ---- hook decorators (user-facing sugar) ----------------------------
 
@@ -2792,6 +2865,7 @@ class Agent:
             on_usage=summariser_usage.append,
         )
         for spent in summariser_usage:
+            charge_guard(spent)
             session.cumulative_usage = add_usage(
                 session.cumulative_usage, spent
             )
@@ -2889,7 +2963,7 @@ class Agent:
             # deadline expiring is a RunTimeout. A ``TimeoutError``
             # raised inside the run (a socket read, a model adapter)
             # propagates as itself instead of being relabelled.
-            with anyio.move_on_after(self._timeout) as deadline:
+            with anyio.move_on_after(self._timeout) as deadline, stops_while_asking(deadline):
                 return await self._loop(prompt, **kwargs)
             if deadline.cancelled_caught:
                 raise RunTimeout(self._timeout)
@@ -3362,6 +3436,8 @@ class Agent:
                     effective_tools,
                     [make_search_tools_tool(_current_defs)],
                 )
+            if (guard := run_guard_var.get()) is not None:
+                effective_tools = GuardedToolHost(effective_tools, guard)
             # Resolve the memory for THIS run: explicit-on-Agent
             # always wins; otherwise check the ambient workflow
             # memory contextvar so ``Workflow(memory=...)`` flows
@@ -3528,6 +3604,12 @@ class Agent:
             ):
                 iter_count = 0
                 while iter_count < self._max_stop_hook_iterations:
+                    if (spent_out := guard_status()) is not None:
+                        # The hooks' own calls would cost more, and
+                        # another pass would stop before it began.
+                        session.interrupted = True
+                        session.interruption_reason = f"budget:{spent_out.reason}"
+                        break
                     hook_result: StopHookResult | None = None
                     fired_hook_name: str = ""
                     for hook in self._stop_hooks:
@@ -3922,6 +4004,19 @@ def _default_auto_extract_for(model: Model) -> bool:
     in by passing ``auto_extract=True`` explicitly.
     """
     return _is_network_model(model)
+
+
+def _auto_compact_threshold(model: Model) -> int | None:
+    """``auto_compact_at_tokens="auto"`` for ``model``. Only models with
+    a KNOWN context window resolve to a threshold: for the others
+    auto-compact stays off (``None``) rather than using a too-small
+    threshold from ``context_window_for``'s conservative 8k fallback."""
+    from .auto_compact import _KNOWN_CONTEXT_WINDOWS, DEFAULT_AUTO_COMPACT_PCT, context_window_for
+
+    name = model.name.lower()
+    if any(known in name for known in _KNOWN_CONTEXT_WINDOWS):
+        return int(context_window_for(model.name) * DEFAULT_AUTO_COMPACT_PCT)
+    return None
 
 
 def _default_retry_policy_for(model: Model) -> RetryPolicy:

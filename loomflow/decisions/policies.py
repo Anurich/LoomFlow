@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from ..architecture.base import ApprovalDecision, ApprovalHandler
+from ..core._guard import charge_guard
 from ..core.types import ToolCall
 from .base import DecisionModel
 from .types import Noul, NoulDecision
@@ -124,6 +125,7 @@ class DecisionApprovalPolicy:
                 json.dumps(state, default=str),
                 questions={"risky": self._question},
             )
+            charge_guard(getattr(decisions, "usage", None))
             answer = decisions.answers["risky"]
             if not isinstance(answer, NoulDecision):
                 raise TypeError(
@@ -222,6 +224,7 @@ class DecisionGuard:
         decisions = await self._decider.decide(
             text, questions={"flag": self._question}
         )
+        charge_guard(getattr(decisions, "usage", None))
         answer = decisions.answers["flag"]
         if not isinstance(answer, NoulDecision):
             raise TypeError("guard question must yield a NoulDecision")

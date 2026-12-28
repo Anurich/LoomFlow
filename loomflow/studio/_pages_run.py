@@ -188,6 +188,8 @@ def trace_page(
     around: Mapping[str, Any] | None = None,
     keep: Mapping[str, Any] | None = None,
     whole: bool = False,
+    can_rerun: bool = False,
+    about: str = "",
 ) -> str:
     """The page of one run. ``selected`` is the step the address asks
     for; ``contents`` is what the steps on the page recorded (see
@@ -196,7 +198,9 @@ def trace_page(
     (``datasets``, most recently used first); ``notice`` is HTML
     confirming what was just saved. ``around`` is the run's place in
     the list it was opened from; ``keep`` holds the address's other
-    parameters (``list``, ``text``, ``then``), kept by every link."""
+    parameters (``list``, ``text``, ``then``), kept by every link.
+    ``can_rerun``: its agent is loaded. ``about`` is HTML on the runs
+    made from this one."""
     now = time.time()
     keep = {k: v for k, v in (keep or {}).items() if v}
     base = f"/traces/{quote(trace['trace_id'])}"
@@ -241,9 +245,10 @@ def trace_page(
 <span aria-hidden="true">/</span><span class="mono">{e(trace["trace_id"][:12])}</span>{_place(around, keep)}</div>
 <div class="head"><h1>{e(title)}</h1><div class="row-gap">
 {views}
+{f'<a class="btn small" href="{e(base)}/rerun">Run again</a>' if can_rerun else ""}
 <a class="btn small" href="{compare}">Compare with…</a>
 <a class="btn small" href="{href(base + ".json")}">JSON</a></div></div>
-<dl class="meta" data-part="meta">{_meta(trace, name, now)}</dl>
+<dl class="meta" data-part="meta">{_meta(trace, name, now)}</dl>{about}
 <div data-part="state">{_state(trace, ordered, now)}{_problem_notice(trace, problem, link)}</div>
 {_review_bar(trace, token=token, keys=score_keys, datasets=datasets, notice=notice, keep=keep,
              span=selected if picked else None, around=around,
@@ -409,10 +414,18 @@ def _timeline_row(
         width = max(min((end - span["started_at"]) / window * 100, 100 - left), 0.4)
         graphic = (f'<span class="bar {css}{" root" if depth == 0 else ""}{" going" if running else ""}" '
                    f'style="left:{left:.2f}%;width:{width:.2f}%"></span>')
-        took = fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(span.get("duration_ms"))
+        took = fmt_elapsed(t1 - span["started_at"]) if running and live else fmt_ms(_worked(span))
+        if waited := _waited(span):
+            # The first part of the bar: nothing ran yet.
+            graphic += (f'<span class="bar waited" style="left:{left:.2f}%;'
+                        f'width:{min(waited / 1000 / window * 100, width):.2f}%"></span>')
     # A step of a run that went quiet didn't end, but it isn't running either.
     shown = "stopped" if running and not live else status
     note = "" if shown in (None, "ok") else " " + status_html(shown)
+    if shown == "running" and (span.get("attributes") or {}).get("loom.approval") == "waiting":
+        note = ' <span class="status running">waiting for approval</span>'
+    elif waits := _waited(span):
+        note += f' <span class="faint">waited {e(fmt_ms(waits))}</span>'
     tokens, cost = spent
     span_id = e(span["span_id"])
     return (
@@ -430,6 +443,19 @@ def _timeline_row(
 # ---------------------------------------------------------------------------
 # One step
 # ---------------------------------------------------------------------------
+
+
+def _waited(span: Span) -> float:
+    """Milliseconds a tool call waited for approval, when that is worth
+    telling apart from its own time."""
+    waited = (span.get("attributes") or {}).get("loom.approval.waited_ms")
+    return float(waited) if isinstance(waited, int | float) and waited >= 100 else 0.0
+
+
+def _worked(span: Span) -> float | None:
+    """How long a step took, without the wait for approval."""
+    took = span.get("duration_ms")
+    return None if took is None else max(took - _waited(span), 0.0)
 
 
 def _step_name(span: Span) -> str:
@@ -501,7 +527,8 @@ def _facts(span: Span, content: Mapping[str, Any]) -> list[tuple[str, Any]]:
     elif kind in ("step", "workflow"):
         facts = [("Interrupted", attrs.get("interruption_reason")),
                  ("Resumed", "yes" if attrs.get("resumed") else None), ("Paused", "yes" if attrs.get("paused") else None)]
-    facts.append(("Time", fmt_ms(span.get("duration_ms")) or None if kind != "event" else None))
+    facts.append(("Waited for approval", fmt_ms(_waited(span) or None) or None))
+    facts.append(("Time", fmt_ms(_worked(span)) or None if kind != "event" else None))
     facts.append(("Status", span.get("status") if span.get("status") not in (None, "ok") else None))
     return [(k, v) for k, v in facts if v not in (None, "")]
 

@@ -31,6 +31,7 @@ import warnings
 from contextvars import ContextVar
 from typing import Any
 
+from ..core._guard import charge_guard
 from ..core.protocols import Model
 from ..core.types import Event, Message, Role, RunResult, Usage
 from ..studio import _hooks as _studio
@@ -64,6 +65,7 @@ def record_metric_usage(usage: Usage | None) -> None:
     sink = _metric_usage_var.get()
     if sink is not None and usage is not None:
         sink.append(usage)
+        charge_guard(usage)
 
 
 def _add_usage(a: Usage, b: Usage) -> Usage:

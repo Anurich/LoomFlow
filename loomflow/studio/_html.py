@@ -160,10 +160,12 @@ def layout(
     db_path: str,
     version: str,
     live: int | None = None,
+    reload: bool = True,
 ) -> str:
     """The page around ``body``. ``live``: what it shows is still
     changing. The page's script fetches it again every that many
-    seconds; without scripts the browser reloads it."""
+    seconds; without scripts the browser reloads it, unless ``reload``
+    is off (someone may be typing)."""
     def item(path: str, label: str, key: str) -> str:
         current = ' aria-current="page"' if key == active else ""
         return f'<a class="item" href="{href(path, project=project)}"{current}>{e(label)}</a>'
@@ -187,13 +189,13 @@ def layout(
         else ""
     )
     chosen = project or ("All projects" if len(projects) > 1 else projects[0] if projects else "About this file")
-    reload = f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>' if live else ""
+    refresh = f'<noscript><meta http-equiv="refresh" content="{max(int(live), 5)}"></noscript>' if live and reload else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{e(title)} · Loomflow Studio</title>{reload}
+<title>{e(title)} · Loomflow Studio</title>{refresh}
 <link rel="stylesheet" href="/static/studio.css">
 <script src="/static/studio.js" defer></script>
 </head>

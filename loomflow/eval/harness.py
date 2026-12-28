@@ -49,6 +49,7 @@ import anyio
 import anyio.abc
 from pydantic import BaseModel, Field, PrivateAttr
 
+from ..core._guard import SPENDING_LIMIT
 from ..core.ids import new_id
 from ..core.types import Event, RunResult
 from ..studio import _hooks as _studio
@@ -621,7 +622,11 @@ class EvalHarness:
         reason = getattr(result, "interruption_reason", None) if interrupted else None
         stopped: str | None = None
         if interrupted and not allow_interrupted:
-            stopped = f"interrupted: {reason or 'unknown reason'}"
+            stopped = (
+                "Stopped: the eval reached its spending limit"
+                if reason == f"budget:{SPENDING_LIMIT}"
+                else f"interrupted: {reason or 'unknown reason'}"
+            )
         _studio.experiment_record_case(
             studio, position=position, trial=trial, key=key, case=case, run_id=result.run_id,
             output=result.output, scores=scores,
@@ -652,18 +657,44 @@ class EvalHarness:
         the case's identity is never reused, so anything left behind (a
         memory without ``forget``, a store that is down) is unreachable
         clutter, not contamination."""
-        forget = getattr(getattr(self._agent, "memory", None), "forget", None)
-        if not callable(forget):
-            return
-        with anyio.CancelScope(shield=True), anyio.move_on_after(5):
-            try:
-                await forget(user_id=user_id)
-            except Exception:  # noqa: BLE001, S110 - cleanup must not fail a scored case
-                pass
+        await forget_user(self._agent, user_id)
 
     def online(self, *, sample_rate: float = 0.1, seed: int | None = None) -> OnlineScorer:
         """An :class:`OnlineScorer` sharing this harness's metric suite."""
         return OnlineScorer(self._metrics, sample_rate=sample_rate, seed=seed)
+
+
+async def forget_user(agent: Any, user_id: str) -> bool:
+    """Erase what ``agent`` and every agent under it remember of
+    ``user_id`` (a worker given its own ``memory=`` keeps its own).
+    Never raises; ``False`` when a memory couldn't be cleared."""
+    memories: dict[int, Any] = {}
+    seen: set[int] = set()
+    queue = [agent]
+    while queue:
+        current = queue.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        memory = getattr(current, "memory", None)
+        if memory is not None:
+            memories[id(memory)] = memory
+        workers = getattr(getattr(current, "architecture", None), "declared_workers", None)
+        if callable(workers):
+            queue.extend(workers().values())
+    cleared = True
+    for memory in memories.values():
+        forget = getattr(memory, "forget", None)
+        if not callable(forget):
+            cleared = False
+            continue
+        with anyio.CancelScope(shield=True), anyio.move_on_after(5) as limit:
+            try:
+                await forget(user_id=user_id)
+            except Exception:  # noqa: BLE001 - cleanup must not fail a scored case
+                cleared = False
+        cleared = cleared and not limit.cancelled_caught
+    return cleared
 
 
 class OnlineScorer:

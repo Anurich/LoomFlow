@@ -145,23 +145,34 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     if root_path is None:
         return _fail(f"--root-path expects a URL path like /studio, got {args.root_path!r}")
 
+    from .serve.auth import is_loopback_host  # noqa: PLC0415
+    from .studio._access import TOKEN_ENV as STUDIO_TOKEN_ENV  # noqa: PLC0415
     from .studio.web import create_app  # deferred: keep `loom version` import-light
 
     hosts = _studio_hosts(args.host, args.allow_host)
     specs = list(dict.fromkeys([*(args.agent or []), *_pyproject_studio_agents()]))
+    token = args.token if args.token is not None else os.environ.get(STUDIO_TOKEN_ENV) or None
     try:
-        app = create_app(args.db, read_only=args.read_only, allowed_hosts=hosts, agents=specs)
+        app = create_app(args.db, read_only=args.read_only, allowed_hosts=hosts, agents=specs, access_token=token,
+                         host=args.host)
     except (ImportError, ValueError) as exc:
-        return _fail(f"couldn't load an agent to run evals on: {exc}")
+        return _fail(str(exc))
+    runs_off = bool(specs) and token is None and not is_loopback_host(args.host)
     url = f"http://{args.host}:{args.port}"
     mode = ", read-only" if args.read_only else ""
     print(f"Loomflow Studio: {url}  (reading {args.db}{mode})", file=sys.stderr)
     if root_path:
         print(f"  Served under {root_path} for a proxy that strips it: open it through the proxy,"
               f" since the links on its pages point under {root_path}.", file=sys.stderr)
-    if specs and not args.read_only:
-        print(f"  Evals can run on: {', '.join(specs)}", file=sys.stderr)
-    if "*" in hosts:
+    if runs_off:
+        print(f"  Not running agents ({', '.join(specs)}): other computers can reach {args.host}, and there's no token."
+              f"\n  Start Studio with --token, or {STUDIO_TOKEN_ENV} set, or without --host.", file=sys.stderr)
+    elif specs and not args.read_only:
+        print(f"  Agents you can run from the page: {', '.join(specs)}", file=sys.stderr)
+    if token is not None:
+        print("  It asks for your token once. The token crosses the network as typed: use HTTPS beyond this computer."
+              if not is_loopback_host(args.host) else "  It asks for your token once.", file=sys.stderr)
+    elif "*" in hosts:
         print("  Listening on every address: anyone who can reach this port can read your traces"
               + ("" if args.read_only else " and add scores and dataset cases") + ".", file=sys.stderr)
     if args.open and root_path:
@@ -377,7 +388,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="MODULE:ATTR",
-        help="an agent the page may run evals on (repeatable; also [tool.loomflow.studio] agents in pyproject.toml)",
+        help="an agent the page may run: try it, run a recorded run again, evals (repeatable; also [tool.loomflow.studio] agents in pyproject.toml)",
+    )
+    p_studio.add_argument(
+        "--token",
+        default=None,
+        help="ask everyone who opens the page for this token (or set LOOMFLOW_STUDIO_TOKEN, which other users of "
+        "this computer can't read); needed to run agents with --host",
     )
     p_studio.add_argument(
         "--allow-host",

@@ -146,6 +146,7 @@ async def summarize_tool_result(
     if len(content) <= threshold:
         return content
 
+    from ..core._guard import charge_guard
     from ..core.types import Message, Role
     from ..studio import _hooks as _studio
 
@@ -175,6 +176,8 @@ async def summarize_tool_result(
                 max_tokens=512,
             ):
                 recorded.chunk(chunk)
+                if chunk.usage is not None:
+                    charge_guard(chunk.usage)
                 text = getattr(chunk, "text", None)
                 if text:
                     parts.append(text)

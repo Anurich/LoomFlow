@@ -17,12 +17,13 @@ import logging
 import time
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import anyio
 
+from ..core._guard import RunGuard, guarded
 from . import _state
 from ._catalog import agent_identity
 
@@ -43,30 +44,58 @@ class Target:
     name: str
     spec: str | None
     agent: Any
+    # What was changed on the page, for a version that's in nobody's code.
+    changed: str | None = None
 
 
 def targets(agents: Iterable[Any] | Mapping[str, Any]) -> dict[str, Target]:
     """``create_app(agents=)`` as targets keyed by catalog key: Agent
     objects, or ``module:attribute`` names to import (a mapping's keys
     are only labels for the error messages)."""
-    from .._targets import load_target
     from ..agent.api import Agent
 
     items = list(agents.values()) if isinstance(agents, Mapping) else list(agents)
     out: dict[str, Target] = {}
     for item in items:
         spec = item if isinstance(item, str) else None
-        agent = load_target(item) if spec is not None else item
+        agent = _load(item) if spec is not None else item
         if not isinstance(agent, Agent):
             raise ValueError(
-                f"{spec or agent!r} is a {type(agent).__name__}, not an Agent: Studio runs evals on agents"
-                " (workflows aren't supported yet)"
+                f"{spec or agent!r} is a {type(agent).__name__}, not an Agent: Studio runs agents (workflows aren't"
+                " supported yet)"
             )
         key, name = agent_identity(agent)
         if key in out:
             raise ValueError(f"two agents are both named {name!r}; give them different name= values")
         out[key] = Target(key=key, name=name, spec=spec, agent=agent)
     return out
+
+
+def _load(spec: str) -> Any:
+    """The object ``spec`` names. Importing it runs the user's module,
+    so anything can go wrong; the message says what, and where."""
+    from .._targets import load_target
+
+    try:
+        return load_target(spec)
+    except Exception as exc:
+        kind = ImportError if isinstance(exc, ImportError) else ValueError
+        raise kind(f"couldn't load {spec}: {load_problem(exc)}") from exc
+
+
+def load_problem(exc: BaseException) -> str:
+    what = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc)
+    if isinstance(exc, SyntaxError):
+        return what  # names its file and line itself
+    # The last line of the user's own code it went through.
+    import site
+    import sysconfig
+    import traceback
+
+    ours = str(Path(__file__).resolve().parent.parent)
+    library = (sysconfig.get_path("stdlib"), *site.getsitepackages(), site.getusersitepackages(), ours, "<frozen")
+    frame = next((f for f in reversed(traceback.extract_tb(exc.__traceback__)) if not f.filename.startswith(library)), None)
+    return what if frame is None else f"{what} ({frame.filename}, line {frame.lineno})"
 
 
 # ---------------------------------------------------------------------------
@@ -82,11 +111,13 @@ ToolCheck = Literal["runs", "asks", "refused", "policy"]
 class ToolUse:
     """A tool an eval may call, and what the agent's permissions make
     of a call: it ``runs``, ``asks`` the approval handler, is
-    ``refused``, or a ``policy`` of the user's own decides."""
+    ``refused``, or a ``policy`` of the user's own decides.
+    ``asked`` is set when the policy itself said to ask."""
 
     name: str
     destructive: bool
     check: ToolCheck
+    asked: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,13 +192,13 @@ async def _tools_of(agent: Any) -> AgentTools:
             problem = f"can't reach {', '.join(sorted(down))}"
         inner = getattr(inner, "_base", None)
     tools = [
-        ToolUse(d.name, bool(getattr(d, "destructive", False)), await _check(agent, d))
+        ToolUse(d.name, bool(getattr(d, "destructive", False)), *await _check(agent, d))
         for d in sorted(defs, key=lambda d: (not getattr(d, "destructive", False), d.name))
     ]
     return AgentTools(name, tuple(tools), problem)
 
 
-async def _check(agent: Any, tool: Any) -> ToolCheck:
+async def _check(agent: Any, tool: Any) -> tuple[ToolCheck, bool]:
     from ..core.types import ToolCall
     from ..eval import EVAL_USER_ID
     from ..security.permissions import AllowAll, PerUserPermissions, StandardPermissions
@@ -177,14 +208,14 @@ async def _check(agent: Any, tool: Any) -> ToolCheck:
     if type(policy) is PerUserPermissions:
         policy = policy._policies.get(EVAL_USER_ID, policy._default)
     if policy is None or type(policy) not in (AllowAll, StandardPermissions):
-        return "policy"
+        return "policy", False
     destructive = bool(getattr(tool, "destructive", False))
     decision = await policy.check(ToolCall(tool=tool.name, destructive=destructive), context={}, user_id=EVAL_USER_ID)
     if decision.allow:
-        return "runs"
+        return "runs", False
     if decision.ask and getattr(agent, "_approval_handler", None) is not None:
-        return "asks"
-    return "refused"
+        return "asks", True
+    return "refused", bool(decision.ask)
 
 
 def build_metrics(names: Iterable[str], judge_model: str | None) -> list[Any]:
@@ -239,6 +270,16 @@ def read_cases(text: str) -> list[Any]:
     if not cases:
         raise ValueError("There are no cases in that text.")
     return cases
+
+
+def recording_settings(path: Path, project: str) -> _state.Settings:
+    """How runs the web app starts are recorded: to the file the page
+    shows, all of them, with the redaction and content choices the
+    agent's own module made (``studio.enable(redact=...)``)."""
+    chosen = _state.get_global() or _state.settings_from_env() or _state.Settings()
+    same_file = chosen.path.expanduser().resolve() == path.expanduser().resolve()
+    return replace(chosen, path=path, project=project, sample_rate=1.0,
+                   keep_days=chosen.keep_days if same_file else None)
 
 
 @dataclass
@@ -306,7 +347,7 @@ class Runner:
             self._record_stop(run, run.stop_reason, created=False)
 
     def _record_stop(self, run: Run, reason: str, *, created: bool) -> None:
-        recorder = _state.recorder_for(_state.Settings(path=self.db_path, project=run.project))
+        recorder = _state.recorder_for(recording_settings(self.db_path, run.project))
         if not created:
             # Stopped before the harness recorded the experiment: its
             # page still needs a row to say so.
@@ -329,11 +370,12 @@ class Runner:
         from . import dataset as load_dataset
 
         run.started = True
-        settings = _state.Settings(path=self.db_path, project=project)
+        settings = recording_settings(self.db_path, project)
         recorder = _state.recorder_for(settings)
         # Only this task's context: the eval and its runs record to the
         # file the page shows, under the id the page already links to.
-        _state.scope_var.set(_state.Scope(enabled=True, project=project, settings=settings))
+        about = {"studio.changed": run.target.changed} if run.target.changed else {}
+        _state.scope_var.set(_state.Scope(enabled=True, project=project, settings=settings, metadata=about))
         _state.next_experiment_var.set(run.id)
 
         def stopped(reason: str) -> None:
@@ -343,7 +385,10 @@ class Runner:
         try:
             cases = load_dataset(run.dataset, project=project, path=self.db_path)
             harness = EvalHarness(run.target.agent, metrics, concurrency=concurrency)
-            await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
+            # The harness checks the limit before each run; the guard also
+            # stops a run (or an agent under it) that passes it midway.
+            with guarded(RunGuard(max_cost_usd=max_cost_usd)):
+                await harness.run(cases, experiment=run.name, max_cost_usd=max_cost_usd, repeats=run.repeats)
         except asyncio.CancelledError:
             stopped(run.stop_reason)
             raise

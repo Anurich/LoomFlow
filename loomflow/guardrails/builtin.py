@@ -38,6 +38,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal
 
+from ..core._guard import charge_guard
 from ..core.types import Message, Role
 from ..studio import _hooks as _studio
 from .base import GuardVerdict
@@ -426,10 +427,13 @@ class ModerationGuard:
             if callable(complete):
                 text, _calls, usage, _finish = await complete(messages)
                 recorded.done(text=str(text), usage=usage)
+                charge_guard(usage)
                 return str(text)
             parts: list[str] = []
             async for chunk in self.model.stream(messages):
                 recorded.chunk(chunk)
+                if chunk.usage is not None:
+                    charge_guard(chunk.usage)
                 if chunk.kind == "text" and chunk.text:
                     parts.append(chunk.text)
             recorded.done()
