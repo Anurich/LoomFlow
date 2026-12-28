@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
-## [Unreleased]
+## [0.29.0] — 2026-12-28
 
 Studio can now run your agents, and it no longer gets in the way of the
 runs it records. This release also closes a hole in the permission check
