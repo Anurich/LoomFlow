@@ -8,6 +8,7 @@ Stdlib ``argparse`` only; no click/typer dependency. Wired up via
     LOOM_SERVE_TOKEN=... loom serve my_service:agent --host 0.0.0.0
     loom eval cases.jsonl --agent my_service:agent --threshold exact_match=0.9
     loom eval cases.jsonl --agent my_service:agent --repeats 5
+    loom eval cases.jsonl --agent my_service:answer    # any function: question in, answer out
     loom studio                      # browse recorded runs at http://127.0.0.1:7600
     loom version
 
@@ -261,7 +262,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
         studio.enable(args.studio or None)
     metric = ExactMatch() if args.metric == "exact" else Contains()
-    harness = EvalHarness(agent, metrics=[metric])
+    try:
+        harness = EvalHarness(agent, metrics=[metric], concurrency=args.concurrency)
+    except ValueError as exc:
+        return _fail(f"--agent {args.agent}: {exc}")
     try:
         report = anyio.run(functools.partial(harness.run, dataset, repeats=args.repeats))
     except Exception as exc:  # noqa: BLE001 — CLI boundary: message, not traceback
@@ -276,6 +280,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         # Each case's score in every run, so an unsteady case shows.
         printed["repeats"] = args.repeats
         printed["cases"] = {r.case_id: r.trial_scores(metric.name) for r in report.results}
+    errors = {
+        r.case_id: "; ".join([*([r.error] if r.error else []), *(f"{k}: {v}" for k, v in r.metric_errors.items())])
+        for r in report.results
+        if r.error or r.metric_errors
+    }
+    if errors:
+        printed["errors"] = errors
     print(json.dumps(printed, indent=2))
     if not report.results:
         return _fail(f"{args.dataset} has no cases")
@@ -353,7 +364,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help="run a JSONL dataset through loomflow.eval")
     p_eval.add_argument("dataset", help="path to a JSONL dataset (one Case per line)")
     p_eval.add_argument(
-        "--agent", required=True, help="import path of an Agent, as module:attribute"
+        "--agent",
+        required=True,
+        metavar="MODULE:ATTR",
+        help="what to test: an Agent, a Workflow, or any function that takes the question and returns the answer",
     )
     p_eval.add_argument(
         "--metric",
@@ -374,6 +388,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help="run each case N times and score it by the mean, to see how steady the answers are (default: 1)",
+    )
+    p_eval.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="how many runs go at once (default: 4); 1 for an agent that can't answer two questions at a time",
     )
     p_eval.add_argument(
         "--studio",

@@ -7,6 +7,30 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 For development-history detail (per-slice notes, file maps, gate
 counts), see [`BUILD_LOG.md`](BUILD_LOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **`loom eval` can test an agent that isn't built with LoomFlow.** Point
+  `--agent module:function` at any Python function that takes the question
+  and returns the answer, sync or async. What the function calls is up to
+  you. With `--studio`, each run is kept with its score. Studio shows the
+  question, the answer and the time, but not the model and tool calls
+  inside another library. Start a new conversation on every call, since
+  several questions run at once. `EvalHarness` takes functions too.
+- `loom eval` and `EvalHarness` also take a `Workflow`. Every case used to
+  fail with "unexpected keyword argument 'emit'".
+- `loom eval --concurrency N` sets how many runs go at once (4 by default).
+
+### Fixed
+
+- `loom eval` now prints why a case failed, under `errors`. It used to
+  print empty lists.
+- `EvalHarness` says at once when it is given something it can't run,
+  instead of failing every case.
+- Studio no longer shows "$0" and 0 tokens for a workflow made only of
+  plain functions, since it can't know what they spent.
+
 ## [0.29.0] — 2026-12-28
 
 Studio can now run your agents, and it no longer gets in the way of the

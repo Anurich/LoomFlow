@@ -330,9 +330,12 @@ def _meta(trace: Mapping[str, Any], name: str, now: float) -> str:
     cached = f", {fmt_int(trace['cached_tokens'])} from cache" if trace.get("cached_tokens") else ""
     parts = f' <span class="faint">({fmt_int(tokens_in)} in{cached}, {fmt_int(tokens_out)} out)</span>'
     pairs = [("Status", run_status(trace)), ("Agent" if trace.get("kind") == "agent" else "Workflow", agent + version),
-             ("Time", took), ("Cost", e(fmt_cost(trace.get("cost_usd")))),
-             ("Tokens", e(fmt_int(tokens_in + tokens_out)) + (parts if tokens_in or tokens_out else "")),
-             ("Started", e(fmt_ts(trace.get("started_at")))), ("User", user)]
+             ("Time", took)]
+    # A workflow of plain functions: what they spent, if anything, isn't known.
+    if trace.get("kind") == "agent" or tokens_in or tokens_out or trace.get("cost_usd"):
+        pairs += [("Cost", e(fmt_cost(trace.get("cost_usd")))),
+                  ("Tokens", e(fmt_int(tokens_in + tokens_out)) + (parts if tokens_in or tokens_out else ""))]
+    pairs += [("Started", e(fmt_ts(trace.get("started_at")))), ("User", user)]
     if trace.get("model"):
         pairs.append(("Model", e(trace["model"])))
     if trace.get("session_id"):

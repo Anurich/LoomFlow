@@ -269,7 +269,7 @@ loom studio --agent app.agents:billing
 - **Serve it over HTTP:** `loom serve` gives you `/run` and
   `/stream` endpoints.
 - **Measure quality:** run a test set through an agent and score it
-  with `loom eval`.
+  with `loom eval`. It can test agents built with other libraries too.
 - **Tracing:** OpenTelemetry for Honeycomb, Datadog or any other
   backend.
 
