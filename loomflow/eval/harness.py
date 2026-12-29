@@ -43,7 +43,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import anyio
 import anyio.abc
@@ -53,9 +53,13 @@ from ..core._guard import SPENDING_LIMIT, run_guard_var
 from ..core.ids import new_id
 from ..core.types import Event, RunResult
 from ..studio import _hooks as _studio
+from ._target import as_runnable
 from .dataset import Case, Dataset
 from .judge import _metric_usage_var, warn_if_same_model
 from .metrics import Metric
+
+if TYPE_CHECKING:
+    from ..workflow import Workflow
 
 __all__ = ["CaseResult", "EvalHarness", "EvalReport", "OnlineScorer", "TrialResult"]
 
@@ -371,6 +375,15 @@ async def _score_case(
 class EvalHarness:
     """Run an agent over a dataset and score the traces.
 
+    ``agent`` is an :class:`~loomflow.Agent`, a
+    :class:`~loomflow.Workflow`, or a function (sync or async) that
+    takes the question and returns the answer. The function can call
+    an agent built with any library. Cases run at the same time, so it
+    must start a new conversation on every call; sync functions run in
+    threads. What a function spends isn't known unless it returns the
+    :class:`~loomflow.RunResult` of an Agent it ran, so
+    ``max_cost_usd`` can't stop it.
+
     ``metrics`` is any sequence of :class:`Metric` implementations
     (built-ins live in :mod:`loomflow.eval.metrics`, the LLM judge in
     :mod:`loomflow.eval.judge`). ``concurrency`` bounds how many cases
@@ -382,14 +395,14 @@ class EvalHarness:
 
     def __init__(
         self,
-        agent: _RunnableAgent,
+        agent: _RunnableAgent | Workflow | Callable[[str], Any],
         metrics: Sequence[Metric],
         *,
         concurrency: int = 4,
     ) -> None:
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}")
-        self._agent = agent
+        self._agent: _RunnableAgent = as_runnable(agent)
         self._metrics = list(metrics)
         _check_unique_names(self._metrics)
         self._concurrency = concurrency
@@ -682,6 +695,10 @@ async def forget_user(agent: Any, user_id: str, *, also: Iterable[Any] = ()) -> 
         memory = getattr(current, "memory", None)
         if memory is not None:
             memories[id(memory)] = memory
+        # A Workflow's steps (``workflow`` is an eval's wrapper around one).
+        steps = getattr(getattr(current, "workflow", current), "_raw_nodes", None)
+        if isinstance(steps, dict):
+            queue.extend(steps.values())
         workers = getattr(getattr(current, "architecture", None), "declared_workers", None)
         if callable(workers):
             queue.extend(workers().values())

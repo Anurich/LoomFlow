@@ -645,12 +645,14 @@ async def _experiment(
     recorder: Any, agent: Any, dataset: Any, cases: Sequence[Any], metrics: Sequence[str],
     name: str | None, repeats: int,
 ) -> ExperimentHandle:
-    from ._catalog import describe_agent
+    from ._catalog import describe_agent, describe_workflow
     from ._trace import new_id
 
     agent_record: Mapping[str, Any] | None = None
     if hasattr(agent, "_instructions"):
         agent_record = recorder.definition(await describe_agent(agent))
+    elif (workflow := getattr(agent, "workflow", None)) is not None:
+        agent_record = recorder.definition(await describe_workflow(workflow))
     scope = _state.scope_var.get()
     project = (scope.project if scope else None) or recorder.settings.project or _state.default_project()
     exp_id = _state.next_experiment_var.get() or "exp_" + new_id()[:20]
@@ -727,8 +729,13 @@ def experiment_record_case(
             "scores": {k: v for k, v in scores.items() if _finite(v)},
             "error": recorder.content.error_text(error),
             "trial": trial,
+            "score_rows": []
+            if run_id is not None
+            else [_score_row(None, k, v, None, "eval") for k, v in scores.items()],
         },
     ))
+    if run_id is None:
+        return  # a workflow's run has no run id: the store finds it by its case
     for metric, value in scores.items():
         recorder.submit(("score", _score_row(run_id, metric, value, None, "eval")))
 

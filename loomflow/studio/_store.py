@@ -762,6 +762,9 @@ class StudioStore(StudioQueries):
                  if trial is None or (_loads(r["metadata"]) or {}).get("eval.trial") == trial),
                 None,
             )
+        if trace_id is not None:
+            for score in case.get("score_rows") or ():
+                StudioStore.add_score(conn, {**score, "trace_id": trace_id})
         trials: str | None = None
         if trial is not None:
             row = conn.execute(
